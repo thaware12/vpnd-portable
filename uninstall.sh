@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "${EUID}" -ne 0 ]; then
-  echo "Run as root via sudo: sudo ./uninstall.sh" >&2
+  echo "Run as root via sudo: sudo bash uninstall.sh" >&2
   exit 1
 fi
 
@@ -10,6 +10,7 @@ STATE_FILE="/var/lib/vpnd/pre-install-state"
 DROPIN_PATH="/etc/systemd/system/nftables.service.d/vpnd.conf"
 HOOK_PATH="/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook"
 TRAY_UNIT_PATH="/etc/systemd/user/vpn-tray.service"
+NIC_STATE_FILE="/run/vpnd/disabled-nics.json"
 
 # Returns: 0 = table present, 1 = table confirmed absent, 2 = inspection failed
 check_app_gate_table() {
@@ -24,6 +25,120 @@ check_app_gate_table() {
     return 0
   fi
   return 1
+}
+
+# Returns: 0 = pending disabled NICs present, 1 = confirmed none pending, 2 = inspection failed
+check_pending_disabled_nics() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 2
+  fi
+  python3 - "$NIC_STATE_FILE" << 'PY'
+import json, os, stat, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    sys.exit(1)
+except OSError as e:
+    print(f"Unable to stat {path}: {e}", file=sys.stderr)
+    sys.exit(2)
+
+if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+    print(f"Untrusted or non-regular NIC recovery file: {path}", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception as e:
+    print(f"Unreadable NIC recovery file {path}: {e}", file=sys.stderr)
+    sys.exit(2)
+
+if not isinstance(data, dict) or not isinstance(data.get("interfaces"), list):
+    print(f"Malformed NIC recovery file {path}", file=sys.stderr)
+    sys.exit(2)
+
+ifaces = [x for x in data["interfaces"] if isinstance(x, str) and x]
+if len(ifaces) != len(data["interfaces"]):
+    print(f"Malformed interface entries in {path}", file=sys.stderr)
+    sys.exit(2)
+
+sys.exit(0 if ifaces else 1)
+PY
+}
+
+restore_disabled_nics_fallback() {
+  python3 - "$NIC_STATE_FILE" << 'PY'
+import json, os, stat, subprocess, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+        print(f"Refusing to process untrusted NIC recovery file: {path}", file=sys.stderr)
+        sys.exit(1)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    recorded = sorted(set(x for x in data.get("interfaces", []) if isinstance(x, str) and x))
+except Exception as e:
+    print(f"Failed to read {path}: {e}", file=sys.stderr)
+    sys.exit(1)
+
+if not recorded:
+    path.unlink(missing_ok=True)
+    sys.exit(0)
+
+res = subprocess.run(["ip", "-j", "link", "show"], text=True, capture_output=True, check=False)
+if res.returncode != 0:
+    print(f"ip link show failed: {res.stderr.strip()}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    present = {item["ifname"]: item.get("flags", []) for item in json.loads(res.stdout)}
+except Exception as e:
+    print(f"Failed to parse ip link show output: {e}", file=sys.stderr)
+    sys.exit(1)
+
+failed = []
+missing = []
+to_verify = []
+for ifname in recorded:
+    if ifname not in present:
+        missing.append(ifname)
+        continue
+    to_verify.append(ifname)
+    r = subprocess.run(["ip", "link", "set", "dev", ifname, "up"], text=True, capture_output=True, check=False)
+    if r.returncode != 0:
+        failed.append({"iface": ifname, "error": r.stderr.strip() or f"rc={r.returncode}"})
+
+if to_verify:
+    verify = subprocess.run(["ip", "-j", "link", "show"], text=True, capture_output=True, check=False)
+    if verify.returncode != 0:
+        print(f"Post-restore ip link show failed: {verify.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    post = {item["ifname"]: item.get("flags", []) for item in json.loads(verify.stdout)}
+    failed_names = {x["iface"] for x in failed}
+    for ifname in to_verify:
+        if "UP" not in post.get(ifname, []) and ifname not in failed_names:
+            failed.append({"iface": ifname, "error": "interface still DOWN after link up"})
+
+remaining = sorted(set([x["iface"] for x in failed] + missing))
+if remaining:
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"interfaces": remaining}, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    print(f"NIC restore incomplete: failed={failed} missing={missing}", file=sys.stderr)
+    sys.exit(1)
+
+path.unlink(missing_ok=True)
+sys.exit(0)
+PY
 }
 
 HAS_PRE_STATE=0
@@ -91,6 +206,8 @@ echo "[1/4] Inspecting firewall state and verifying recovery metadata..."
 set +e
 check_app_gate_table
 TBL_RC=$?
+check_pending_disabled_nics
+NIC_RC=$?
 set -e
 
 if [ "$TBL_RC" -eq 2 ]; then
@@ -98,9 +215,15 @@ if [ "$TBL_RC" -eq 2 ]; then
   exit 1
 fi
 
+if [ "$NIC_RC" -eq 2 ]; then
+  echo "ABORTED: Unable to safely inspect $NIC_STATE_FILE. Refusing to delete controller files or recovery metadata." >&2
+  exit 1
+fi
+
 if [ "$HAS_PRE_STATE" -eq 0 ]; then
   LEGACY_REASONS=()
   [ "$TBL_RC" -eq 0 ] && LEGACY_REASONS+=("live nftables table 'inet app_gate' is loaded")
+  [ "$NIC_RC" -eq 0 ] && LEGACY_REASONS+=("$NIC_STATE_FILE lists emergency-disabled network interfaces awaiting restoration")
   if systemctl is-active --quiet vpnd.service; then
     LEGACY_REASONS+=("vpnd.service is currently active")
   fi
@@ -127,29 +250,37 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
         echo "  - $reason"
       done
       echo ""
-      echo "Refusing automatic uninstall so controller binaries are not deleted while firewall/service state cannot be safely restored."
+      echo "Refusing automatic uninstall so controller binaries and NIC recovery records are not deleted while firewall/service state cannot be safely restored."
       echo "Manual recovery steps:"
-      echo "  1. Disable active firewall gate & daemon: sudo /usr/local/bin/vpn-master off --wait"
-      echo "  2. Restore user desktop/autostart files:  sudo /usr/local/bin/vpn-sync-all-users --restore"
-      echo "  3. Disable vpnd.service:                  sudo systemctl disable --now vpnd.service"
+      echo "  1. Disable active firewall gate, daemon, and restore NICs: sudo /usr/local/bin/vpn-master off --wait"
+      echo "  2. Restore user desktop/autostart files:                  sudo /usr/local/bin/vpn-sync-all-users --restore"
+      echo "  3. Disable vpnd.service:                                  sudo systemctl disable --now vpnd.service"
       echo "  4. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and $HOOK_PATH,"
       echo "     disable/remove $TRAY_UNIT_PATH if vpnd-managed, and adjust nftables.service to your desired state."
-      echo "  5. Re-run sudo ./uninstall.sh once those legacy activation artifacts are cleaned up."
+      echo "  5. Re-run sudo bash uninstall.sh once those legacy activation artifacts are cleaned up."
     } >&2
     exit 1
   fi
 fi
 
-if systemctl is-active --quiet vpnd.service || [ "$TBL_RC" -eq 0 ]; then
+if systemctl is-active --quiet vpnd.service || [ "$TBL_RC" -eq 0 ] || [ "$NIC_RC" -eq 0 ]; then
   if [ -x /usr/local/bin/vpn-master ]; then
     if ! /usr/local/bin/vpn-master off --wait; then
-      echo "ABORTED: vpn-master off failed. Leaving vpnd installed so you are not stranded behind an active firewall." >&2
+      echo "ABORTED: vpn-master off failed. Preserving controller files and $NIC_STATE_FILE so you are not stranded behind an active firewall or disabled NICs." >&2
       exit 1
     fi
   else
-    systemctl stop vpnd.service
+    if systemctl is-active --quiet vpnd.service; then
+      systemctl stop vpnd.service
+    fi
     if [ "$TBL_RC" -eq 0 ]; then
       nft delete table inet app_gate
+    fi
+    if [ "$NIC_RC" -eq 0 ]; then
+      if ! restore_disabled_nics_fallback; then
+        echo "ABORTED: Failed to restore emergency-disabled NICs from $NIC_STATE_FILE. Preserving controller files and recovery metadata." >&2
+        exit 1
+      fi
     fi
   fi
 fi
@@ -157,6 +288,8 @@ fi
 set +e
 check_app_gate_table
 POST_RC=$?
+check_pending_disabled_nics
+POST_NIC_RC=$?
 set -e
 
 if [ "$POST_RC" -eq 2 ]; then
@@ -165,6 +298,14 @@ if [ "$POST_RC" -eq 2 ]; then
 fi
 if [ "$POST_RC" -eq 0 ]; then
   echo "ABORTED: table inet app_gate is still loaded in nftables. Refusing to delete controller files." >&2
+  exit 1
+fi
+if [ "$POST_NIC_RC" -eq 2 ]; then
+  echo "ABORTED: Post-disable inspection of $NIC_STATE_FILE failed. Preserving controller files and recovery metadata." >&2
+  exit 1
+fi
+if [ "$POST_NIC_RC" -eq 0 ]; then
+  echo "ABORTED: Emergency-disabled network interfaces are still pending in $NIC_STATE_FILE. Preserving controller files and recovery metadata." >&2
   exit 1
 fi
 
@@ -398,6 +539,15 @@ if [ -x /usr/local/bin/vpn-sync-all-users ] && [ -x /usr/local/bin/vpn-sync-desk
   fi
 fi
 
+set +e
+check_pending_disabled_nics
+FINAL_NIC_RC=$?
+set -e
+if [ "$FINAL_NIC_RC" -ne 1 ]; then
+  echo "ABORTED: Pending or unreadable NIC recovery metadata detected at $NIC_STATE_FILE before final removal; preserving controller files and /run/vpnd." >&2
+  exit 1
+fi
+
 echo "[4/4] Disabling vpnd.service and removing controller binaries, units, hooks, and recovery metadata..."
 if [ -f /etc/systemd/system/vpnd.service ]; then
   if ! systemctl disable --now vpnd.service; then
@@ -436,10 +586,19 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
   rmdir /var/lib/vpnd/backups 2>/dev/null || true
 fi
 
+set +e
+check_pending_disabled_nics
+PRE_RM_NIC_RC=$?
+set -e
+if [ "$PRE_RM_NIC_RC" -ne 1 ]; then
+  echo "ABORTED: Pending or unreadable NIC recovery metadata detected at $NIC_STATE_FILE; preserving /run/vpnd." >&2
+  exit 1
+fi
+
 rm -rf /run/vpnd
 
 if [ "$HAS_PRE_STATE" -eq 1 ]; then
-  echo "UNINSTALL COMPLETE. Firewall table verified absent; user desktop entries, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."
+  echo "UNINSTALL COMPLETE. Firewall table verified absent; emergency-disabled NIC recovery verified clean; user desktop entries, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."
 else
   echo "UNINSTALL COMPLETE (install-only). Removed staged files and binaries without modifying host firewall or service state; profiles in /etc/vpnd/profiles/ were left untouched."
 fi
