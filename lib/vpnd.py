@@ -1331,8 +1331,8 @@ class VPNDaemon:
             raise ValueError("Empty command")
         route = self.resolve_effective_route(req.get("route", "global"))
         env_in = req.get("env", {})
-        allowed_env = (
-            "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+allowed_env = (
+            "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_SESSION_TYPE",
             "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND", "PATH", "LANG",
         )
