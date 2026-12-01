@@ -1,0 +1,47 @@
+name: Syntax Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts (bash -n)
+        run: |
+          bash -n install.sh uninstall.sh
+          for f in bin/*; do
+            [ -f "$f" ] || continue
+            first_line="$(head -n1 "$f")"
+            if [[ "$first_line" == *bash* || "$first_line" == */sh* ]]; then
+              echo "Checking shell: $f"
+              bash -n "$f"
+            fi
+          done
+
+      - name: Check Python files (AST + py_compile)
+        run: |
+          python3 - << 'PY'
+          import ast, pathlib, py_compile, sys
+
+          targets = sorted(pathlib.Path("lib").glob("*.py"))
+          for p in sorted(pathlib.Path("bin").glob("*")):
+              if not p.is_file():
+                  continue
+              first = p.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+              if p.suffix == ".py" or (first and "python" in first[0]):
+                  targets.append(p)
+
+          if not targets:
+              sys.exit("No Python files found")
+
+          for p in targets:
+              print(f"Checking Python: {p}")
+              ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+              py_compile.compile(str(p), doraise=True)
+          print(f"OK: {len(targets)} Python file(s) compiled cleanly.")
+          PY
