@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -u
+
+VER="${1:-$(date +%Y%m%d-%H%M%S)}"
+OUT="$HOME/vpnd-review-${VER}.txt"
+SELFTEST_LOG="/tmp/vpnd-selftest-${VER}.log"
+
+sudo -v || exit 1
+sudo /usr/local/bin/vpn-selftest | tee "$SELFTEST_LOG"
+TEST_RC=${PIPESTATUS[0]}
+
+if [ "$TEST_RC" -ne 0 ]; then
+  echo "SELFTEST FAILED (rc=$TEST_RC) — paste output above before uploading"
+  rm -f "$SELFTEST_LOG"
+  exit "$TEST_RC"
+fi
+
+: > "$OUT"
+for f in \
+  /etc/nftables.conf \
+  /etc/systemd/system/nftables.service.d/vpnd.conf \
+  /etc/systemd/system/vpnd.service \
+  /etc/vpnd/config.json \
+  /etc/vpnd/autostart.json \
+  /var/lib/vpnd/state.json \
+  /usr/local/lib/vpnd/vpnd.py \
+  /usr/local/bin/vpn-run \
+  /usr/local/bin/vpn-ctl \
+  /usr/local/bin/vpn-master \
+  /usr/local/bin/vpn-tray \
+  /usr/local/bin/vpn-sync-desktop \
+  /usr/local/bin/vpn-sync-all-users \
+  /usr/local/bin/vpn-selftest \
+  /usr/local/bin/vpn-make-bundle \
+  /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook \
+  /etc/polkit-1/rules.d/50-vpnd-master.rules \
+  /etc/systemd/user/vpn-tray.service \
+  "$HOME/.config/systemd/user/vpn-tray.service"
+do
+  printf "\n==================== %s ====================\n" "$f" >> "$OUT"
+  if sudo test -f "$f"; then
+    sudo cat "$f" >> "$OUT"
+  else
+    echo "[MISSING]" >> "$OUT"
+  fi
+done
+
+printf "\n==================== REDACTED PROFILES ====================\n" >> "$OUT"
+while IFS= read -r p; do
+  printf "\n--- %s ---\n" "$p" >> "$OUT"
+  sudo sed -E 's/^([[:space:]]*(Private|Preshared)Key[[:space:]]*=[[:space:]]*).*/\1[REDACTED]/I' "$p" >> "$OUT"
+done < <(sudo find /etc/vpnd/profiles -maxdepth 1 -type f -name '*.conf' | sort)
+
+printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====================\n" >> "$OUT"
+{
+  echo "--- boot & uptime ---"
+  cat /proc/sys/kernel/random/boot_id
+  uptime
+  systemctl --version | head -n 1
+  readlink -f /etc/resolv.conf
+  systemctl is-active nftables.service vpnd.service
+  systemctl --user is-active vpn-tray.service
+  echo "--- post-boot startup journal (nftables & vpnd) ---"
+  journalctl -b 0 -u nftables.service -u vpnd.service --no-pager -n 50
+  echo "--- shojiwm vpn-run keybinds ---"
+  grep -n -A 1 -E 'terminal|browser|dolphin|vpn-run' "$HOME/.config/shojiwm/src/index.tsx" 2>/dev/null || true
+  echo "--- ip netns list ---"
+  sudo ip netns list
+  echo "--- nft list table inet app_gate ---"
+  sudo nft list table inet app_gate
+  echo "--- /run/vpnd permissions & user groups ---"
+  ls -la /run/vpnd/
+  id
+  echo "--- vpn-master status ---"
+  vpn-master status 2>&1 || true
+  echo "--- vpn-ctl status ---"
+  vpn-ctl status 2>&1 || true
+  echo "--- vpn-ctl details ---"
+  vpn-ctl details 2>&1 || true
+  echo "--- vpn-selftest (20-point non-root, fresh post-boot) ---"
+  cat "$SELFTEST_LOG"
+} >> "$OUT"
+
+rm -f "$SELFTEST_LOG"
+ls -lh "$OUT"
+grep -iE "(Private|Preshared)Key" "$OUT"
+echo "BUNDLE READY: $OUT"

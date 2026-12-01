@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+import contextlib
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib/vpnd")
+import vpnd
+
+RUN_DIR = Path("/run/vpnd")
+MASTER_STATE_FILE = RUN_DIR / "master-state"
+BYPASS = RUN_DIR / "bypass"
+LOCK_FILE = RUN_DIR / "master.lock"
+TRANSITION_LOCK_FILE = RUN_DIR / "transition.lock"
+NIC_STATE_FILE = RUN_DIR / "disabled-nics.json"
+NFT_CONF = Path("/etc/nftables.conf")
+CONFIG_FILE = Path("/etc/vpnd/config.json")
+SOCK = "/run/vpnd/vpnd.sock"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_PARTIAL_NIC = 3
+EXIT_LOCKED = 4
+
+_LOCK_DEPTH = 0
+_LOCK_FD = None
+
+
+def run(cmd, input_text=None):
+    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, check=False)
+
+
+def _fsync_dir(path: Path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write(path: Path, content: str, mode: int):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chown(tmp, 0, 0)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    _fsync_dir(path.parent)
+
+
+def _write_bypass():
+    _atomic_write(BYPASS, "off\n", 0o644)
+
+
+def _remove_bypass():
+    BYPASS.unlink(missing_ok=True)
+    _fsync_dir(RUN_DIR)
+
+
+def _read_master_state():
+    try:
+        st = MASTER_STATE_FILE.stat()
+        if st.st_uid != 0:
+            return {"state": "degraded", "reason": "untrusted master-state ownership"}
+        data = json.loads(MASTER_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("state") in ("on", "off", "transitioning", "degraded"):
+            return data
+        return {"state": "degraded", "reason": "malformed master-state"}
+    except FileNotFoundError:
+        if BYPASS.exists():
+            return {"state": "degraded", "reason": "bypass marker present without master-state"}
+        return {"state": "on", "reason": "boot-default"}
+    except Exception as e:
+        return {"state": "degraded", "reason": f"unreadable master-state: {e}"}
+
+
+def _set_master_state(state: str, reason: str = "", extra=None):
+    if state not in ("on", "off", "transitioning", "degraded"):
+        raise ValueError(f"Invalid master state: {state}")
+    payload = {
+        "state": state,
+        "reason": reason,
+        "ts": int(time.time()),
+        "pid": os.getpid(),
+    }
+    if extra:
+        payload["details"] = extra
+
+    # Fail-closed invariant:
+    # - Non-OFF states remove bypass FIRST, then commit master-state.
+    # - OFF commits master-state FIRST, then writes bypass.
+    if state != "off":
+        _remove_bypass()
+        _atomic_write(MASTER_STATE_FILE, json.dumps(payload, indent=2) + "\n", 0o644)
+    else:
+        _atomic_write(MASTER_STATE_FILE, json.dumps(payload, indent=2) + "\n", 0o644)
+        _write_bypass()
+
+
+@contextlib.contextmanager
+def master_lock(wait: bool = False):
+    global _LOCK_DEPTH, _LOCK_FD
+    if _LOCK_DEPTH > 0:
+        _LOCK_DEPTH += 1
+        try:
+            yield
+        finally:
+            _LOCK_DEPTH -= 1
+        return
+
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, flags)
+    except Exception:
+        os.close(fd)
+        raise
+
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+
+    _LOCK_FD = fd
+    _LOCK_DEPTH = 1
+    try:
+        yield
+    finally:
+        _LOCK_DEPTH = 0
+        _LOCK_FD = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def transition_lock(timeout: float = 5.0):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+    fd = os.open(str(TRANSITION_LOCK_FILE), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o640)
+    import grp; os.fchown(fd, 0, grp.getgrnam("wheel").gr_gid)
+    os.fchmod(fd, 0o640)
+    acquired = False
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _emergency_nic_scope():
+    # Default "all_non_loopback" intentionally contains physical NICs, USB tethers,
+    # and virtual/container bridges during catastrophic nftables failure.
+    # Set "emergency_nic_scope": "physical_only" in /etc/vpnd/config.json to exclude virtual NICs.
+    try:
+        if CONFIG_FILE.exists():
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if cfg.get("emergency_nic_scope") == "physical_only":
+                return "physical_only"
+    except Exception:
+        pass
+    return "all_non_loopback"
+
+
+def _table_app_gate_present():
+    res = run(["nft", "list", "tables"])
+    if res.returncode != 0:
+        return False, False, res.stderr.strip() or f"nft list tables rc={res.returncode}"
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    return True, ("table inet app_gate" in lines), ""
+
+
+def _is_vpnd_stopped():
+    res = run(["systemctl", "is-active", "vpnd.service"])
+    state = res.stdout.strip()
+    if res.returncode != 0 and state in ("inactive", "failed"):
+        return True, True, state
+    if state in ("active", "activating", "reloading", "deactivating"):
+        return True, False, state
+    return (
+        False,
+        False,
+        f"ambiguous systemctl is-active (rc={res.returncode}, out={state!r}, err={res.stderr.strip()!r})",
+    )
+
+
+def rpc_status(timeout=3.0):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(SOCK)
+        s.sendall((json.dumps({"action": "status"}) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode())
+
+
+def _load_disabled_nics():
+    if not NIC_STATE_FILE.exists():
+        return []
+    try:
+        if NIC_STATE_FILE.stat().st_uid != 0:
+            return []
+        data = json.loads(NIC_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("interfaces"), list):
+            return sorted(set(str(x) for x in data["interfaces"] if isinstance(x, str) and x))
+    except Exception:
+        pass
+    return []
+
+
+def _save_disabled_nics(ifaces):
+    unique = sorted(set(str(x) for x in ifaces if isinstance(x, str) and x))
+    if not unique:
+        NIC_STATE_FILE.unlink(missing_ok=True)
+        _fsync_dir(RUN_DIR)
+        return
+    _atomic_write(NIC_STATE_FILE, json.dumps({"interfaces": unique}, indent=2) + "\n", 0o644)
+
+
+def _disable_external_interfaces():
+    disabled = []
+    failed = []
+    res = run(["ip", "-j", "link", "show"])
+    if res.returncode != 0:
+        return disabled, [{"iface": "*", "error": res.stderr.strip() or "ip link show failed"}]
+    try:
+        links = json.loads(res.stdout)
+    except Exception as e:
+        return disabled, [{"iface": "*", "error": str(e)}]
+
+    scope = _emergency_nic_scope()
+    existing = _load_disabled_nics()
+    targets = []
+    for item in links:
+        ifname = item.get("ifname")
+        if not ifname or ifname == "lo" or "UP" not in item.get("flags", []):
+            continue
+        if scope == "physical_only" and not Path(f"/sys/class/net/{ifname}/device").exists():
+            continue
+        targets.append(ifname)
+
+    # Write-ahead record before changing any interface link state
+    if targets:
+        _save_disabled_nics(existing + targets)
+
+    for ifname in targets:
+        r = run(["ip", "link", "set", "dev", ifname, "down"])
+        if r.returncode != 0:
+            failed.append({"iface": ifname, "error": r.stderr.strip() or f"rc={r.returncode}"})
+
+    verify = run(["ip", "-j", "link", "show"])
+    if verify.returncode != 0:
+        return disabled, failed + [{"iface": "*", "error": "post-disable verification failed"}]
+    post = {item["ifname"]: item.get("flags", []) for item in json.loads(verify.stdout)}
+    failed_names = {x["iface"] for x in failed}
+    for ifname in targets:
+        if "UP" in post.get(ifname, []):
+            if ifname not in failed_names:
+                failed.append({"iface": ifname, "error": "interface still UP after link down"})
+        else:
+            disabled.append(ifname)
+
+    _save_disabled_nics(existing + disabled)
+    return disabled, failed
+
+
+def _restore_disabled_interfaces():
+    recorded = _load_disabled_nics()
+    if not recorded:
+        return [], [], []
+    res = run(["ip", "-j", "link", "show"])
+    if res.returncode != 0:
+        return [], [{"iface": "*", "error": res.stderr.strip() or "ip link show failed"}], []
+    try:
+        present = {item["ifname"]: item.get("flags", []) for item in json.loads(res.stdout)}
+    except Exception as e:
+        return [], [{"iface": "*", "error": str(e)}], []
+
+    restored = []
+    failed = []
+    missing = []
+    to_verify = []
+    for ifname in recorded:
+        if ifname not in present:
+            missing.append(ifname)
+            continue
+        to_verify.append(ifname)
+        r = run(["ip", "link", "set", "dev", ifname, "up"])
+        if r.returncode != 0:
+            failed.append({"iface": ifname, "error": r.stderr.strip() or f"rc={r.returncode}"})
+
+    if to_verify:
+        verify = run(["ip", "-j", "link", "show"])
+        if verify.returncode != 0:
+            return (
+                restored,
+                failed + [{"iface": "*", "error": "post-restore verification failed"}],
+                missing,
+            )
+        post = {item["ifname"]: item.get("flags", []) for item in json.loads(verify.stdout)}
+        failed_names = {x["iface"] for x in failed}
+        for ifname in to_verify:
+            if "UP" in post.get(ifname, []):
+                restored.append(ifname)
+            elif ifname not in failed_names:
+                failed.append({"iface": ifname, "error": "interface still DOWN after link up"})
+
+    remaining = sorted(
+        set([x["iface"] for x in failed if x.get("iface") and x["iface"] != "*"] + missing)
+    )
+    _save_disabled_nics(remaining)
+    return restored, failed, missing
+
+
+def engage_emergency_lockdown(reason: str):
+    # Apply and verify drop-all emergency nftables FIRST so any concurrently resuming
+    # process cannot transmit packets even before master-state updates.
+    emg_res = run(["nft", "-f", "-"], input_text=vpnd.EMERGENCY_LOCKDOWN_NFT)
+    emg_verified = False
+    if emg_res.returncode == 0:
+        orig_run_cmd = vpnd.run_cmd
+
+        def _vrun(cmd, check=True, input_text=None):
+            r = run(cmd, input_text=input_text)
+            if check and r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or f"Command failed: {cmd}")
+            return r
+
+        vpnd.run_cmd = _vrun
+        try:
+            d = vpnd.VPNDaemon()
+            emg_verified = bool(d._verify_emergency_lockdown_active())
+        except Exception:
+            emg_verified = False
+        finally:
+            vpnd.run_cmd = orig_run_cmd
+
+    if emg_verified:
+        ev = {
+            "reason": reason,
+            "emergency_nft_applied": True,
+            "lockdown": True,
+            "lockdown_partial": False,
+            "interfaces_disabled": [],
+            "interfaces_failed": [],
+        }
+        _set_master_state("degraded", reason=f"emergency firewall lockdown: {reason}", extra=ev)
+        return ev
+
+    # Emergency nftables failed: immediately remove bypass and enter DEGRADED before NIC fallback
+    _set_master_state("degraded", reason=f"engaging NIC lockdown: {reason}")
+    disabled, failed = _disable_external_interfaces()
+    ev = {
+        "reason": reason,
+        "emergency_nft_applied": False,
+        "lockdown": len(failed) == 0,
+        "lockdown_partial": len(failed) > 0,
+        "interfaces_disabled": disabled,
+        "interfaces_failed": failed,
+    }
+    mode = "partial NIC fallback" if failed else "full NIC fallback"
+    _set_master_state("degraded", reason=f"{mode}: {reason}", extra=ev)
+    return ev
+
+
+def turn_off(wait_lock: bool = False, transition_lock_timeout: float = 5.0):
+    try:
+        with master_lock(wait=wait_lock):
+            with transition_lock(timeout=transition_lock_timeout) as acquired:
+                if not acquired:
+                    print(
+                        f"VPN Master OFF BUSY: transition.lock held past {transition_lock_timeout:.1f}s timeout; refusing unsynchronized OFF transition",
+                        file=sys.stderr,
+                    )
+                    return EXIT_LOCKED
+
+                _set_master_state("transitioning", reason="stopping vpnd and removing firewall")
+
+                r_stop = run(["systemctl", "stop", "vpnd.service"])
+                if r_stop.returncode != 0:
+                    msg = f"systemctl stop vpnd.service failed: {r_stop.stderr.strip()}"
+                    _set_master_state("degraded", reason=msg)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                ok_st, stopped, st_det = _is_vpnd_stopped()
+                if not ok_st or not stopped:
+                    msg = f"vpnd.service stop not confirmed ({st_det})"
+                    _set_master_state("degraded", reason=msg)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                ok_tb, present, tb_err = _table_app_gate_present()
+                if not ok_tb:
+                    msg = f"cannot inspect nftables state ({tb_err})"
+                    _set_master_state("degraded", reason=msg)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                if present:
+                    r_del = run(["nft", "delete", "table", "inet", "app_gate"])
+                    if r_del.returncode != 0:
+                        msg = f"nft delete table inet app_gate failed: {r_del.stderr.strip()}"
+                        _set_master_state("degraded", reason=msg)
+                        print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                        return EXIT_FAIL
+
+                ok_post, present_post, post_err = _table_app_gate_present()
+                if not ok_post:
+                    msg = f"post-delete nftables inspection failed ({post_err})"
+                    _set_master_state("degraded", reason=msg)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_FAIL
+                if present_post:
+                    msg = "inet app_gate table still present after delete"
+                    _set_master_state("degraded", reason=msg)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                _set_master_state("off", reason="explicit bypass verified")
+                print("VPN Master: OFF (bypass verified)")
+                return EXIT_OK
+    except BlockingIOError:
+        print("VPN Master BUSY: another operation is already in progress", file=sys.stderr)
+        return EXIT_LOCKED
+
+
+def turn_on(status_timeout=15.0, wait_lock: bool = False, transition_lock_timeout: float = 5.0):
+    try:
+        with master_lock(wait=wait_lock):
+            with transition_lock(timeout=transition_lock_timeout) as acquired:
+                if not acquired:
+                    # Do NOT proceed with normal ON or claim ON without synchronization.
+                    # Engage verified emergency lockdown immediately so any paused launcher
+                    # resuming after timeout cannot transmit packets, and stay DEGRADED.
+                    ev = engage_emergency_lockdown(
+                        f"transition.lock timeout ({transition_lock_timeout:.1f}s) — refusing unsynchronized ON transition"
+                    )
+                    print(
+                        f"VPN Master ON ABORTED (transition.lock timeout; emergency lockdown engaged): {json.dumps(ev)}",
+                        file=sys.stderr,
+                    )
+                    return EXIT_FAIL
+
+                # Immediately clear bypass and enter fail-closed transitioning state
+                _set_master_state("transitioning", reason="installing firewall and starting vpnd")
+
+                chk = run(["nft", "-c", "-f", str(NFT_CONF)])
+                if chk.returncode != 0:
+                    ev = engage_emergency_lockdown(f"nft syntax check failed: {chk.stderr.strip()}")
+                    print(f"VPN Master ON FAILED (fail-closed lockdown engaged): {json.dumps(ev)}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                load = run(["nft", "-f", str(NFT_CONF)])
+                if load.returncode != 0:
+                    ev = engage_emergency_lockdown(f"nft load failed: {load.stderr.strip()}")
+                    print(f"VPN Master ON FAILED (fail-closed lockdown engaged): {json.dumps(ev)}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                r_nft = run(["systemctl", "restart", "nftables.service"])
+                if r_nft.returncode != 0:
+                    ev = engage_emergency_lockdown(f"nftables.service restart failed: {r_nft.stderr.strip()}")
+                    print(f"VPN Master ON FAILED (fail-closed lockdown engaged): {json.dumps(ev)}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                r_vpnd = run(["systemctl", "restart", "vpnd.service"])
+                if r_vpnd.returncode != 0:
+                    ev = engage_emergency_lockdown(f"vpnd.service restart failed: {r_vpnd.stderr.strip()}")
+                    print(f"VPN Master ON FAILED (fail-closed lockdown engaged): {json.dumps(ev)}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                deadline = time.time() + status_timeout
+                last_err = "daemon status timeout"
+                verified = False
+                while time.time() < deadline:
+                    try:
+                        st = rpc_status(timeout=2.0)
+                        if (
+                            st.get("ok") is True
+                            and st.get("firewall_ok") is True
+                            and st.get("direct_cgroups_ok", True) is True
+                        ):
+                            verified = True
+                            break
+                        last_err = (
+                            st.get("firewall_error")
+                            or st.get("error")
+                            or f"unhealthy status: direct_cgroups_ok={st.get('direct_cgroups_ok')}"
+                        )
+                    except Exception as e:
+                        last_err = str(e)
+                    time.sleep(0.3)
+
+                if not verified:
+                    ev = engage_emergency_lockdown(f"post-start verification failed: {last_err}")
+                    print(f"VPN Master ON FAILED (fail-closed lockdown engaged): {json.dumps(ev)}", file=sys.stderr)
+                    return EXIT_FAIL
+
+                # Commit verified ON state before restoring previously disabled interfaces
+                _set_master_state("on", reason="default-deny verified")
+
+                restored, restore_failed, restore_missing = _restore_disabled_interfaces()
+                if restore_failed or restore_missing:
+                    print(
+                        f"VPN Master: ON (default-deny verified; NIC restore incomplete: {json.dumps({'restored': restored, 'failed': restore_failed, 'missing': restore_missing})})",
+                        file=sys.stderr,
+                    )
+                    return EXIT_PARTIAL_NIC
+                if restored:
+                    print(f"VPN Master: ON (default-deny verified; restored NICs: {', '.join(restored)})")
+                else:
+                    print("VPN Master: ON (default-deny verified)")
+                return EXIT_OK
+    except BlockingIOError:
+        print("VPN Master BUSY: another operation is already in progress", file=sys.stderr)
+        return EXIT_LOCKED
+
+
+def main():
+    args = sys.argv[1:]
+    wait_lock = "--wait" in args
+    pos = [a for a in args if a != "--wait"]
+    act = pos[0] if pos else "toggle"
+
+    if act == "status":
+        st = _read_master_state()
+        print(json.dumps({
+            "master_state": st,
+            "bypass_exists": BYPASS.exists(),
+            "transition_lock_exists": TRANSITION_LOCK_FILE.exists(),
+            "pending_disabled_nics": _load_disabled_nics(),
+            "emergency_nic_scope": _emergency_nic_scope(),
+        }, indent=2))
+        sys.exit(EXIT_OK)
+
+    if os.geteuid() != 0:
+        print("Must run as root (use pkexec /usr/local/bin/vpn-master ...)", file=sys.stderr)
+        sys.exit(EXIT_FAIL)
+
+    if act == "off":
+        sys.exit(turn_off(wait_lock=wait_lock))
+    elif act == "on":
+        sys.exit(turn_on(wait_lock=wait_lock))
+    elif act == "toggle":
+        try:
+            with master_lock(wait=wait_lock):
+                cur = _read_master_state().get("state")
+                if cur in ("off", "degraded", "transitioning"):
+                    sys.exit(turn_on(wait_lock=wait_lock))
+                else:
+                    sys.exit(turn_off(wait_lock=wait_lock))
+        except BlockingIOError:
+            print("VPN Master BUSY: another operation is already in progress", file=sys.stderr)
+            sys.exit(EXIT_LOCKED)
+    else:
+        print("Usage: vpn-master [on|off|toggle|status] [--wait]", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+
+
+if __name__ == "__main__":
+    main()

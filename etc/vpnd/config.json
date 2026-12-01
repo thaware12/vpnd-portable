@@ -1,0 +1,25 @@
+{
+  "direct_dns": [
+    "1.1.1.1",
+    "9.9.9.9",
+    "2606:4700:4700::1111"
+  ],
+  "single_instance_policy": "block",
+  "multi_instance_apps": [
+    "kitty",
+    "alacritty",
+    "foot",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "bash",
+    "zsh",
+    "sh",
+    "python3",
+    "sleep",
+    "yazi",
+    "thunar"
+  ],
+  "allowed_loopback_tcp_ports": [],
+  "allowed_loopback_udp_ports": []
+}

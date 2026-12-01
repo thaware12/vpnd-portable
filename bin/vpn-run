@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+
+SOCK = "/run/vpnd/vpnd.sock"
+MASTER_STATE = "/run/vpnd/master-state"
+BYPASS = "/run/vpnd/bypass"
+TRANSITION_LOCK = "/run/vpnd/transition.lock"
+
+
+def notify(title, body):
+    subprocess.run(["notify-send", "-u", "critical", title, body], check=False)
+
+
+def acquire_transition_read_lock():
+    try:
+        fd = os.open(TRANSITION_LOCK, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as e:
+        return None, f"cannot open transition lock: {e}"
+    try:
+        st_fd = os.fstat(fd)
+        if st_fd.st_uid != 0:
+            os.close(fd)
+            return None, "untrusted transition lock ownership"
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        st_path = os.stat(TRANSITION_LOCK)
+        if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
+            os.close(fd)
+            return None, "transition lock rotated during acquisition"
+        return fd, None
+    except BlockingIOError:
+        os.close(fd)
+        return None, "Master transition in progress"
+    except OSError as e:
+        os.close(fd)
+        return None, f"transition lock error: {e}"
+
+
+def read_master_state():
+    try:
+        fd = os.open(MASTER_STATE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        try:
+            if os.path.exists(BYPASS):
+                return "degraded", "Bypass marker present without authoritative master-state"
+        except OSError:
+            pass
+        return "on", ""
+    except OSError as e:
+        return "degraded", f"Unreadable master-state: {e}"
+
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != 0:
+            return "degraded", "Untrusted master-state ownership"
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            data = json.load(f)
+        state = data.get("state")
+        reason = data.get("reason", "")
+        if state in ("on", "off", "transitioning", "degraded"):
+            return state, reason
+        return "degraded", f"Invalid master-state value: {state!r}"
+    except Exception as e:
+        return "degraded", f"Unreadable master-state: {e}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def bypass_valid():
+    try:
+        fd = os.open(BYPASS, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        return os.fstat(fd).st_uid == 0
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(12)
+        s.connect(SOCK)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode())
+
+
+def main():
+    raw = sys.argv[1:]
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--app-id", default=None)
+    p.add_argument("--app-name", default=None)
+    p.add_argument("--route", default=None)
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--autostart", action="store_true")
+
+    if "--" in raw:
+        idx = raw.index("--")
+        args = p.parse_args(raw[:idx])
+        cmd = raw[idx + 1:]
+    else:
+        args, cmd = p.parse_known_args(raw)
+
+    if not cmd:
+        print("Usage: vpn-run [--app-id ID] [--route ROUTE] [--autostart] -- <command...>", file=sys.stderr)
+        sys.exit(2)
+
+    app_id = args.app_id or os.path.basename(cmd[0])
+    app_name = args.app_name or app_id
+
+    t_fd, t_err = acquire_transition_read_lock()
+    if t_err is not None and t_err != "missing":
+        if not args.autostart:
+            notify("VPN Master Transitioning (Fail-Closed)", f"Refused to launch {app_name}: {t_err}")
+        sys.exit(1)
+
+    try:
+        m_state, m_reason = read_master_state()
+        if m_state == "off":
+            if t_fd is None:
+                if not args.autostart:
+                    notify(
+                        "VPN Master Lock Missing (Fail-Closed)",
+                        f"Refused to launch {app_name}: transition lock absent",
+                    )
+                sys.exit(1)
+            if bypass_valid():
+                # Hold O_CLOEXEC shared lock right through execve(); kernel releases it atomically on exec
+                try:
+                    os.execvp(cmd[0], cmd)
+                except OSError as e:
+                    if not args.autostart:
+                        notify("VPN Bypass Launch Failed", f"Failed to execute {app_name}: {e}")
+                    sys.exit(1)
+            if not args.autostart:
+                notify("VPN Master State Incomplete (Fail-Closed)", f"Refused to launch {app_name}: bypass marker missing")
+            sys.exit(1)
+
+        if m_state in ("transitioning", "degraded"):
+            if not args.autostart:
+                notify(
+                    f"VPN Master {m_state.upper()} (Fail-Closed)",
+                    f"Refused to launch {app_name}: {m_reason or 'Master is not verified ON'}",
+                )
+            sys.exit(1)
+    finally:
+        if t_fd is not None:
+            try:
+                os.close(t_fd)
+            except OSError:
+                pass
+
+    try:
+        st = rpc({"action": "status"})
+        if not st.get("ok") or not st.get("firewall_ok"):
+            raise RuntimeError(st.get("firewall_error") or st.get("error") or "Daemon/firewall unhealthy")
+    except Exception as e:
+        if not args.autostart:
+            notify("VPN Controller Offline (Fail-Closed)", f"Refused to launch {app_name}: {e}")
+        sys.exit(1)
+
+    state = st["state"]
+    chosen_route = args.route
+
+    if chosen_route is None:
+        if args.autostart:
+            sys.exit(1)
+        if state["follow_global"]:
+            chosen_route = "global"
+        else:
+            saved = state["app_defaults"].get(app_id)
+            if saved and not state["always_open_picker"]:
+                chosen_route = saved
+            else:
+                if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+                    notify("VPN Route Required", f"Headless launch blocked for {app_name} (no display)")
+                    sys.exit(1)
+                pick = subprocess.run(
+                    ["/usr/local/bin/vpn-tray", "--pick", "--app-id", app_id, "--app-name", app_name],
+                    text=True,
+                    capture_output=True,
+                )
+                if pick.returncode != 0 or not pick.stdout.strip():
+                    sys.exit(0)
+                chosen_route = pick.stdout.strip()
+
+    try:
+        res = rpc({
+            "action": "launch",
+            "app_id": app_id,
+            "route": chosen_route,
+            "argv": cmd,
+            "env": dict(os.environ),
+            "force": args.force,
+        })
+        if not res.get("ok"):
+            if not args.autostart:
+                notify("VPN Launch Blocked", res.get("error", "Unknown error"))
+            sys.exit(1)
+    except Exception as e:
+        if not args.autostart:
+            notify("VPN Launch Failed (Fail-Closed)", str(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

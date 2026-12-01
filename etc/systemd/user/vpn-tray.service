@@ -1,0 +1,11 @@
+[Unit]
+Description=Portable VPN System Tray Applet
+After=dbus.socket
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/vpn-tray
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

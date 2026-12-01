@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/applications/*.desktop
+Target = usr/local/share/applications/*.desktop
+Target = etc/xdg/autostart/*.desktop
+
+[Action]
+Description = Synchronizing vpnd desktop and autostart wrappers for all users...
+When = PostTransaction
+Exec = /usr/local/bin/vpn-sync-all-users

@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+import json
+import socket
+import subprocess
+import sys
+
+SOCK = "/run/vpnd/vpnd.sock"
+
+
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(12)
+        s.connect(SOCK)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode())
+
+
+if len(sys.argv) < 2:
+    print("Usage: vpn-ctl <status|details|reload|panel|global-on|global-off|set-global ROUTE>")
+    sys.exit(1)
+
+cmd = sys.argv[1]
+if cmd == "panel":
+    subprocess.Popen(["/usr/local/bin/vpn-tray", "--panel"])
+elif cmd == "status":
+    print(json.dumps(rpc({"action": "status"}), indent=2))
+elif cmd == "details":
+    print(json.dumps(rpc({"action": "details"}), indent=2))
+elif cmd == "reload":
+    print(json.dumps(rpc({"action": "reload"}), indent=2))
+elif cmd == "global-on":
+    print(json.dumps(rpc({"action": "set_global_enabled", "value": True}), indent=2))
+elif cmd == "global-off":
+    print(json.dumps(rpc({"action": "set_global_enabled", "value": False}), indent=2))
+elif cmd == "set-global" and len(sys.argv) >= 3:
+    print(json.dumps(rpc({"action": "set_global_route", "route": sys.argv[2]}), indent=2))
+else:
+    print("Unknown command. For Direct CLI tasks (e.g. pacman), run: vpn-run --route direct -- kitty", file=sys.stderr)
+    sys.exit(1)

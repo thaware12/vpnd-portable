@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+MARKER = "# Managed-by: vpnd-desktop-sync"
+USER_MARKER = "# Managed-by: vpnd-desktop-sync-user"
+AUTO_DIS_MARKER = "# Managed-by: vpnd-autostart-disabled"
+USER_AUTO_DIS_MARKER = "# Managed-by: vpnd-user-autostart-disabled"
+ALL_MARKERS = (MARKER, USER_MARKER, AUTO_DIS_MARKER, USER_AUTO_DIS_MARKER)
+
+VPND_CFG = Path("/etc/vpnd/config.json")
+AUTOSTART_CFG = Path("/etc/vpnd/autostart.json")
+USER_APP_DIR = Path.home() / ".local/share/applications"
+USER_AUTO_DIR = Path.home() / ".config/autostart"
+BACKUP_ROOT = Path.home() / ".local/share/vpnd-desktop-backups"
+SKIP_IDS = {"vpn-picker", "vpn-tray"}
+
+APP_SRC_DIRS = [
+    Path("/usr/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local/share/flatpak/exports/share/applications",
+]
+
+AUTO_SRC_DIRS = [
+    Path("/etc/xdg/autostart"),
+]
+
+TERMINAL_CANDIDATES = [
+    ("xdg-terminal-exec", []),
+    ("kitty", ["--"]),
+    ("alacritty", ["-e"]),
+    ("foot", ["--"]),
+    ("ghostty", ["-e"]),
+    ("wezterm", ["start", "--"]),
+    ("konsole", ["-e"]),
+    ("gnome-terminal", ["--"]),
+    ("xfce4-terminal", ["-x"]),
+    ("ptyxis", ["--"]),
+    ("lxterminal", ["-e"]),
+    ("mate-terminal", ["-x"]),
+    ("tilix", ["-e"]),
+    ("sakura", ["-e"]),
+    ("rio", ["-e"]),
+    ("st", ["-e"]),
+    ("urxvt", ["-e"]),
+    ("xterm", ["-e"]),
+]
+
+
+def _resolve_terminal_spec(spec: str):
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    try:
+        parts = shlex.split(spec)
+    except ValueError:
+        return None
+    if not parts or not shutil.which(parts[0]):
+        return None
+    if len(parts) > 1:
+        return " ".join(parts)
+    base = Path(parts[0]).name
+    for name, flags in TERMINAL_CANDIDATES:
+        if base == name:
+            return " ".join([parts[0], *flags])
+    return f"{parts[0]} -e"
+
+
+def detect_terminal_prefix():
+    if VPND_CFG.exists():
+        try:
+            cfg = json.loads(VPND_CFG.read_text(encoding="utf-8"))
+            cfg_term = _resolve_terminal_spec(cfg.get("terminal", ""))
+            if cfg_term:
+                return cfg_term
+        except Exception:
+            pass
+    env_term = _resolve_terminal_spec(os.environ.get("TERMINAL", ""))
+    if env_term:
+        return env_term
+    for name, flags in TERMINAL_CANDIDATES:
+        if shutil.which(name):
+            return " ".join([name, *flags])
+    return None
+
+
+def _backup_user_file(kind: str, path: Path, orig_text: str):
+    lines = orig_text.splitlines()
+    if any(m in lines for m in ALL_MARKERS):
+        return
+    bak_dir = BACKUP_ROOT / kind
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(BACKUP_ROOT, 0o700)
+    os.chmod(bak_dir, 0o700)
+    bak_path = bak_dir / path.name
+    if not bak_path.exists():
+        bak_path.write_text(orig_text, encoding="utf-8")
+
+
+def wrap_desktop(text: str, app_id: str, extra_args: str, marker: str = MARKER) -> str:
+    name_m = re.search(r"^Name=(.+)$", text, re.M)
+    app_name = name_m.group(1).strip() if name_m else app_id
+    is_term = bool(re.search(r"^Terminal=true\s*$", text, re.M))
+    term_prefix = detect_terminal_prefix() if is_term else None
+    if is_term and term_prefix is None:
+        print(
+            f"[vpn-sync-desktop] Warning: no supported terminal emulator found for '{app_id}'; keeping Terminal=true",
+            file=sys.stderr,
+        )
+
+    out_lines = [marker]
+    for line in text.splitlines():
+        if line in ALL_MARKERS:
+            continue
+        if line.startswith("DBusActivatable="):
+            continue
+        if is_term and term_prefix and line.startswith("Terminal="):
+            line = "Terminal=false"
+        if line.startswith("Exec="):
+            orig = line[5:].strip()
+            if not orig.startswith("/usr/local/bin/vpn-run"):
+                safe_name = app_name.replace('"', '\\"')
+                wrapped = f"{term_prefix} {orig}" if (is_term and term_prefix) else orig
+                line = (
+                    f'Exec=/usr/local/bin/vpn-run --app-id "{app_id}" '
+                    f'--app-name "{safe_name}" {extra_args}-- {wrapped}'
+                )
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+
+def sync_apps():
+    USER_APP_DIR.mkdir(parents=True, exist_ok=True)
+    found = {}
+    for sdir in APP_SRC_DIRS:
+        if not sdir.exists():
+            continue
+        for src in sdir.glob("*.desktop"):
+            found[src.name] = src
+
+    valid_sys = set()
+    for fname, src in found.items():
+        app_id = src.stem
+        if app_id in SKIP_IDS:
+            continue
+        text = src.read_text(errors="ignore")
+        if "NoDisplay=true" in text or "Type=Application" not in text:
+            continue
+        valid_sys.add(fname)
+        dst = USER_APP_DIR / fname
+        if dst.exists():
+            existing_txt = dst.read_text(errors="ignore")
+            if MARKER not in existing_txt:
+                if "Exec=/usr/local/bin/vpn-run " not in existing_txt:
+                    _backup_user_file("applications", dst, existing_txt)
+                    dst.write_text(wrap_desktop(existing_txt, app_id, "", USER_MARKER))
+                continue
+        dst.write_text(wrap_desktop(text, app_id, "", MARKER))
+
+    for dst in USER_APP_DIR.glob("*.desktop"):
+        try:
+            txt = dst.read_text(errors="ignore")
+        except OSError:
+            continue
+        if dst.name not in valid_sys and MARKER in txt:
+            dst.unlink(missing_ok=True)
+            continue
+        if dst.name not in valid_sys and dst.stem not in SKIP_IDS:
+            if "NoDisplay=true" in txt or "Type=Application" not in txt:
+                continue
+            if "Exec=/usr/local/bin/vpn-run " not in txt:
+                _backup_user_file("applications", dst, txt)
+                dst.write_text(wrap_desktop(txt, dst.stem, "", USER_MARKER))
+
+
+def _set_hidden_inplace(text: str, hidden: bool) -> str:
+    lines = [
+        l for l in text.splitlines()
+        if l not in (USER_AUTO_DIS_MARKER, USER_MARKER)
+        and not re.match(r"^Hidden\s*=", l)
+    ]
+    out = [USER_AUTO_DIS_MARKER] if hidden else []
+    inserted = False
+    for line in lines:
+        out.append(line)
+        if hidden and not inserted and line.strip() == "[Desktop Entry]":
+            out.append("Hidden=true")
+            inserted = True
+    if hidden and not inserted:
+        out.append("Hidden=true")
+    return "\n".join(out) + "\n"
+
+
+def sync_autostart():
+    USER_AUTO_DIR.mkdir(parents=True, exist_ok=True)
+    policy = {}
+    if AUTOSTART_CFG.exists():
+        try:
+            policy = json.loads(AUTOSTART_CFG.read_text())
+        except Exception:
+            policy = {}
+
+    sys_sources = {}
+    for sdir in AUTO_SRC_DIRS:
+        if sdir.exists():
+            for src in sdir.glob("*.desktop"):
+                sys_sources[src.stem] = src
+
+    valid_sys_files = set()
+    for app_id, src in sys_sources.items():
+        if app_id in SKIP_IDS:
+            continue
+        valid_sys_files.add(src.name)
+        dst = USER_AUTO_DIR / src.name
+        if dst.exists():
+            existing_txt = dst.read_text(errors="ignore")
+            if MARKER not in existing_txt and AUTO_DIS_MARKER not in existing_txt:
+                _backup_user_file("autostart", dst, existing_txt)
+                if app_id in policy:
+                    route = policy[app_id]
+                    cleaned = _set_hidden_inplace(existing_txt, hidden=False)
+                    dst.write_text(
+                        wrap_desktop(cleaned, app_id, f'--autostart --route "{route}" ', USER_MARKER)
+                    )
+                else:
+                    if USER_AUTO_DIS_MARKER not in existing_txt or not re.search(
+                        r"^Hidden\s*=\s*true\s*$", existing_txt, re.M
+                    ):
+                        dst.write_text(_set_hidden_inplace(existing_txt, hidden=True))
+                continue
+        if app_id in policy:
+            route = policy[app_id]
+            text = src.read_text(errors="ignore")
+            dst.write_text(wrap_desktop(text, app_id, f'--autostart --route "{route}" ', MARKER))
+        else:
+            dst.write_text(
+                f"{AUTO_DIS_MARKER}\n[Desktop Entry]\nType=Application\nHidden=true\n"
+            )
+
+    for dst in USER_AUTO_DIR.glob("*.desktop"):
+        try:
+            txt = dst.read_text(errors="ignore")
+        except OSError:
+            continue
+        if dst.name in valid_sys_files or dst.stem in SKIP_IDS:
+            continue
+        if MARKER in txt or AUTO_DIS_MARKER in txt:
+            dst.unlink(missing_ok=True)
+            continue
+        if dst.stem in policy:
+            route = policy[dst.stem]
+            _backup_user_file("autostart", dst, txt)
+            cleaned = _set_hidden_inplace(txt, hidden=False)
+            dst.write_text(wrap_desktop(cleaned, dst.stem, f'--autostart --route "{route}" ', USER_MARKER))
+        else:
+            if not re.search(r"^Hidden\s*=\s*true\s*$", txt, re.M):
+                _backup_user_file("autostart", dst, txt)
+                dst.write_text(_set_hidden_inplace(txt, hidden=True))
+
+
+def _fallback_unwrap_text(txt: str, was_auto_dis: bool) -> str:
+    out = []
+    for line in txt.splitlines():
+        if line in ALL_MARKERS:
+            continue
+        if was_auto_dis and re.match(r"^Hidden\s*=\s*true\s*$", line):
+            continue
+        if line.startswith("Exec=/usr/local/bin/vpn-run ") and " -- " in line:
+            line = "Exec=" + line.split(" -- ", 1)[1]
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def restore_desktop():
+    for kind, target_dir in (("applications", USER_APP_DIR), ("autostart", USER_AUTO_DIR)):
+        if not target_dir.is_dir():
+            continue
+        bak_dir = BACKUP_ROOT / kind
+        for f in target_dir.glob("*.desktop"):
+            try:
+                txt = f.read_text(errors="ignore")
+            except OSError:
+                continue
+            lines = txt.splitlines()
+            first = lines[0] if lines else ""
+            bak = bak_dir / f.name
+            if first in (MARKER, AUTO_DIS_MARKER):
+                if bak.is_file():
+                    f.write_text(bak.read_text(errors="ignore"), encoding="utf-8")
+                    bak.unlink(missing_ok=True)
+                else:
+                    f.unlink(missing_ok=True)
+                continue
+            if first in (USER_MARKER, USER_AUTO_DIS_MARKER) or any(
+                m in lines for m in (USER_MARKER, USER_AUTO_DIS_MARKER)
+            ):
+                if bak.is_file():
+                    f.write_text(bak.read_text(errors="ignore"), encoding="utf-8")
+                    bak.unlink(missing_ok=True)
+                else:
+                    f.write_text(
+                        _fallback_unwrap_text(txt, first == USER_AUTO_DIS_MARKER),
+                        encoding="utf-8",
+                    )
+        if bak_dir.is_dir():
+            try:
+                bak_dir.rmdir()
+            except OSError:
+                pass
+    if BACKUP_ROOT.is_dir():
+        try:
+            BACKUP_ROOT.rmdir()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--restore", action="store_true")
+    args = ap.parse_args()
+    if args.restore:
+        restore_desktop()
+    else:
+        sync_apps()
+        sync_autostart()

@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+SOCK = "/run/vpnd/vpnd.sock"
+BYPASS_FILE = "/run/vpnd/bypass"
+MASTER_STATE_FILE = "/run/vpnd/master-state"
+NIC_STATE_FILE = "/run/vpnd/disabled-nics.json"
+SNI_IFACE = "org.kde.StatusNotifierItem"
+MENU_IFACE = "com.canonical.dbusmenu"
+WATCHER_BUS = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+
+CSS = """
+window {
+    background-color: rgba(20, 22, 30, 0.95);
+    color: #eceff4;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.title { font-size: 15px; font-weight: 700; }
+.subtitle { font-size: 12px; opacity: 0.75; }
+.section { font-size: 11px; font-weight: 700; opacity: 0.6; letter-spacing: 0.6px; }
+.status-ok { color: #a3be8c; font-size: 12px; font-weight: 600; }
+.status-warn { color: #ebcb8b; font-size: 12px; font-weight: 600; }
+.status-off { color: #bf616a; font-size: 12px; font-weight: 600; }
+.mono { font-family: monospace; font-size: 11px; opacity: 0.85; }
+button.route-btn { padding: 8px 12px; border-radius: 8px; }
+"""
+
+
+def read_master_state():
+    try:
+        st = os.stat(MASTER_STATE_FILE)
+        if st.st_uid != 0:
+            return "degraded", "Untrusted master-state ownership"
+        data = json.loads(Path(MASTER_STATE_FILE).read_text(encoding="utf-8"))
+        state = data.get("state")
+        reason = data.get("reason", "")
+        if state in ("on", "off", "transitioning", "degraded"):
+            return state, reason
+        return "degraded", "Invalid master-state"
+    except FileNotFoundError:
+        try:
+            if os.path.exists(BYPASS_FILE):
+                return "degraded", "Bypass marker present without master-state"
+        except OSError:
+            pass
+        return "on", ""
+    except Exception as e:
+        return "degraded", str(e)
+
+
+def is_bypass():
+    state, _ = read_master_state()
+    if state != "off":
+        return False
+    try:
+        return os.path.exists(BYPASS_FILE) and os.stat(BYPASS_FILE).st_uid == 0
+    except OSError:
+        return False
+
+
+def pending_disabled_nics():
+    try:
+        if not os.path.exists(NIC_STATE_FILE) or os.stat(NIC_STATE_FILE).st_uid != 0:
+            return []
+        data = json.loads(Path(NIC_STATE_FILE).read_text())
+        if isinstance(data, dict) and isinstance(data.get("interfaces"), list):
+            return sorted(set(str(x) for x in data["interfaces"] if isinstance(x, str) and x))
+    except Exception:
+        pass
+    return []
+
+
+def run_master_cmd(action: str):
+    return subprocess.run(
+        ["pkexec", "/usr/local/bin/vpn-master", action],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def trigger_master_async(action: str = "toggle"):
+    subprocess.Popen(["pkexec", "/usr/local/bin/vpn-master", action])
+
+
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        s.connect(SOCK)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode())
+
+
+def fmt_bytes(n):
+    for u in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def _load_gtk():
+    from ctypes import CDLL
+    try:
+        CDLL("libgtk4-layer-shell.so")
+    except OSError:
+        pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, Gdk, Gio, GLib
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as LayerShell
+    except Exception:
+        LayerShell = None
+    return Gtk, Gdk, Gio, GLib, LayerShell
+
+
+def _setup_window(win, Gtk, Gdk, LayerShell, anchor_top_right=False, namespace="vpnd-picker"):
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+    win.set_resizable(False)
+    win.set_decorated(False)
+    if LayerShell and LayerShell.is_supported() and os.environ.get("VPND_NO_LAYER_SHELL") != "1":
+        LayerShell.init_for_window(win)
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_namespace(win, namespace)
+        if anchor_top_right:
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            try:
+                LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
+                LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, True)
+                LayerShell.set_margin(win, LayerShell.Edge.TOP, 8)
+                LayerShell.set_margin(win, LayerShell.Edge.RIGHT, 12)
+            except Exception:
+                pass
+        else:
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+
+    key = Gtk.EventControllerKey()
+    key.connect(
+        "key-pressed",
+        lambda _c, kv, _kc, _st: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False,
+    )
+    win.add_controller(key)
+
+
+def run_route_picker(app_id, app_name):
+    Gtk, Gdk, Gio, _GLib, LayerShell = _load_gtk()
+    st = rpc({"action": "status"})
+    state = st["state"]
+    profiles = st["profiles"]
+    current_default = state["app_defaults"].get(app_id)
+    chosen = {"route": None}
+
+    app = Gtk.Application(application_id="dev.vpnd.picker", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(a):
+        win = Gtk.ApplicationWindow(application=a, title=f"Route — {app_name}")
+        win.set_default_size(380, -1)
+        _setup_window(win, Gtk, Gdk, LayerShell, anchor_top_right=False, namespace="vpnd-picker")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(root, f"set_margin_{m}")(16)
+
+        t = Gtk.Label(label=app_name, xalign=0)
+        t.add_css_class("title")
+        sub = Gtk.Label(label="Click a route to launch once · Tick Default to save", xalign=0)
+        sub.add_css_class("subtitle")
+        root.append(t)
+        root.append(sub)
+
+        options = [
+            ("global", f"Use Global VPN Settings ({st['effective_global']})"),
+            ("direct", "Direct Internet"),
+            ("offline", "No Internet"),
+        ] + [(p, f"WireGuard — {p}.conf") for p in profiles]
+
+        checks = {}
+        updating = {"busy": False}
+
+        def on_check_toggled(btn, route_key):
+            if updating["busy"]:
+                return
+            updating["busy"] = True
+            if btn.get_active():
+                for rk, cb in checks.items():
+                    if rk != route_key:
+                        cb.set_active(False)
+                rpc({"action": "set_app_default", "app_id": app_id, "route": route_key})
+            else:
+                rpc({"action": "set_app_default", "app_id": app_id, "route": None})
+            updating["busy"] = False
+
+        for route_key, label in options:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            btn = Gtk.Button(label=label)
+            btn.set_hexpand(True)
+            btn.add_css_class("route-btn")
+
+            def on_click(_b, rk=route_key):
+                chosen["route"] = rk
+                win.close()
+
+            btn.connect("clicked", on_click)
+            cb = Gtk.CheckButton(label="Default")
+            cb.set_active(current_default == route_key)
+            cb.connect("toggled", on_check_toggled, route_key)
+            checks[route_key] = cb
+
+            row.append(btn)
+            row.append(cb)
+            root.append(row)
+
+        cancel = Gtk.Button(label="Cancel (Esc)")
+        cancel.connect("clicked", lambda _b: win.close())
+        root.append(cancel)
+
+        win.set_child(root)
+        win.present()
+
+    app.connect("activate", on_activate)
+    app.run(None)
+    if chosen["route"]:
+        print(chosen["route"])
+        sys.exit(0)
+    sys.exit(1)
+
+
+def _panel_pid_file():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime) / "vpnd-panel.pid"
+
+
+def _toggle_existing_panel():
+    pf = _panel_pid_file()
+    if pf.exists():
+        try:
+            pid = int(pf.read_text().strip())
+            if pid != os.getpid():
+                os.kill(pid, signal.SIGTERM)
+                pf.unlink(missing_ok=True)
+                return True
+        except Exception:
+            pf.unlink(missing_ok=True)
+    return False
+
+
+def run_panel():
+    if _toggle_existing_panel():
+        sys.exit(0)
+
+    pf = _panel_pid_file()
+    pf.write_text(str(os.getpid()))
+
+    Gtk, Gdk, Gio, GLib, LayerShell = _load_gtk()
+    app = Gtk.Application(application_id="dev.vpnd.panel", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(a):
+        win = Gtk.ApplicationWindow(application=a, title="VPN Controller")
+        win.set_default_size(360, -1)
+        _setup_window(win, Gtk, Gdk, LayerShell, anchor_top_right=True, namespace="vpnd-panel")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(root, f"set_margin_{m}")(16)
+
+        hdr = Gtk.Label(label="VPN Controller", xalign=0)
+        hdr.add_css_class("title")
+        root.append(hdr)
+
+        status_lbl = Gtk.Label(label="Checking status...", xalign=0, wrap=True)
+        root.append(status_lbl)
+
+        def make_switch_row(lbl_txt, sub_txt=None):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+            lbl = Gtk.Label(label=lbl_txt, xalign=0)
+            col.append(lbl)
+            if sub_txt:
+                sub = Gtk.Label(label=sub_txt, xalign=0)
+                sub.add_css_class("subtitle")
+                col.append(sub)
+            sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+            row.append(col)
+            row.append(sw)
+            return row, sw
+
+        row_master, sw_master = make_switch_row(
+            "VPN System (Master)",
+            "OFF disables firewall & runs full bypass",
+        )
+        root.append(row_master)
+        root.append(Gtk.Separator())
+
+        sec_route = Gtk.Label(label="ROUTING CONTROLS", xalign=0)
+        sec_route.add_css_class("section")
+        root.append(sec_route)
+
+        row_global, sw_global = make_switch_row("Global VPN")
+        root.append(row_global)
+
+        route_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        route_lbl = Gtk.Label(label="Global Route", xalign=0, hexpand=True)
+        dd_route = Gtk.DropDown()
+        route_box.append(route_lbl)
+        route_box.append(dd_route)
+        root.append(route_box)
+
+        row_follow, sw_follow = make_switch_row("Follow Global VPN")
+        root.append(row_follow)
+
+        row_always, sw_always = make_switch_row("Always Open Route List")
+        root.append(row_always)
+
+        root.append(Gtk.Separator())
+
+        sec_info = Gtk.Label(label="TUNNELS & ACTIVE APPS", xalign=0)
+        sec_info.add_css_class("section")
+        root.append(sec_info)
+
+        info_lbl = Gtk.Label(label="", xalign=0, wrap=True)
+        info_lbl.add_css_class("mono")
+        root.append(info_lbl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_refresh = Gtk.Button(label="Refresh", hexpand=True)
+        btn_reload = Gtk.Button(label="Reload Configs", hexpand=True)
+        btn_close = Gtk.Button(label="Close", hexpand=True)
+        btn_row.append(btn_refresh)
+        btn_row.append(btn_reload)
+        btn_row.append(btn_close)
+        root.append(btn_row)
+
+        ctx = {"busy": False, "route_keys": [], "master_working": False}
+
+        def set_status_style(text, cls):
+            for c in ("status-ok", "status-warn", "status-off"):
+                status_lbl.remove_css_class(c)
+            status_lbl.add_css_class(cls)
+            status_lbl.set_text(text)
+
+        def set_routing_sensitive(enabled, follow_val=False):
+            sw_global.set_sensitive(enabled)
+            dd_route.set_sensitive(enabled)
+            sw_follow.set_sensitive(enabled)
+            sw_always.set_sensitive(enabled and (not follow_val))
+            btn_reload.set_sensitive(enabled)
+
+        def refresh_ui(_=None):
+            if ctx["master_working"]:
+                return False
+            ctx["busy"] = True
+            try:
+                if is_bypass():
+                    sw_master.set_active(False)
+                    sw_master.set_sensitive(True)
+                    set_status_style("○ Master OFF — Full Bypass Mode (No Firewall)", "status-off")
+                    set_routing_sensitive(False)
+                    info_lbl.set_text("Firewall and VPN namespaces are paused.")
+                    return False
+
+                st = rpc({"action": "status"})
+                state = st["state"]
+                profiles = st["profiles"]
+                eff = st["effective_global"]
+                fw_ok = st.get("firewall_ok", False)
+                dcg_ok = st.get("direct_cgroups_ok", True)
+                missing_dcg = st.get("missing_direct_cgroups") or []
+                active = st.get("active_units") or {}
+
+                sw_master.set_active(True)
+                sw_master.set_sensitive(True)
+
+                if not fw_ok:
+                    set_status_style(f"⚠ Firewall Error: {st.get('firewall_error')}", "status-off")
+                elif not dcg_ok:
+                    set_status_style(f"⚠ Direct Degraded ({len(missing_dcg)} blocked) · Global: {eff}", "status-warn")
+                else:
+                    set_status_style(f"● Active · Global: {eff} (FW OK · Direct OK)", "status-ok")
+
+                sw_global.set_active(bool(state["global_enabled"]))
+                sw_follow.set_active(bool(state["follow_global"]))
+                sw_always.set_active(bool(state["always_open_picker"]))
+
+                route_keys = profiles + ["direct", "offline"]
+                route_labels = [f"{p}.conf" for p in profiles] + ["Direct Internet", "No Internet"]
+                ctx["route_keys"] = route_keys
+                dd_route.set_model(Gtk.StringList.new(route_labels))
+                if state["global_route"] in route_keys:
+                    dd_route.set_selected(route_keys.index(state["global_route"]))
+
+                set_routing_sensitive(True, follow_val=bool(state["follow_global"]))
+
+                lines = []
+                try:
+                    det = rpc({"action": "details"})["details"]
+                    for pname, info in det["tunnels"].items():
+                        age = f"{info['handshake_age_s']}s ago" if info["handshake_age_s"] is not None else "no handshake"
+                        lines.append(f"{pname}: {age} | ↓{fmt_bytes(info['rx_bytes'])} ↑{fmt_bytes(info['tx_bytes'])}")
+                except Exception:
+                    pass
+
+                if active:
+                    app_list = ", ".join(f"{m['app_id']}→{m['route']}" for m in list(active.values())[:6])
+                    lines.append(f"Apps ({len(active)}): {app_list}")
+                else:
+                    lines.append("Apps: none active")
+
+                if missing_dcg:
+                    lines.append("Blocked Direct: " + ", ".join(str(x.get("unit")) for x in missing_dcg[:3]))
+
+                info_lbl.set_text("\n".join(lines))
+            except Exception as e:
+                sw_master.set_active(not is_bypass())
+                sw_master.set_sensitive(True)
+                set_status_style(f"⚠ Daemon Offline (Fail-Closed): {e}", "status-off")
+                set_routing_sensitive(False)
+                info_lbl.set_text("Toggle Master ON to restore, or check vpnd.service.")
+            finally:
+                ctx["busy"] = False
+            return False
+
+        def on_master_toggled(_sw, val):
+            if ctx["busy"] or ctx["master_working"]:
+                return False
+            ctx["master_working"] = True
+            sw_master.set_sensitive(False)
+            set_routing_sensitive(False)
+            action = "on" if val else "off"
+            set_status_style(
+                "Starting VPN System & verifying firewall..." if val else "Stopping VPN System (entering bypass)...",
+                "status-warn",
+            )
+
+            def worker():
+                res = run_master_cmd(action)
+
+                def finish():
+                    ctx["master_working"] = False
+                    if res.returncode != 0:
+                        err_msg = (res.stderr or res.stdout or "vpn-master failed").strip().splitlines()[-1]
+                        set_status_style(f"⚠ Failed: {err_msg}", "status-off")
+                        GLib.timeout_add(600, refresh_ui)
+                    else:
+                        refresh_ui()
+                    return False
+
+                GLib.idle_add(finish)
+
+            threading.Thread(target=worker, daemon=True).start()
+            return False
+
+        def on_global_toggled(_sw, val):
+            if ctx["busy"]:
+                return False
+            try:
+                rpc({"action": "set_global_enabled", "value": bool(val)})
+            except Exception:
+                pass
+            GLib.idle_add(refresh_ui)
+            return False
+
+        def on_route_selected(dd, _pspec):
+            if ctx["busy"]:
+                return
+            idx = dd.get_selected()
+            if 0 <= idx < len(ctx["route_keys"]):
+                try:
+                    rpc({"action": "set_global_route", "route": ctx["route_keys"][idx]})
+                except Exception:
+                    pass
+                GLib.idle_add(refresh_ui)
+
+        def on_follow_toggled(_sw, val):
+            if ctx["busy"]:
+                return False
+            try:
+                rpc({"action": "set_follow_global", "value": bool(val)})
+            except Exception:
+                pass
+            GLib.idle_add(refresh_ui)
+            return False
+
+        def on_always_toggled(_sw, val):
+            if ctx["busy"]:
+                return False
+            try:
+                rpc({"action": "set_always_open_picker", "value": bool(val)})
+            except Exception:
+                pass
+            GLib.idle_add(refresh_ui)
+            return False
+
+        def on_reload(_b):
+            btn_reload.set_sensitive(False)
+
+            def worker():
+                try:
+                    rpc({"action": "reload"})
+                except Exception:
+                    pass
+                GLib.idle_add(refresh_ui)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        sw_master.connect("state-set", on_master_toggled)
+        sw_global.connect("state-set", on_global_toggled)
+        dd_route.connect("notify::selected", on_route_selected)
+        sw_follow.connect("state-set", on_follow_toggled)
+        sw_always.connect("state-set", on_always_toggled)
+        btn_refresh.connect("clicked", lambda _b: refresh_ui())
+        btn_reload.connect("clicked", on_reload)
+        btn_close.connect("clicked", lambda _b: win.close())
+
+        refresh_ui()
+        win.set_child(root)
+        win.present()
+
+    def _on_term(_sig, _frm):
+        app.quit()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    app.connect("activate", on_activate)
+    try:
+        app.run(None)
+    finally:
+        pf.unlink(missing_ok=True)
+
+
+def run_tray():
+    import dbus
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    class DBusMenu(dbus.service.Object):
+        def __init__(self, bus, tray):
+            super().__init__(bus, "/MenuBar")
+            self.tray = tray
+            self.revision = 1
+            self.actions = {}
+            self.master_busy = False
+            self.last_master_notice = None
+
+        def _item(self, iid, props, children=None):
+            p = {k: v for k, v in props.items()}
+            ch = [dbus.Struct(c, signature="(ia{sv}av)") for c in (children or [])]
+            return (dbus.Int32(iid), dbus.Dictionary(p, signature="sv"), dbus.Array(ch, signature="v"))
+
+        def _toggle_master(self, target_action):
+            if self.master_busy:
+                return
+            self.master_busy = True
+            self.last_master_notice = None
+            self.bump()
+
+            def worker():
+                res = run_master_cmd(target_action)
+                if res.returncode == 0:
+                    notice = None
+                elif res.returncode == 3:
+                    notice = "NIC restore incomplete — click Retry"
+                elif res.returncode == 4:
+                    notice = "Master busy — another operation is running"
+                else:
+                    lines = (res.stderr or res.stdout or f"rc={res.returncode}").strip().splitlines()
+                    notice = (lines[-1][:96] if lines else f"Master command failed (rc={res.returncode})")
+
+                def done():
+                    self.master_busy = False
+                    self.last_master_notice = notice
+                    self.bump()
+                    return False
+
+                GLib.idle_add(done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _build_layout(self):
+            self.actions = {}
+            m_state, m_reason = read_master_state()
+            bypass = is_bypass()
+            pending_nics = pending_disabled_nics()
+            try:
+                st = rpc({"action": "status"})
+                state = st["state"]
+                profiles = st["profiles"]
+                eff = st["effective_global"]
+                active = st["active_units"]
+                fw_ok = st.get("firewall_ok", False)
+                dcg_ok = st.get("direct_cgroups_ok", True)
+                missing_dcg = st.get("missing_direct_cgroups") or []
+                ok = True
+            except Exception as e:
+                ok = False
+                err = str(e)
+
+            master_lbl = (
+                "VPN System (Master): Switching..."
+                if self.master_busy
+                else "VPN System (Master ON/OFF)"
+            )
+            checked = 1 if (m_state == "on" and not bypass) else 0
+            next_act = "off" if checked == 1 else "on"
+            items = [
+                self._item(6, {
+                    "label": master_lbl,
+                    "enabled": dbus.Boolean(not self.master_busy),
+                    "toggle-type": "checkmark",
+                    "toggle-state": dbus.Int32(checked),
+                }),
+            ]
+            self.actions[6] = lambda act=next_act: self._toggle_master(act)
+
+            if m_state in ("degraded", "transitioning"):
+                tag = "DEGRADED" if m_state == "degraded" else "TRANSITION INTERRUPTED"
+                items.append(self._item(700, {
+                    "label": f"⚠ Master {tag}: {(m_reason or 'Fail-closed')[:70]}",
+                    "enabled": False,
+                }))
+
+            if pending_nics:
+                items.append(self._item(701, {
+                    "label": f"⚠ NIC Restore Pending: {', '.join(pending_nics[:4])}",
+                    "enabled": False,
+                }))
+                items.append(self._item(702, {
+                    "label": "Retry NIC Restore (Master ON)",
+                    "enabled": dbus.Boolean(not self.master_busy),
+                }))
+                self.actions[702] = lambda: self._toggle_master("on")
+            elif self.last_master_notice:
+                items.append(self._item(703, {
+                    "label": f"⚠ {self.last_master_notice}",
+                    "enabled": False,
+                }))
+
+            items.append(self._item(7, {"type": "separator"}))
+
+            if not ok:
+                if bypass:
+                    status_lbl = "Status: OFF (Bypass Mode)"
+                elif m_state in ("degraded", "transitioning"):
+                    status_lbl = f"Status: {m_state.upper()} (Launches Blocked)"
+                else:
+                    status_lbl = f"Daemon Offline: {err}"
+                items.append(self._item(8, {"label": status_lbl, "enabled": False}))
+                return self._item(0, {}, items)
+
+            fw_tag = "FW OK" if fw_ok else "FW ERROR"
+            dcg_tag = "Direct OK" if dcg_ok else f"Direct DEGRADED ({len(missing_dcg)})"
+            items.append(self._item(10, {"label": f"Global Route: {eff} ({fw_tag} · {dcg_tag})", "enabled": False}))
+            if missing_dcg:
+                mid = 12
+                for item in missing_dcg[:5]:
+                    items.append(self._item(mid, {"label": f"⚠ Direct Blocked: {item.get('unit')}", "enabled": False}))
+                    mid += 1
+            items.append(self._item(11, {"type": "separator"}))
+
+            items.append(self._item(20, {
+                "label": "Global VPN",
+                "toggle-type": "checkmark",
+                "toggle-state": dbus.Int32(1 if state["global_enabled"] else 0),
+            }))
+            self.actions[20] = lambda: rpc({"action": "set_global_enabled", "value": not state["global_enabled"]})
+
+            route_children = []
+            rid = 100
+            for prof_name in profiles:
+                route_children.append(self._item(rid, {
+                    "label": f"{prof_name}.conf",
+                    "toggle-type": "radio",
+                    "toggle-state": dbus.Int32(1 if state["global_route"] == prof_name else 0),
+                }))
+                self.actions[rid] = (lambda prof=prof_name: rpc({"action": "set_global_route", "route": prof}))
+                rid += 1
+            route_children.append(self._item(rid, {
+                "label": "Direct Internet",
+                "toggle-type": "radio",
+                "toggle-state": dbus.Int32(1 if state["global_route"] == "direct" else 0),
+            }))
+            self.actions[rid] = lambda: rpc({"action": "set_global_route", "route": "direct"})
+            rid += 1
+            route_children.append(self._item(rid, {
+                "label": "No Internet",
+                "toggle-type": "radio",
+                "toggle-state": dbus.Int32(1 if state["global_route"] == "offline" else 0),
+            }))
+            self.actions[rid] = lambda: rpc({"action": "set_global_route", "route": "offline"})
+            items.append(self._item(30, {"label": "Select Global Route", "children-display": "submenu"}, route_children))
+
+            items.append(self._item(31, {"type": "separator"}))
+            items.append(self._item(40, {
+                "label": "Follow Global VPN",
+                "toggle-type": "checkmark",
+                "toggle-state": dbus.Int32(1 if state["follow_global"] else 0),
+            }))
+            self.actions[40] = lambda: rpc({"action": "set_follow_global", "value": not state["follow_global"]})
+
+            items.append(self._item(41, {
+                "label": "Always Open Route List",
+                "toggle-type": "checkmark",
+                "enabled": dbus.Boolean(not state["follow_global"]),
+                "toggle-state": dbus.Int32(1 if state["always_open_picker"] else 0),
+            }))
+            self.actions[41] = lambda: rpc({"action": "set_always_open_picker", "value": not state["always_open_picker"]})
+
+            items.append(self._item(42, {"type": "separator"}))
+
+            app_children = []
+            aid = 200
+            if active:
+                for m in active.values():
+                    app_children.append(self._item(aid, {"label": f"{m['app_id']} → {m['route']}", "enabled": False}))
+                    aid += 1
+            else:
+                app_children.append(self._item(aid, {"label": "No active routed apps", "enabled": False}))
+            items.append(self._item(50, {"label": f"Active Apps ({len(active)})", "children-display": "submenu"}, app_children))
+
+            det_children = []
+            did = 300
+            try:
+                d = rpc({"action": "details"})["details"]
+                det_children.append(self._item(did, {
+                    "label": f"Master State: {m_state.upper()}",
+                    "enabled": False,
+                }))
+                did += 1
+                det_children.append(self._item(did, {
+                    "label": f"Firewall: {'ACTIVE (lvl ' + str(d['direct_cgroup_level']) + ')' if d['firewall_active'] else 'ERROR'}",
+                    "enabled": False,
+                }))
+                did += 1
+                dcg_det = "OK" if d.get("direct_cgroups_ok", True) else f"DEGRADED ({len(d.get('missing_direct_cgroups') or [])} missing)"
+                det_children.append(self._item(did, {
+                    "label": f"Direct Cgroups: {dcg_det}",
+                    "enabled": False,
+                }))
+                did += 1
+                if pending_nics:
+                    det_children.append(self._item(did, {
+                        "label": f"Pending NIC Restore: {', '.join(pending_nics)}",
+                        "enabled": False,
+                    }))
+                    did += 1
+                for pname, info in d["tunnels"].items():
+                    age = f"{info['handshake_age_s']}s ago" if info["handshake_age_s"] is not None else "no handshake"
+                    det_children.append(self._item(did, {
+                        "label": f"{pname} ({info['namespace']}): {age} | ↓{fmt_bytes(info['rx_bytes'])} ↑{fmt_bytes(info['tx_bytes'])}",
+                        "enabled": False,
+                    }))
+                    did += 1
+            except Exception:
+                det_children.append(self._item(did, {"label": "Details unavailable", "enabled": False}))
+            items.append(self._item(60, {"label": "Connection Details", "children-display": "submenu"}, det_children))
+
+            items.append(self._item(70, {"label": "Reload Configs"}))
+            self.actions[70] = lambda: rpc({"action": "reload"})
+            return self._item(0, {}, items)
+
+        @dbus.service.method(MENU_IFACE, in_signature="iias", out_signature="u(ia{sv}av)")
+        def GetLayout(self, parent_id, recursion_depth, property_names):
+            return (dbus.UInt32(self.revision), self._build_layout())
+
+        @dbus.service.method(MENU_IFACE, in_signature="aias", out_signature="a(ia{sv})")
+        def GetGroupProperties(self, ids, property_names):
+            return dbus.Array([], signature="(ia{sv})")
+
+        @dbus.service.method(MENU_IFACE, in_signature="is", out_signature="v")
+        def GetProperty(self, iid, name):
+            return dbus.String("")
+
+        @dbus.service.method(MENU_IFACE, in_signature="isvu", out_signature="")
+        def Event(self, iid, event_id, data, timestamp):
+            if event_id == "clicked" and int(iid) in self.actions:
+                try:
+                    self.actions[int(iid)]()
+                except Exception:
+                    pass
+                self.bump()
+
+        @dbus.service.method(MENU_IFACE, in_signature="i", out_signature="b")
+        def AboutToShow(self, iid):
+            self.revision += 1
+            return True
+
+        @dbus.service.signal(MENU_IFACE, signature="ui")
+        def LayoutUpdated(self, revision, parent):
+            pass
+
+        def bump(self):
+            self.revision += 1
+            self.LayoutUpdated(dbus.UInt32(self.revision), dbus.Int32(0))
+            self.tray.refresh_icon()
+
+    class StatusNotifier(dbus.service.Object):
+        def __init__(self, bus):
+            self.bus = bus
+            self.bus_name = dbus.service.BusName(f"org.kde.StatusNotifierItem-{os.getpid()}-1", bus)
+            super().__init__(bus, "/StatusNotifierItem")
+            self.menu = DBusMenu(bus, self)
+            self.icon_name = "network-offline-symbolic"
+            self.tooltip_title = "VPN Controller"
+            self.tooltip_body = "Initializing..."
+            self.refresh_icon()
+            self.register_watcher()
+            bus.add_signal_receiver(
+                self._on_name_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+                arg0=WATCHER_BUS,
+            )
+            GLib.timeout_add_seconds(3, self._periodic)
+
+        def _periodic(self):
+            self.refresh_icon()
+            return True
+
+        def _on_name_owner_changed(self, _name, _old, new):
+            if new:
+                GLib.timeout_add(500, lambda: (self.register_watcher(), False)[1])
+
+        def register_watcher(self):
+            try:
+                w = self.bus.get_object(WATCHER_BUS, WATCHER_PATH)
+                dbus.Interface(w, WATCHER_BUS).RegisterStatusNotifierItem(self.bus_name.get_name())
+            except Exception:
+                pass
+
+        def refresh_icon(self):
+            m_state, m_reason = read_master_state()
+            pending_nics = pending_disabled_nics()
+            try:
+                if m_state in ("degraded", "transitioning"):
+                    icon = "dialog-warning-symbolic"
+                    body = f"VPN Master {m_state.upper()}: {m_reason or 'Fail-Closed'}"
+                elif is_bypass():
+                    icon = "network-wireless-offline-symbolic"
+                    body = "VPN System: OFF (Bypass Mode)"
+                else:
+                    st = rpc({"action": "status"})
+                    if not st.get("firewall_ok"):
+                        icon = "dialog-warning-symbolic"
+                        body = f"Firewall Error: {st.get('firewall_error')}"
+                    elif not st.get("direct_cgroups_ok", True):
+                        miss = st.get("missing_direct_cgroups") or []
+                        icon = "dialog-warning-symbolic"
+                        body = f"Direct Cgroup Degraded: {len(miss)} Direct app(s) blocked"
+                    elif pending_nics:
+                        icon = "dialog-warning-symbolic"
+                        body = f"NIC Restore Pending: {', '.join(pending_nics)}"
+                    else:
+                        eff = st["effective_global"]
+                        if eff == "direct":
+                            icon = "network-wired-symbolic"
+                            body = "Global: Direct Internet (Firewall Active)"
+                        elif eff == "offline":
+                            icon = "network-offline-symbolic"
+                            body = "Global: No Internet (Blocked)"
+                        else:
+                            icon = "network-vpn-symbolic"
+                            body = f"Global: WireGuard ({eff}.conf)"
+            except Exception:
+                if is_bypass():
+                    icon = "network-wireless-offline-symbolic"
+                    body = "VPN System: OFF (Bypass Mode)"
+                elif m_state in ("degraded", "transitioning"):
+                    icon = "dialog-warning-symbolic"
+                    body = f"VPN Master {m_state.upper()}: {m_reason or 'Fail-Closed'}"
+                else:
+                    icon = "dialog-warning-symbolic"
+                    body = "VPN Daemon Offline (Fail-Closed)"
+
+            if icon != self.icon_name or body != self.tooltip_body:
+                self.icon_name = icon
+                self.tooltip_body = body
+                self.NewIcon()
+                self.NewToolTip()
+
+        @dbus.service.method(SNI_IFACE, in_signature="ii")
+        def Activate(self, x, y):
+            pass
+
+        @dbus.service.method(SNI_IFACE, in_signature="ii")
+        def SecondaryActivate(self, x, y):
+            pass
+
+        @dbus.service.method(SNI_IFACE, in_signature="ii")
+        def ContextMenu(self, x, y):
+            pass
+
+        @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+        def Get(self, iface, prop):
+            props = self.GetAll(iface)
+            if prop not in props:
+                raise dbus.exceptions.DBusException(
+                    f"No such property '{prop}'",
+                    name="org.freedesktop.DBus.Error.InvalidArgs",
+                )
+            return props[prop]
+
+        @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+        def GetAll(self, iface):
+            if iface != SNI_IFACE:
+                return {}
+            return dbus.Dictionary({
+                "Category": "SystemServices",
+                "Id": "vpnd-tray",
+                "Title": "VPN Controller",
+                "Status": "Active",
+                "IconName": self.icon_name,
+                "ItemIsMenu": dbus.Boolean(True),
+                "Menu": dbus.ObjectPath("/MenuBar"),
+                "ToolTip": dbus.Struct(
+                    (self.icon_name, dbus.Array([], signature="(iiay)"), self.tooltip_title, self.tooltip_body),
+                    signature="(sa(iiay)ss)",
+                ),
+            }, signature="sv")
+
+        @dbus.service.signal(SNI_IFACE)
+        def NewIcon(self):
+            pass
+
+        @dbus.service.signal(SNI_IFACE)
+        def NewToolTip(self):
+            pass
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    _tray = StatusNotifier(bus)
+    GLib.MainLoop().run()
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pick", action="store_true")
+    ap.add_argument("--panel", action="store_true")
+    ap.add_argument("--app-id")
+    ap.add_argument("--app-name")
+    a = ap.parse_args()
+    if a.pick and a.app_id:
+        run_route_picker(a.app_id, a.app_name or a.app_id)
+    elif a.panel:
+        run_panel()
+    else:
+        run_tray()

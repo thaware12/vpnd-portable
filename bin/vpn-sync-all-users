@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+import grp
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import Path
+
+extra_args = sys.argv[1:]
+is_restore = "--restore" in extra_args
+term_override = os.environ.get("TERMINAL", "").strip()
+
+wheel_gid = None
+wheel_members = set()
+try:
+    wgr = grp.getgrnam("wheel")
+    wheel_gid = wgr.gr_gid
+    wheel_members = set(wgr.gr_mem)
+except KeyError:
+    if not is_restore:
+        print("[vpn-sync-all-users] Error: 'wheel' group not found; skipping desktop sync.", file=sys.stderr)
+        sys.exit(1)
+
+for pw in pwd.getpwall():
+    if pw.pw_uid < 1000 or pw.pw_uid >= 65534:
+        continue
+    if pw.pw_shell.endswith(("nologin", "false")):
+        continue
+    if not is_restore and pw.pw_gid != wheel_gid and pw.pw_name not in wheel_members:
+        continue
+    home = Path(pw.pw_dir)
+    if not home.is_dir():
+        continue
+    env = {"HOME": str(home), "USER": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    if term_override:
+        env["TERMINAL"] = term_override
+    subprocess.run(
+        ["/usr/local/bin/vpn-sync-desktop", *extra_args],
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        env=env,
+        check=False,
+    )

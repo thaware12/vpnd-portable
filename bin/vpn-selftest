@@ -1,0 +1,2112 @@
+#!/usr/bin/env python3
+import concurrent.futures
+import errno
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+SOCK = "/run/vpnd/vpnd.sock"
+REJECT_ERRNOS = {errno.EPERM, errno.EACCES, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ECONNREFUSED}
+
+
+def run(cmd, check=False, env=None):
+    return subprocess.run(cmd, text=True, capture_output=True, check=check, env=env)
+
+
+def rpc_as_user(username: str, payload: dict) -> dict:
+    pw = pwd.getpwnam(username)
+    client = (
+        "import json, socket, sys\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.settimeout(15)\n"
+        f"s.connect({SOCK!r})\n"
+        "s.sendall((sys.argv[1] + '\\n').encode())\n"
+        "buf = b''\n"
+        "while not buf.endswith(b'\\n'):\n"
+        "    ch = s.recv(65536)\n"
+        "    if not ch: break\n"
+        "    buf += ch\n"
+        "s.close()\n"
+        "print(buf.decode().strip())\n"
+    )
+    res = subprocess.run(
+        ["/usr/bin/python3", "-c", client, json.dumps(payload)],
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        extra_groups=os.getgrouplist(username, pw.pw_gid),
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"RPC as {username} failed: {res.stderr.strip()}")
+    return json.loads(res.stdout.strip())
+
+
+def get_output_reject_packets() -> int:
+    out = run(["nft", "list", "chain", "inet", "app_gate", "output"]).stdout
+    m = re.search(r"counter packets (\d+) bytes \d+ reject with icmpx", out)
+    return int(m.group(1)) if m else -1
+
+
+def has_ipv6_default_route() -> bool:
+    return "default " in run(["ip", "-6", "route", "show"]).stdout
+
+
+def get_default_egress_iface() -> str:
+    out = run(["ip", "route", "get", "1.1.1.1"]).stdout
+    m = re.search(r"\bdev\s+(\S+)", out)
+    if not m:
+        raise RuntimeError(f"Cannot determine default egress interface: {out}")
+    return m.group(1)
+
+
+class WireSniffer:
+    def __init__(self, iface: str):
+        self.iface = iface
+        self.lock = threading.Lock()
+        self.counts = {}
+        self.running = False
+        self.sock = None
+        self.thread = None
+
+    def start(self):
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+        self.sock.bind((self.iface, 0))
+        self.sock.settimeout(0.2)
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            try:
+                frame, addr = self.sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if len(addr) < 3 or addr[2] != socket.PACKET_OUTGOING or len(frame) < 34:
+                continue
+            eth_type = struct.unpack("!H", frame[12:14])[0]
+            sport = None
+            fam = None
+            if eth_type == 0x0800:
+                ihl = (frame[14] & 0x0F) * 4
+                if frame[23] == 6 and len(frame) >= 14 + ihl + 4:
+                    sport = struct.unpack("!H", frame[14 + ihl : 14 + ihl + 2])[0]
+                    fam = 4
+            elif eth_type == 0x86DD and len(frame) >= 58:
+                if frame[20] == 6:
+                    sport = struct.unpack("!H", frame[54:56])[0]
+                    fam = 6
+            if sport is not None:
+                with self.lock:
+                    k = (fam, sport)
+                    self.counts[k] = self.counts.get(k, 0) + 1
+
+    def reset(self):
+        with self.lock:
+            self.counts.clear()
+
+    def count(self, fam: int, sport: int) -> int:
+        with self.lock:
+            return self.counts.get((fam, sport), 0)
+
+    def stop(self):
+        self.running = False
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        if self.thread:
+            self.thread.join(timeout=1.5)
+
+
+def report(name, passed, detail=""):
+    tag = "PASS" if passed else "FAIL"
+    print(f"[{tag}] {name}" + (f" — {detail}" if detail else ""))
+    return bool(passed)
+
+
+PROBE_MULTI_SOCK = r"""
+import errno, fcntl, json, os, socket, struct, subprocess, sys, termios, time, traceback
+from pathlib import Path
+
+state_file = Path(sys.argv[1])
+cmd_file = Path(sys.argv[2])
+use_v6 = sys.argv[3] == "1"
+
+Q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01"
+HTTP4 = b"HEAD /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: keep-alive\r\n\r\n"
+HTTP6 = b"HEAD /cdn-cgi/trace HTTP/1.1\r\nHost: [2606:4700:4700::1111]\r\nConnection: keep-alive\r\n\r\n"
+REJECT_ERRNOS = {errno.EPERM, errno.EACCES, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ECONNREFUSED, errno.EPIPE, errno.ECONNRESET}
+
+def tcp_queued(sock):
+    raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 28)
+    unacked = struct.unpack("=8B5I", raw)[12]
+    outq = struct.unpack("I", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, struct.pack("I", 0)))[0]
+    return max(unacked, outq)
+
+def test_udp(sock, addr):
+    try:
+        sock.sendto(Q, addr)
+        data, _ = sock.recvfrom(512)
+        return "OK" if len(data) >= 2 else "BAD"
+    except OSError as e:
+        if e.errno in REJECT_ERRNOS:
+            return f"REJECTED:{errno.errorcode.get(e.errno, e.errno)}"
+        if isinstance(e, TimeoutError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return "TIMEOUT"
+        return f"ERR:{e.errno}:{type(e).__name__}"
+
+def test_tcp_existing(sock, req):
+    try:
+        sock.sendall(req)
+        data = sock.recv(4096)
+        return "OK" if data.startswith(b"HTTP/") else "CLOSED"
+    except OSError as e:
+        if e.errno in REJECT_ERRNOS:
+            return f"REJECTED:{errno.errorcode.get(e.errno, e.errno)}"
+        if isinstance(e, TimeoutError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return "BLOCKED_TIMEOUT"
+        return f"ERR:{e.errno}:{type(e).__name__}"
+
+def test_tcp_new(fam, addr):
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(addr)
+        return "OK"
+    except OSError as e:
+        if e.errno in REJECT_ERRNOS:
+            return f"REJECTED:{errno.errorcode.get(e.errno, e.errno)}"
+        if isinstance(e, TimeoutError):
+            return "TIMEOUT"
+        return f"ERR:{e.errno}:{type(e).__name__}"
+    finally:
+        s.close()
+
+def write_res(obj):
+    tmp = state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(state_file)
+
+try:
+    u4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u4.settimeout(2.0)
+    t4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    t4.settimeout(2.0)
+    t4.connect(("1.1.1.1", 80))
+
+    u6 = t6 = None
+    if use_v6:
+        u6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        u6.settimeout(2.0)
+        t6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        t6.settimeout(2.0)
+        t6.connect(("2606:4700:4700::1111", 80))
+
+    pre = {
+        "pid": os.getpid(),
+        "sport4": t4.getsockname()[1],
+        "udp4": test_udp(u4, ("1.1.1.1", 53)),
+        "tcp4": test_tcp_existing(t4, HTTP4),
+    }
+    if use_v6:
+        pre["sport6"] = t6.getsockname()[1]
+        pre["udp6"] = test_udp(u6, ("2606:4700:4700::1111", 53))
+        pre["tcp6"] = test_tcp_existing(t6, HTTP6)
+
+    write_res({"phase": "pre", "res": pre})
+
+    while not cmd_file.exists():
+        time.sleep(0.05)
+    mode = cmd_file.read_text().strip()
+
+    post = {}
+    post["tcp4_existing"] = test_tcp_existing(t4, HTTP4)
+    post["tcp4_unacked"] = tcp_queued(t4)
+    t4.close()
+    if use_v6:
+        post["tcp6_existing"] = test_tcp_existing(t6, HTTP6)
+        post["tcp6_unacked"] = tcp_queued(t6)
+        t6.close()
+    time.sleep(0.2)
+    write_res({"phase": "post_tcp", "res": dict(post)})
+
+    while cmd_file.read_text().strip() == mode:
+        time.sleep(0.05)
+
+    post["udp4"] = test_udp(u4, ("1.1.1.1", 53))
+    if use_v6:
+        post["udp6"] = test_udp(u6, ("2606:4700:4700::1111", 53))
+
+    if mode == "evict":
+        post["tcp4_new"] = test_tcp_new(socket.AF_INET, ("1.1.1.1", 80))
+        post["icmp4_post_evict_blocked"] = subprocess.run(["ping", "-4", "-c", "1", "-W", "1", "1.1.1.1"], capture_output=True).returncode != 0
+        if use_v6:
+            post["tcp6_new"] = test_tcp_new(socket.AF_INET6, ("2606:4700:4700::1111", 80))
+            post["icmp6_post_evict_blocked"] = subprocess.run(["ping", "-6", "-c", "1", "-W", "1", "2606:4700:4700::1111"], capture_output=True).returncode != 0
+    elif mode == "migrate":
+        new_u4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        new_u4.settimeout(2.0)
+        post["new_udp4_in_cg2"] = test_udp(new_u4, ("1.1.1.1", 53))
+        new_u4.close()
+
+    write_res({"phase": "post", "res": post})
+    time.sleep(2)
+except Exception:
+    write_res({"phase": "error", "res": traceback.format_exc()})
+"""
+
+
+def wait_phase(state_file: Path, phase: str, timeout: float = 12.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if state_file.exists():
+            try:
+                data = json.loads(state_file.read_text())
+                if data.get("phase") == "error":
+                    raise RuntimeError(f"Probe crashed:\n{data.get('res')}")
+                if data.get("phase") == phase:
+                    return data["res"]
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        time.sleep(0.1)
+    raise TimeoutError(f"Timed out waiting for probe phase '{phase}'")
+
+
+def _dns_query_host(sock):
+    q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01"
+    try:
+        sock.sendto(q, ("1.1.1.1", 53))
+        data, _ = sock.recvfrom(512)
+        return "OK" if len(data) >= 2 else "BAD"
+    except OSError as e:
+        if e.errno in REJECT_ERRNOS:
+            return f"REJECTED:{errno.errorcode.get(e.errno, e.errno)}"
+        return f"ERR:{e.errno}"
+
+
+def main():
+    if os.geteuid() != 0:
+        print("Run via sudo from your desktop user: sudo /usr/local/bin/vpn-selftest")
+        sys.exit(2)
+    target_user = os.environ.get("SUDO_USER")
+    if not target_user or target_user == "root":
+        print("SUDO_USER must be a non-root desktop user")
+        sys.exit(2)
+
+    pw = pwd.getpwnam(target_user)
+    use_v6 = has_ipv6_default_route()
+    egress_if = get_default_egress_iface()
+    ok_all = True
+
+    work_dir = Path(tempfile.mkdtemp(prefix="vpnd-selftest-"))
+    os.chown(work_dir, pw.pw_uid, pw.pw_gid)
+    os.chmod(work_dir, 0o755)
+
+    try:
+        # 1. Reachable firewall bypass (inserted at index 0) + detection + watchdog auto-remediation
+        st = rpc_as_user(target_user, {"action": "status"})
+        clean_ok = st.get("firewall_ok") is True and st.get("direct_cgroup_level") is not None
+        host_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        host_sock.settimeout(2.0)
+        pre_blk = _dns_query_host(host_sock).startswith("REJECTED:")
+        bypass_worked = False
+        tamper_detected = False
+        launch_blocked = False
+        remediated = False
+        post_sock_blocked = False
+
+        for attempt in range(2):
+            t_ins = int(time.time())
+            run(["nft", "insert", "rule", "inet", "app_gate", "output", "ip", "daddr", "1.1.1.1", "accept", "comment", "selftest-rogue"])
+            bypass_res = _dns_query_host(host_sock)
+            st_bad = rpc_as_user(target_user, {"action": "status"})
+            bad_launch = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "selftest-tamper", "route": "offline",
+                "argv": ["/usr/bin/true"], "env": {}, "force": True,
+            })
+            if bypass_res == "OK" and st_bad.get("firewall_ok") is False and bad_launch.get("ok") is False:
+                bypass_worked = True
+                tamper_detected = True
+                launch_blocked = True
+                break
+            time.sleep(0.5)
+
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            cur_out = run(["nft", "list", "chain", "inet", "app_gate", "output"]).stdout
+            st_after = rpc_as_user(target_user, {"action": "status"})
+            ev = st_after.get("last_tamper_event") or {}
+            if "selftest-rogue" not in cur_out and st_after.get("firewall_ok") is True and ev.get("restored") is True and ev.get("ts", 0) >= t_ins - 1:
+                remediated = True
+                break
+            time.sleep(0.3)
+
+        if not remediated:
+            out_h = run(["nft", "-a", "list", "chain", "inet", "app_gate", "output"]).stdout
+            for line in out_h.splitlines():
+                if "selftest-rogue" in line:
+                    run(["nft", "delete", "rule", "inet", "app_gate", "output", "handle", line.strip().split()[-1]])
+
+        post_res = _dns_query_host(host_sock)
+        post_sock_blocked = post_res.startswith("REJECTED:")
+        host_sock.close()
+        ok_all &= report(
+            "1. Reachable firewall bypass detection & auto-remediation",
+            all([clean_ok, pre_blk, bypass_worked, tamper_detected, launch_blocked, remediated, post_sock_blocked]),
+            f"level={st.get('direct_cgroup_level')}, bypass_proved={bypass_worked}, caught={tamper_detected}, launch_blocked={launch_blocked}, auto_restored={remediated}, open_sock_reblocked={post_res}",
+        )
+
+        # 2. Host default-deny (IPv4/IPv6 TCP/UDP, socketless ICMP, and loopback proxy isolation)
+        def _host_sock_rejected(fam, stype, addr):
+            s = socket.socket(fam, stype)
+            s.settimeout(2.0)
+            try:
+                if stype == socket.SOCK_DGRAM:
+                    s.sendto(b"\x01\x02", addr)
+                else:
+                    s.connect(addr)
+                return False
+            except OSError as e:
+                return e.errno in REJECT_ERRNOS
+            finally:
+                s.close()
+
+        h_tcp4 = _host_sock_rejected(socket.AF_INET, socket.SOCK_STREAM, ("1.1.1.1", 443))
+        h_udp4 = _host_sock_rejected(socket.AF_INET, socket.SOCK_DGRAM, ("1.1.1.1", 53))
+        h_icmp4 = run(["ping", "-4", "-c", "1", "-W", "1", "1.1.1.1"]).returncode != 0
+        h_tcp6 = _host_sock_rejected(socket.AF_INET6, socket.SOCK_STREAM, ("2606:4700:4700::1111", 443)) if use_v6 else True
+        h_udp6 = _host_sock_rejected(socket.AF_INET6, socket.SOCK_DGRAM, ("2606:4700:4700::1111", 53)) if use_v6 else True
+        h_icmp6 = (run(["ping", "-6", "-c", "1", "-W", "1", "2606:4700:4700::1111"]).returncode != 0) if use_v6 else True
+
+        lo_port_file = work_dir / "lo-port.txt"
+        lo_srv_code = (
+            "import socket, time; from pathlib import Path\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('127.0.0.1', 0)); s.listen(2)\n"
+            f"Path({str(lo_port_file)!r}).write_text(str(s.getsockname()[1]))\n"
+            "time.sleep(8)\n"
+        )
+        u_lo = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-loproxy", "route": "direct",
+            "argv": ["/usr/bin/python3", "-c", lo_srv_code], "env": {}, "force": True,
+        }).get("unit")
+        lo_blocked = False
+        try:
+            dl = time.time() + 5.0
+            while time.time() < dl and not lo_port_file.exists():
+                time.sleep(0.1)
+            if lo_port_file.exists():
+                lo_port = int(lo_port_file.read_text().strip())
+                lo_blocked = _host_sock_rejected(socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", lo_port))
+        finally:
+            if u_lo:
+                run(["systemctl", "stop", u_lo])
+
+        ok_all &= report(
+            "2. Host default-deny (IPv4/IPv6 TCP/UDP, ICMP & loopback proxy isolation)",
+            all([h_tcp4, h_udp4, h_icmp4, h_tcp6, h_udp6, h_icmp6, lo_blocked]),
+            f"v4=({h_tcp4},{h_udp4},{h_icmp4}) v6=({h_tcp6},{h_udp6},{h_icmp6}) lo_proxy_blocked={lo_blocked}",
+        )
+
+        # 3. Simultaneous dual-stack WireGuard namespaces
+        ns_map = st.get("current_namespaces", {})
+        if len(ns_map) < 2:
+            ok_all &= report("3. Simultaneous dual-stack WireGuard namespaces", False, f"Need >=2 profiles, found {len(ns_map)}")
+        else:
+            p1, p2 = list(ns_map.keys())[:2]
+            ns1, ns2 = ns_map[p1], ns_map[p2]
+            tasks = [(ns1, "-4"), (ns1, "-6"), (ns2, "-4"), (ns2, "-6")]
+            def _wg_curl(item):
+                ns, flag = item
+                r = run(["ip", "netns", "exec", ns, "curl", flag, "--max-time", "8", "-sS", "https://www.cloudflare.com/cdn-cgi/trace"])
+                return (f"{ns}({flag})", "warp=on" in r.stdout)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                results = list(ex.map(_wg_curl, tasks))
+            ok_all &= report(
+                "3. Simultaneous dual-stack WireGuard namespaces",
+                all(ok for _, ok in results),
+                ", ".join(f"{k}={'OK' if v else 'FAIL'}" for k, v in results),
+            )
+
+        # 4. Non-root Direct launch, ExitType=cgroup & non-destructive DNS isolation
+        dns_out = work_dir / "dns-check.json"
+        dns_code = (
+            "import json, os; from pathlib import Path\n"
+            f"Path({str(dns_out)!r}).write_text(json.dumps({{"
+            "'uid': os.getuid(), "
+            "'resolv': Path('/etc/resolv.conf').read_text(), "
+            "'nss': Path('/etc/nsswitch.conf').read_text()"
+            "}))\n"
+        )
+        r_dir = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-dns", "route": "direct",
+            "argv": ["/usr/bin/python3", "-c", dns_code + "import time; time.sleep(2)"],
+            "env": {}, "force": True,
+        })
+        u_dir = r_dir.get("unit")
+        time.sleep(1.0)
+        u_user = run(["systemctl", "show", "-p", "User", "--value", u_dir]).stdout.strip() if u_dir else ""
+        u_exit = run(["systemctl", "show", "-p", "ExitType", "--value", u_dir]).stdout.strip() if u_dir else ""
+        dinfo = json.loads(dns_out.read_text()) if dns_out.exists() else {}
+        nss_txt = dinfo.get("nss", "")
+        dns_isolated = (
+            dinfo.get("uid") == pw.pw_uid
+            and "127.0.0.53" not in dinfo.get("resolv", "")
+            and "nameserver " in dinfo.get("resolv", "")
+            and "hosts: files dns" in nss_txt
+            and "passwd:" in nss_txt
+            and "resolve" not in "\n".join(l for l in nss_txt.splitlines() if l.strip().startswith("hosts:"))
+        )
+        if u_dir:
+            run(["systemctl", "stop", u_dir])
+        ok_all &= report(
+            "4. Non-root Direct unit, ExitType=cgroup & non-destructive DNS isolation",
+            r_dir.get("ok") is True and u_user == target_user and u_exit == "cgroup" and dns_isolated,
+            f"user={u_user}, ExitType={u_exit}, dns_isolated={dns_isolated}",
+        )
+
+        # 5. Test 11a — Set eviction with per-socket TCP_INFO + AF_PACKET wire attribution + post-evict ICMP
+        sniffer = WireSniffer(egress_if)
+        sniffer.start()
+        sf1 = work_dir / "evict-state.json"
+        cf1 = work_dir / "evict-cmd.txt"
+        r11a = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-11a", "route": "direct",
+            "argv": ["/usr/bin/python3", "-c", PROBE_MULTI_SOCK, str(sf1), str(cf1), "1" if use_v6 else "0"],
+            "env": {}, "force": True,
+        })
+        u11a = r11a.get("unit")
+        pass_11a = False
+        detail_11a = ""
+        try:
+            if u11a:
+                pre = wait_phase(sf1, "pre")
+                sp4 = pre["sport4"]
+                sp6 = pre.get("sport6")
+                wire_pre4 = sniffer.count(4, sp4)
+                wire_pre6 = sniffer.count(6, sp6) if use_v6 else 1
+
+                cg_rel = run(["systemctl", "show", "-p", "ControlGroup", "--value", u11a]).stdout.strip().lstrip("/")
+                del_res = run(["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{cg_rel}" }}'])
+                set_now = run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+                evict_verified = del_res.returncode == 0 and cg_rel not in set_now
+
+                sniffer.reset()
+                rej_tcp_before = get_output_reject_packets()
+                cf1.write_text("evict")
+                wait_phase(sf1, "post_tcp")
+                tcp_rej_delta = get_output_reject_packets() - rej_tcp_before
+                wire_post4 = sniffer.count(4, sp4)
+                wire_post6 = sniffer.count(6, sp6) if use_v6 else 0
+
+                cf1.write_text("evict_rest")
+                post = wait_phase(sf1, "post")
+
+                pre_ok = pre.get("udp4") == "OK" and pre.get("tcp4") == "OK" and wire_pre4 > 0 and (not use_v6 or (pre.get("udp6") == "OK" and pre.get("tcp6") == "OK" and wire_pre6 > 0))
+                tcp4_blk = (post.get("tcp4_existing") == "BLOCKED_TIMEOUT" or post.get("tcp4_existing", "").startswith("REJECTED:")) and post.get("tcp4_unacked", 0) > 0 and wire_post4 == 0
+                tcp6_blk = (not use_v6) or ((post.get("tcp6_existing") == "BLOCKED_TIMEOUT" or post.get("tcp6_existing", "").startswith("REJECTED:")) and post.get("tcp6_unacked", 0) > 0 and wire_post6 == 0)
+                udp_rej = post.get("udp4", "").startswith("REJECTED:") and (not use_v6 or post.get("udp6", "").startswith("REJECTED:"))
+                tcp_new_rej = post.get("tcp4_new", "").startswith("REJECTED:") and (not use_v6 or post.get("tcp6_new", "").startswith("REJECTED:"))
+                icmp_blk = post.get("icmp4_post_evict_blocked") is True and (not use_v6 or post.get("icmp6_post_evict_blocked") is True)
+                pass_11a = all([evict_verified, pre_ok, tcp4_blk, tcp6_blk, udp_rej, tcp_new_rej, icmp_blk, tcp_rej_delta > 0])
+                detail_11a = f"wire_pre=({wire_pre4},{wire_pre6}) wire_post=({wire_post4},{wire_post6}) unacked=({post.get('tcp4_unacked')},{post.get('tcp6_unacked')}) tcp_rej_delta={tcp_rej_delta} icmp_blk={icmp_blk}"
+        except Exception as e:
+            detail_11a = str(e)
+        finally:
+            sniffer.stop()
+            if u11a:
+                run(["systemctl", "stop", u11a])
+        ok_all &= report("5. Test 11a — Eviction per-socket TCP/UDP/ICMP block & 0-byte wire proof", pass_11a, detail_11a)
+
+        # 6. Test 11b — Process migration with per-socket TCP_INFO + AF_PACKET wire attribution
+        sniffer2 = WireSniffer(egress_if)
+        sniffer2.start()
+        sf2 = work_dir / "mig-state.json"
+        cf2 = work_dir / "mig-cmd.txt"
+        u1 = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-11b-a", "route": "direct",
+            "argv": ["/usr/bin/python3", "-c", PROBE_MULTI_SOCK, str(sf2), str(cf2), "1" if use_v6 else "0"],
+            "env": {}, "force": True,
+        }).get("unit")
+        u2 = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-11b-b", "route": "direct",
+            "argv": ["/usr/bin/sleep", "20"], "env": {}, "force": True,
+        }).get("unit")
+        pass_11b = False
+        detail_11b = ""
+        try:
+            if u1 and u2:
+                pre = wait_phase(sf2, "pre")
+                pid = str(pre["pid"])
+                sp4 = pre["sport4"]
+                sp6 = pre.get("sport6")
+                wire_pre4 = sniffer2.count(4, sp4)
+                wire_pre6 = sniffer2.count(6, sp6) if use_v6 else 1
+
+                cg1 = run(["systemctl", "show", "-p", "ControlGroup", "--value", u1]).stdout.strip().lstrip("/")
+                cg2 = run(["systemctl", "show", "-p", "ControlGroup", "--value", u2]).stdout.strip().lstrip("/")
+                Path(f"/sys/fs/cgroup/{cg2}/cgroup.procs").write_text(pid + "\n")
+                migrated_ok = cg2 in Path(f"/proc/{pid}/cgroup").read_text()
+                del_res = run(["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{cg1}" }}'])
+                evict_ok = del_res.returncode == 0 and cg1 not in run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+
+                sniffer2.reset()
+                rej_tcp_before = get_output_reject_packets()
+                cf2.write_text("migrate")
+                wait_phase(sf2, "post_tcp")
+                tcp_rej_delta = get_output_reject_packets() - rej_tcp_before
+                wire_post4 = sniffer2.count(4, sp4)
+                wire_post6 = sniffer2.count(6, sp6) if use_v6 else 0
+
+                cf2.write_text("migrate_rest")
+                post = wait_phase(sf2, "post")
+
+                tcp4_blk = (post.get("tcp4_existing") == "BLOCKED_TIMEOUT" or post.get("tcp4_existing", "").startswith("REJECTED:")) and post.get("tcp4_unacked", 0) > 0 and wire_post4 == 0
+                tcp6_blk = (not use_v6) or ((post.get("tcp6_existing") == "BLOCKED_TIMEOUT" or post.get("tcp6_existing", "").startswith("REJECTED:")) and post.get("tcp6_unacked", 0) > 0 and wire_post6 == 0)
+                old_udp_rej = post.get("udp4", "").startswith("REJECTED:") and (not use_v6 or post.get("udp6", "").startswith("REJECTED:"))
+                new_cg2_ok = post.get("new_udp4_in_cg2") == "OK"
+                pass_11b = all([migrated_ok, evict_ok, wire_pre4 > 0, wire_pre6 > 0, tcp4_blk, tcp6_blk, old_udp_rej, new_cg2_ok, tcp_rej_delta > 0])
+                detail_11b = f"migrated={migrated_ok} wire_post=({wire_post4},{wire_post6}) unacked=({post.get('tcp4_unacked')},{post.get('tcp6_unacked')}) new_cg2={post.get('new_udp4_in_cg2')}"
+        except Exception as e:
+            detail_11b = str(e)
+        finally:
+            sniffer2.stop()
+            if u1:
+                run(["systemctl", "stop", u1])
+            if u2:
+                run(["systemctl", "stop", u2])
+        ok_all &= report("6. Test 11b — Migrated process birth-cgroup pinning & 0-byte wire proof", pass_11b, detail_11b)
+
+        # 7. Profile reload preserves Per-Launch Binding
+        if ns_map:
+            pname = next(iter(ns_map.keys()))
+            old_ns = ns_map[pname]
+            pfile = Path(f"/etc/vpnd/profiles/{pname}.conf")
+            orig_txt = pfile.read_text()
+            hold = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "selftest-hold", "route": pname,
+                "argv": ["/usr/bin/sleep", "12"], "env": {}, "force": True,
+            }).get("unit")
+            try:
+                mod_txt = orig_txt.replace("MTU = 1280", "MTU = 1281") if "MTU = 1280" in orig_txt else orig_txt + "\nMTU = 1281\n"
+                pfile.write_text(mod_txt)
+                rel = rpc_as_user(target_user, {"action": "reload"})
+                new_ns = rel.get("current_namespaces", {}).get(pname)
+                still_alive = old_ns in run(["ip", "netns", "list"]).stdout
+                ok_all &= report("7. Reload preserves Per-Launch Binding via versioned netns", new_ns != old_ns and still_alive, f"old={old_ns} new={new_ns}")
+            finally:
+                pfile.write_text(orig_txt)
+                if hold:
+                    run(["systemctl", "stop", hold])
+                rpc_as_user(target_user, {"action": "reload"})
+
+        # 8. vpnd restart recovery & DNS generation lifecycle
+        u_rec = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-recover", "route": "direct",
+            "argv": ["/usr/bin/sleep", "15"], "env": {}, "force": True,
+        }).get("unit")
+        if u_rec:
+            run(["systemctl", "restart", "vpnd.service"])
+            time.sleep(1.5)
+            st2 = rpc_as_user(target_user, {"action": "status"})
+            meta = st2.get("active_units", {}).get(u_rec, {})
+            dns_gen = meta.get("dns_gen")
+            gen_dir = Path("/run/vpnd/dns") / dns_gen if dns_gen else None
+            seen_ok = meta.get("route") == "direct" and bool(gen_dir and gen_dir.exists())
+            run(["systemctl", "stop", u_rec])
+            rpc_as_user(target_user, {"action": "reload"})
+            cleaned_ok = bool(gen_dir and not gen_dir.exists())
+            ok_all &= report("8. vpnd restart reconstructs active unit & cleans DNS gen", seen_ok and cleaned_ok, f"dns_gen={dns_gen}, cleaned={cleaned_ok}")
+
+        # 9. DNS probe cache invalidation on reload
+        cfg_p = Path("/etc/vpnd/config.json")
+        orig_cfg = cfg_p.read_text()
+        try:
+            bad_cfg = json.loads(orig_cfg)
+            bad_cfg["direct_dns"] = ["192.0.2.1"]
+            cfg_p.write_text(json.dumps(bad_cfg, indent=2) + "\n")
+            rpc_as_user(target_user, {"action": "reload"})
+            r_bad_dns = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "selftest-baddns", "route": "direct",
+                "argv": ["/usr/bin/true"], "env": {}, "force": True,
+            })
+            bad_blocked = r_bad_dns.get("ok") is False and "reachability" in r_bad_dns.get("error", "").lower()
+        finally:
+            cfg_p.write_text(orig_cfg)
+            rpc_as_user(target_user, {"action": "reload"})
+        ok_all &= report("9. DNS probe cache resets on reload & blocks unreachable DNS", bad_blocked, str(r_bad_dns.get("error", "")))
+
+        # 10. Pre-existing unmanaged instance guard
+        unmanaged_bin = work_dir / "vpnd-fakegui"
+        shutil.copy2("/usr/bin/sleep", unmanaged_bin)
+        os.chmod(unmanaged_bin, 0o755)
+        proc_un = subprocess.Popen([str(unmanaged_bin), "15"], user=pw.pw_uid, group=pw.pw_gid)
+        try:
+            time.sleep(0.3)
+            r_blk = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "vpnd-fakegui", "route": "offline",
+                "argv": [str(unmanaged_bin), "2"], "env": {}, "force": False,
+            })
+            r_frc = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "vpnd-fakegui", "route": "offline",
+                "argv": [str(unmanaged_bin), "2"], "env": {}, "force": True,
+            })
+            if r_frc.get("unit"):
+                run(["systemctl", "stop", r_frc["unit"]])
+            ok_all &= report(
+                "10. Pre-existing unmanaged instance guard blocks without --force",
+                r_blk.get("ok") is False and "Unmanaged instance" in r_blk.get("error", "") and r_frc.get("ok") is True,
+                f"blocked={r_blk.get('ok') is False}, forced_ok={r_frc.get('ok') is True}",
+            )
+        finally:
+            proc_un.terminate()
+            proc_un.wait(timeout=3)
+
+        # 11. Autostart default-block, user desktop & same-name override sync/restore (isolated HOME)
+        tmp_home = work_dir / f"selftest-home-{uuid.uuid4().hex[:8]}"
+        tmp_home.mkdir(mode=0o755, exist_ok=False)
+        os.chown(tmp_home, pw.pw_uid, pw.pw_gid)
+        user_app_dir = tmp_home / ".local/share/applications"
+        user_auto_dir = tmp_home / ".config/autostart"
+        user_app_dir.mkdir(parents=True, exist_ok=True)
+        user_auto_dir.mkdir(parents=True, exist_ok=True)
+        for d_p in (tmp_home / ".local", tmp_home / ".local/share", user_app_dir, tmp_home / ".config", user_auto_dir):
+            os.chown(d_p, pw.pw_uid, pw.pw_gid)
+
+        orig_user_app_txt = "[Desktop Entry]\nType=Application\nName=SelftestUserApp\nExec=/usr/bin/true\n"
+        user_app_test = user_app_dir / f"vpnd-selftest-userapp-{uuid.uuid4().hex[:8]}.desktop"
+        user_app_test.write_text(orig_user_app_txt)
+        os.chown(user_app_test, pw.pw_uid, pw.pw_gid)
+
+        sys_sample = next(
+            (
+                f for f in Path("/usr/share/applications").glob("*.desktop")
+                if "Type=Application" in f.read_text(errors="ignore")
+                and "NoDisplay=true" not in f.read_text(errors="ignore")
+            ),
+            None,
+        )
+        override_dst = (user_app_dir / sys_sample.name) if sys_sample else None
+        if override_dst and sys_sample:
+            override_dst.write_text(sys_sample.read_text(errors="ignore"))
+            os.chown(override_dst, pw.pw_uid, pw.pw_gid)
+
+        policy = json.loads(Path("/etc/vpnd/autostart.json").read_text()) if Path("/etc/vpnd/autostart.json").exists() else {}
+        sys_auto = sorted(
+            f for f in Path("/etc/xdg/autostart").glob("*.desktop")
+            if f.stem not in policy and f.stem not in ("vpn-picker", "vpn-tray")
+        )
+        orig_auto_override_txt = "[Desktop Entry]\nType=Application\nName=SelftestUserAutostartOverride\nExec=/usr/bin/true\n"
+        auto_override_dst = (user_auto_dir / sys_auto[0].name) if sys_auto else None
+        if auto_override_dst:
+            auto_override_dst.write_text(orig_auto_override_txt)
+            os.chown(auto_override_dst, pw.pw_uid, pw.pw_gid)
+
+        real_home = Path(pw.pw_dir)
+        user_home = real_home
+        real_app_dir = real_home / ".local/share/applications"
+        real_auto_dir = real_home / ".config/autostart"
+        real_apps_before = sorted(fp.name for fp in real_app_dir.glob("*.desktop")) if real_app_dir.exists() else []
+        real_auto_before = sorted(fp.name for fp in real_auto_dir.glob("*.desktop")) if real_auto_dir.exists() else []
+
+        subprocess.run(
+            ["/usr/local/bin/vpn-sync-desktop"],
+            user=pw.pw_uid, group=pw.pw_gid,
+            env={"HOME": str(tmp_home), "USER": target_user, "PATH": "/usr/local/bin:/usr/bin"},
+            check=True,
+        )
+        user_wrapped = "/usr/local/bin/vpn-run" in user_app_test.read_text()
+        override_wrapped = bool(override_dst and "/usr/local/bin/vpn-run" in override_dst.read_text(errors="ignore"))
+        auto_ok = all(
+            (user_auto_dir / sa.name).exists()
+            and "Hidden=true" in (user_auto_dir / sa.name).read_text(errors="ignore")
+            for sa in sys_auto
+        )
+        auto_override_bak = (
+            not auto_override_dst
+            or (
+                "# Managed-by: vpnd-user-autostart-disabled" in auto_override_dst.read_text(errors="ignore")
+                and (tmp_home / ".local/share/vpnd-desktop-backups/autostart" / auto_override_dst.name).is_file()
+            )
+        )
+        subprocess.run(
+            ["/usr/local/bin/vpn-sync-desktop", "--restore"],
+            user=pw.pw_uid, group=pw.pw_gid,
+            env={"HOME": str(tmp_home), "USER": target_user, "PATH": "/usr/local/bin:/usr/bin"},
+            check=True,
+        )
+        restore_ok = (
+            user_app_test.read_text() == orig_user_app_txt
+            and (not override_dst or "/usr/local/bin/vpn-run" not in override_dst.read_text(errors="ignore"))
+            and (not auto_override_dst or (auto_override_dst.is_file() and auto_override_dst.read_text() == orig_auto_override_txt))
+            and all(not (user_auto_dir / sa.name).exists() for sa in sys_auto[1:])
+        )
+        real_apps_after = sorted(fp.name for fp in real_app_dir.glob("*.desktop")) if real_app_dir.exists() else []
+        real_auto_after = sorted(fp.name for fp in real_auto_dir.glob("*.desktop")) if real_auto_dir.exists() else []
+        real_home_untouched = (real_apps_before == real_apps_after) and (real_auto_before == real_auto_after)
+        ok_all &= report(
+            "11. Autostart default-block, user desktop & same-name override sync/restore (isolated HOME)",
+            user_wrapped and override_wrapped and auto_ok and auto_override_bak and restore_ok and real_home_untouched,
+            f"user_wrapped={user_wrapped}, override_wrapped={override_wrapped}, blocked_sys_autostart={len(sys_auto)}, auto_override_bak={auto_override_bak}, restore_ok={restore_ok}, real_home_untouched={real_home_untouched}",
+        )
+
+        # 12. Live concurrent Route Picker runtime test (2 simultaneous independent instances; Wayland or X11)
+        xdg_rt = f"/run/user/{pw.pw_uid}"
+        wl_socks = sorted(f.name for f in Path(xdg_rt).glob("wayland-*") if not f.name.endswith(".lock"))
+        x11_disp = None
+        if not wl_socks:
+            env_disp = os.environ.get("DISPLAY", "").strip()
+            if env_disp:
+                x11_disp = env_disp
+            elif Path("/tmp/.X11-unix").exists():
+                for xs in sorted(Path("/tmp/.X11-unix").glob("X*")):
+                    if xs.name[1:].isdigit():
+                        x11_disp = f":{xs.name[1:]}"
+                        break
+        concurrent_pick_ok = False
+        pick_detail = "no wayland or X11 display found"
+        if wl_socks or x11_disp:
+            p_env = {
+                "HOME": str(user_home),
+                "USER": target_user,
+                "XDG_RUNTIME_DIR": xdg_rt,
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={xdg_rt}/bus",
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+            }
+            if wl_socks:
+                p_env["WAYLAND_DISPLAY"] = wl_socks[0]
+                disp_tag = f"wl={wl_socks[0]}"
+            else:
+                p_env["DISPLAY"] = x11_disp
+                p_env["GDK_BACKEND"] = "x11"
+                xauth = os.environ.get("XAUTHORITY", "").strip()
+                if not xauth:
+                    for cx in [user_home / ".Xauthority", *sorted(Path(xdg_rt).glob("*auth*"))]:
+                        if cx.is_file():
+                            xauth = str(cx)
+                            break
+                if xauth:
+                    p_env["XAUTHORITY"] = xauth
+                disp_tag = f"x11={x11_disp}"
+            u_groups = os.getgrouplist(target_user, pw.pw_gid)
+            p1 = subprocess.Popen(
+                ["/usr/local/bin/vpn-tray", "--pick", "--app-id", "selftest-p1", "--app-name", "Selftest 1"],
+                user=pw.pw_uid, group=pw.pw_gid, extra_groups=u_groups, env=p_env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            p2 = subprocess.Popen(
+                ["/usr/local/bin/vpn-tray", "--pick", "--app-id", "selftest-p2", "--app-name", "Selftest 2"],
+                user=pw.pw_uid, group=pw.pw_gid, extra_groups=u_groups, env=p_env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            try:
+                time.sleep(1.2)
+                alive1 = p1.poll() is None
+                alive2 = p2.poll() is None
+                concurrent_pick_ok = alive1 and alive2
+                pick_detail = f"{disp_tag}, pid1_alive={alive1}({p1.pid}), pid2_alive={alive2}({p2.pid})"
+            finally:
+                for pr in (p1, p2):
+                    if pr.poll() is None:
+                        pr.terminate()
+                        try:
+                            pr.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pr.kill()
+        ok_all &= report("12. Live concurrent Route Picker runtime test (2 independent instances)", concurrent_pick_ok, pick_detail)
+
+        # 13. True bidirectional @direct_cgroups reconciliation (protected try/finally + unique stale cgroup + missing status reporting + restore)
+        stale_name = f"vpnd-selftest-stale-{uuid.uuid4().hex[:8]}.scope"
+        stale_cg = Path("/sys/fs/cgroup/vpnddirect.slice") / stale_name
+        stale_rel = f"vpnddirect.slice/{stale_name}"
+        created_stale_cg = False
+        u_bi = None
+        bidir_ok = False
+        bidir_detail = ""
+        try:
+         stale_cg.parent.mkdir(parents=True, exist_ok=True)
+         stale_cg.mkdir(exist_ok=False)
+         created_stale_cg = True
+         sf_rec = work_dir / "rec-state.json"
+         cf_rec = work_dir / "rec-cmd.txt"
+         rec_code = (
+             "import json, socket, time; from pathlib import Path\n"
+             f"sf, cf = Path({str(sf_rec)!r}), Path({str(cf_rec)!r})\n"
+             "q = b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01'\n"
+             "sf.write_text(json.dumps({'phase': 'ready', 'res': True}))\n"
+             "while not cf.exists(): time.sleep(0.05)\n"
+             "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2.0)\n"
+             "try:\n"
+             "    s.sendto(q, ('1.1.1.1', 53)); d, _ = s.recvfrom(512); res = 'OK' if len(d)>=2 else 'BAD'\n"
+             "except OSError as e: res = f'ERR:{e.errno}'\n"
+             "sf.write_text(json.dumps({'phase': 'done', 'res': res})); time.sleep(1)\n"
+         )
+         u_bi = rpc_as_user(target_user, {
+             "action": "launch", "app_id": "selftest-bidir", "route": "direct",
+             "argv": ["/usr/bin/python3", "-c", rec_code], "env": {}, "force": True,
+         }).get("unit")
+         wait_phase(sf_rec, "ready")
+         live_cg = run(["systemctl", "show", "-p", "ControlGroup", "--value", u_bi]).stdout.strip().lstrip("/")
+         run(["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{live_cg}" }}'])
+         live_removed = live_cg not in run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+
+         st_miss = rpc_as_user(target_user, {"action": "status"})
+         missing_reported = (
+             st_miss.get("direct_cgroups_ok") is False
+             and any(m.get("unit") == u_bi for m in st_miss.get("missing_direct_cgroups", []))
+         )
+
+         wd_dl = time.time() + 20.0
+         wd_auto_restored = False
+         while time.time() < wd_dl:
+             st_wd = rpc_as_user(target_user, {"action": "status"})
+             if st_wd.get("direct_cgroups_ok") is True and live_cg in run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout:
+                 wd_auto_restored = True
+                 break
+             time.sleep(0.5)
+
+         run(["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{live_cg}" }}'])
+         run(["nft", "add", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{stale_rel}" }}'])
+         stale_added = stale_rel in run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+
+         rpc_as_user(target_user, {"action": "reload"})
+         set_after = run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+         stale_purged = stale_rel not in set_after
+         live_restored = live_cg in set_after
+         st_restored = rpc_as_user(target_user, {"action": "status"})
+         missing_cleared = (
+             st_restored.get("direct_cgroups_ok") is True
+             and st_restored.get("missing_direct_cgroups") == []
+         )
+
+         cf_rec.write_text("go")
+         done = wait_phase(sf_rec, "done")
+         live_works = done == "OK"
+         bidir_ok = all([stale_added, stale_purged, live_removed, missing_reported, wd_auto_restored, live_restored, missing_cleared, live_works])
+         bidir_detail = f"stale_purged={stale_purged}, missing_reported={missing_reported}, wd_auto_restored={wd_auto_restored}, missing_restored={live_restored}, missing_cleared={missing_cleared}, restored_traffic={done}"
+        finally:
+         if u_bi:
+             try:
+                 run(["systemctl", "stop", u_bi])
+             except Exception:
+                 pass
+         try:
+             run(["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", f'{{ "{stale_rel}" }}'])
+         except Exception:
+             pass
+         if created_stale_cg and stale_cg.exists():
+             try:
+                 stale_cg.rmdir()
+             except OSError:
+                 pass
+        ok_all &= report("13. Bidirectional @direct_cgroups reconciliation (purge stale + report/restore missing)", bidir_ok, bidir_detail)
+
+        # 14. Namespace-generation single-instance guard
+        if ns_map:
+            pname = next(iter(ns_map.keys()))
+            pfile = Path(f"/etc/vpnd/profiles/{pname}.conf")
+            orig_txt = pfile.read_text()
+            u_gen1 = rpc_as_user(target_user, {
+                "action": "launch", "app_id": "selftest-genapp", "route": pname,
+                "argv": ["/usr/bin/sleep", "12"], "env": {}, "force": True,
+            }).get("unit")
+            try:
+                mod_txt = orig_txt.replace("MTU = 1280", "MTU = 1282") if "MTU = 1280" in orig_txt else orig_txt + "\nMTU = 1282\n"
+                pfile.write_text(mod_txt)
+                rpc_as_user(target_user, {"action": "reload"})
+                r_gen2 = rpc_as_user(target_user, {
+                    "action": "launch", "app_id": "selftest-genapp", "route": pname,
+                    "argv": ["/usr/bin/sleep", "2"], "env": {}, "force": False,
+                })
+                gen_blocked = r_gen2.get("ok") is False and "ns=" in r_gen2.get("error", "")
+                ok_all &= report("14. Single-instance guard blocks cross-generation VPN launch", gen_blocked, str(r_gen2.get("error", "")))
+            finally:
+                pfile.write_text(orig_txt)
+                if u_gen1:
+                    run(["systemctl", "stop", u_gen1])
+                rpc_as_user(target_user, {"action": "reload"})
+
+        # 15. Boot persistence, active ordering & current boot verification
+        en_nft = run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip() == "enabled"
+        en_vpnd = run(["systemctl", "is-enabled", "vpnd.service"]).stdout.strip() == "enabled"
+        en_tray = (
+            (user_home / ".config/systemd/user/default.target.wants/vpn-tray.service").is_symlink()
+            or Path("/etc/systemd/user/default.target.wants/vpn-tray.service").is_symlink()
+        )
+        act_nft = run(["systemctl", "is-active", "nftables.service"]).stdout.strip() == "active"
+        act_vpnd = run(["systemctl", "is-active", "vpnd.service"]).stdout.strip() == "active"
+        ts_nft = int(run(["systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "nftables.service"]).stdout.strip() or "0")
+        ts_vpnd = int(run(["systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "vpnd.service"]).stdout.strip() or "0")
+        order_ok = ts_nft > 0 and ts_vpnd >= ts_nft
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8]
+        uptime_s = int(float(Path("/proc/uptime").read_text().split()[0]))
+        ok_all &= report(
+            "15. Boot persistence & startup ordering (nftables before vpnd)",
+            all([en_nft, en_vpnd, en_tray, act_nft, act_vpnd, order_ok]),
+            f"boot={boot_id}, uptime={uptime_s}s, nft_us={ts_nft}, vpnd_us={ts_vpnd}, tray_enabled={en_tray}",
+        )
+
+        # 16. Set-content integrity verification & auto-repair (lo_tcp/udp, wg_v4/v6 add+del, direct_cgroups tamper)
+        def _wait_fw_clean(timeout=10.0):
+            dl = time.time() + timeout
+            while time.time() < dl:
+                s = rpc_as_user(target_user, {"action": "status"})
+                if s.get("firewall_ok") is True:
+                    return True
+                time.sleep(0.3)
+            return False
+
+        run(["nft", "add", "element", "inet", "app_gate", "lo_tcp_ports", "{ 18080 }"])
+        st_lo4 = rpc_as_user(target_user, {"action": "status"})
+        lo_tcp_caught = st_lo4.get("firewall_ok") is False and "lo_tcp_ports" in (st_lo4.get("firewall_error") or "")
+        lo_tcp_repaired = _wait_fw_clean() and "18080" not in run(["nft", "-n", "list", "set", "inet", "app_gate", "lo_tcp_ports"]).stdout
+
+        run(["nft", "add", "element", "inet", "app_gate", "lo_udp_ports", "{ 18081 }"])
+        st_lou = rpc_as_user(target_user, {"action": "status"})
+        lo_udp_caught = st_lou.get("firewall_ok") is False and "lo_udp_ports" in (st_lou.get("firewall_error") or "")
+        lo_udp_repaired = _wait_fw_clean() and "18081" not in run(["nft", "-n", "list", "set", "inet", "app_gate", "lo_udp_ports"]).stdout
+
+        run(["nft", "add", "element", "inet", "app_gate", "wg_endpoints_v4", "{ 198.51.100.1 . 51820 }"])
+        st_wg_add = rpc_as_user(target_user, {"action": "status"})
+        wg4_add_caught = st_wg_add.get("firewall_ok") is False and "wg_endpoints_v4" in (st_wg_add.get("firewall_error") or "")
+        wg4_add_repaired = _wait_fw_clean() and "198.51.100.1" not in run(["nft", "-n", "list", "set", "inet", "app_gate", "wg_endpoints_v4"]).stdout
+
+        wg_list_before = run(["nft", "-n", "-j", "list", "set", "inet", "app_gate", "wg_endpoints_v4"]).stdout
+        wg_elems = []
+        for item in json.loads(wg_list_before).get("nftables", []):
+            if "set" in item and item["set"].get("name") == "wg_endpoints_v4":
+                wg_elems = item["set"].get("elem", [])
+        wg4_del_caught = False
+        wg4_del_repaired = False
+        if wg_elems:
+            first_e = wg_elems[0]
+            val = first_e["elem"]["val"] if isinstance(first_e, dict) and "elem" in first_e else first_e
+            ep_ip, ep_port = val["concat"][0], val["concat"][1]
+            run(["nft", "delete", "element", "inet", "app_gate", "wg_endpoints_v4", f"{{ {ep_ip} . {ep_port} }}"])
+            st_wg_del = rpc_as_user(target_user, {"action": "status"})
+            wg4_del_caught = st_wg_del.get("firewall_ok") is False and "wg_endpoints_v4" in (st_wg_del.get("firewall_error") or "")
+            wg4_del_repaired = _wait_fw_clean() and ep_ip in run(["nft", "-n", "list", "set", "inet", "app_gate", "wg_endpoints_v4"]).stdout
+
+        run(["nft", "add", "element", "inet", "app_gate", "wg_endpoints_v6", "{ 2001:db8::1 . 51820 }"])
+        st_wg6 = rpc_as_user(target_user, {"action": "status"})
+        wg6_add_caught = st_wg6.get("firewall_ok") is False and "wg_endpoints_v6" in (st_wg6.get("firewall_error") or "")
+        wg6_add_repaired = _wait_fw_clean() and "2001:db8::1" not in run(["nft", "-n", "list", "set", "inet", "app_gate", "wg_endpoints_v6"]).stdout
+
+        wg6_del_caught = False
+        wg6_del_repaired = False
+        tmp_v6_prof = None
+        created_v6_prof = False
+        try:
+            wg6_before = run(["nft", "-n", "-j", "list", "set", "inet", "app_gate", "wg_endpoints_v6"]).stdout
+            wg6_elems = []
+            for item in json.loads(wg6_before).get("nftables", []):
+                if "set" in item and item["set"].get("name") == "wg_endpoints_v6":
+                    wg6_elems = item["set"].get("elem", [])
+            if not wg6_elems:
+                priv_k = run(["wg", "genkey"], check=True).stdout.strip()
+                peer_priv = run(["wg", "genkey"], check=True).stdout.strip()
+                pub_k = subprocess.run(["wg", "pubkey"], input=peer_priv + "\n", text=True, capture_output=True, check=True).stdout.strip()
+                tmp_v6_prof = Path(f"/etc/vpnd/profiles/st6{uuid.uuid4().hex[:6]}.conf")
+                assert not tmp_v6_prof.exists(), f"Unexpected collision: {tmp_v6_prof}"
+                tmp_v6_prof.write_text(
+                    "[Interface]\n"
+                    f"PrivateKey = {priv_k}\n"
+                    "Address = 10.255.254.2/32, fd00:ffff::2/128\n"
+                    "DNS = 1.1.1.1\n\n"
+                    "[Peer]\n"
+                    f"PublicKey = {pub_k}\n"
+                    "AllowedIPs = 0.0.0.0/0, ::/0\n"
+                    "Endpoint = [2001:db8::5182]:51820\n"
+                )
+                os.chmod(tmp_v6_prof, 0o600)
+                created_v6_prof = True
+                rpc_as_user(target_user, {"action": "reload"})
+                wg6_before = run(["nft", "-n", "-j", "list", "set", "inet", "app_gate", "wg_endpoints_v6"]).stdout
+                for item in json.loads(wg6_before).get("nftables", []):
+                    if "set" in item and item["set"].get("name") == "wg_endpoints_v6":
+                        wg6_elems = item["set"].get("elem", [])
+            if wg6_elems:
+                first_6 = wg6_elems[0]
+                val6 = first_6["elem"]["val"] if isinstance(first_6, dict) and "elem" in first_6 else first_6
+                ep6_ip, ep6_port = val6["concat"][0], val6["concat"][1]
+                run(["nft", "delete", "element", "inet", "app_gate", "wg_endpoints_v6", f"{{ {ep6_ip} . {ep6_port} }}"])
+                st_wg6_del = rpc_as_user(target_user, {"action": "status"})
+                wg6_del_caught = st_wg6_del.get("firewall_ok") is False and "wg_endpoints_v6" in (st_wg6_del.get("firewall_error") or "")
+                wg6_del_repaired = _wait_fw_clean() and ep6_ip in run(["nft", "-n", "list", "set", "inet", "app_gate", "wg_endpoints_v6"]).stdout
+        finally:
+            if created_v6_prof and tmp_v6_prof and tmp_v6_prof.exists():
+                tmp_v6_prof.unlink(missing_ok=True)
+                rpc_as_user(target_user, {"action": "reload"})
+
+        # Unauthorized @direct_cgroups insertion -> immediate detection, launch block & auto-purge
+        run(["nft", "add", "element", "inet", "app_gate", "direct_cgroups", '{ "init.scope" }'])
+        st_cg = rpc_as_user(target_user, {"action": "status"})
+        cg_caught = st_cg.get("firewall_ok") is False and "direct_cgroups" in (st_cg.get("firewall_error") or "")
+        cg_launch_blk = rpc_as_user(target_user, {
+            "action": "launch", "app_id": "selftest-cgblk", "route": "offline",
+            "argv": ["/usr/bin/true"], "env": {}, "force": True,
+        }).get("ok") is False
+        cg_repaired = _wait_fw_clean(timeout=6.0) and "init.scope" not in run(["nft", "list", "set", "inet", "app_gate", "direct_cgroups"]).stdout
+
+        ok_all &= report(
+            "16. Set-content verification & auto-repair (all 5 sets incl. direct_cgroups)",
+            all([lo_tcp_caught, lo_tcp_repaired, lo_udp_caught, lo_udp_repaired, wg4_add_caught, wg4_add_repaired, wg4_del_caught, wg4_del_repaired, wg6_add_caught, wg6_add_repaired, wg6_del_caught, wg6_del_repaired, cg_caught, cg_launch_blk, cg_repaired]),
+            f"lo_tcp=({lo_tcp_caught},{lo_tcp_repaired}) lo_udp=({lo_udp_caught},{lo_udp_repaired}) wg4=({wg4_add_caught}/{wg4_add_repaired},{wg4_del_caught}/{wg4_del_repaired}) wg6=({wg6_add_caught}/{wg6_add_repaired},{wg6_del_caught}/{wg6_del_repaired}) direct_cg=({cg_caught},{cg_launch_blk},{cg_repaired})",
+        )
+
+        # 17. Isolated emergency lockdown, input-chain check, recovery & NIC fallback (zero host /etc, /run, /run/netns, /run/vpnd mutation)
+        nft_conf_p = Path("/etc/nftables.conf")
+        meta_p = Path("/run/vpnd/netns-meta.json")
+        dns_base_p = Path("/run/vpnd/dns")
+
+        def _file_sig(fp: Path):
+         if not fp.exists():
+             return None
+         st_x = os.lstat(fp)
+         return (st_x.st_dev, st_x.st_ino, st_x.st_mtime_ns, st_x.st_size, fp.read_bytes())
+
+        nft_sig_before = _file_sig(nft_conf_p)
+        meta_sig_before = _file_sig(meta_p)
+        dns_before = sorted(x.name for x in dns_base_p.iterdir()) if dns_base_p.exists() else []
+        host_ns_before = sorted(line.split()[0] for line in run(["ip", "netns", "list"]).stdout.splitlines() if line.strip())
+
+        emg_ns = f"vpnd-emg-{uuid.uuid4().hex[:8]}"
+        created_emg_ns = False
+        emg_res_json = work_dir / f"emg-res-{uuid.uuid4().hex[:8]}.json"
+        emg_all_ok = False
+        emg_detail = "uninitialized"
+        try:
+         run(["ip", "netns", "add", emg_ns], check=True)
+         created_emg_ns = True
+         run(["ip", "-n", emg_ns, "link", "set", "lo", "up"], check=True)
+         run(["ip", "-n", emg_ns, "link", "add", "vpnd-emg0", "type", "dummy"], check=True)
+         run(["ip", "-n", emg_ns, "link", "add", "vpnd-emg1", "type", "dummy"], check=True)
+         run(["ip", "-n", emg_ns, "link", "set", "vpnd-emg0", "up"], check=True)
+         run(["ip", "-n", emg_ns, "link", "set", "vpnd-emg1", "up"], check=True)
+
+         emg_iso_script = (
+             "import json, subprocess, sys, uuid\n"
+             "from pathlib import Path\n"
+             "sys.path.insert(0, '/usr/local/lib/vpnd')\n"
+             "import vpnd\n"
+             "out_p, wdir = Path(sys.argv[1]), Path(sys.argv[2])\n"
+             "ovl = wdir / f'emg-ovl-{uuid.uuid4().hex[:8]}'\n"
+             "ovl.mkdir(mode=0o755)\n"
+             "subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)\n"
+             "for sub in ('etc_up', 'etc_work', 'var_vpnd'):\n"
+             "    (ovl / sub).mkdir(mode=0o755)\n"
+             "subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)\n"
+             "Path('/run/netns').mkdir(parents=True, exist_ok=True)\n"
+             "Path('/run/vpnd').mkdir(parents=True, exist_ok=True)\n"
+             "subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/netns'], check=True)\n"
+             "subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/vpnd'], check=True)\n"
+             "vpnd.RUN_DIR = Path('/run/vpnd')\n"
+             "vpnd.DNS_BASE = vpnd.RUN_DIR / 'dns'\n"
+             "vpnd.MIRROR_BASE = vpnd.RUN_DIR / 'dir-mirror'\n"
+             "vpnd.NETNS_META_FILE = vpnd.RUN_DIR / 'netns-meta.json'\n"
+             "vpnd.STATE_FILE = ovl / 'var_vpnd' / 'state.json'\n"
+             "vpnd.NETNS_ETC = Path('/etc/netns')\n"
+             "orig_nft_txt = Path('/etc/nftables.conf').read_text()\n"
+             "orig_run = vpnd.run_cmd\n"
+             "def iso_run(cmd, check=True, input_text=None):\n"
+             "    if cmd[0] == 'systemctl':\n"
+             "        return subprocess.CompletedProcess(cmd, 0, '', '')\n"
+             "    return orig_run(cmd, check=check, input_text=input_text)\n"
+             "vpnd.run_cmd = iso_run\n"
+             "d = vpnd.VPNDaemon()\n"
+             "d.profiles = {}\n"
+             "d.netns_meta = {}\n"
+             "d.sets_initialized = True\n"
+             "iso_run(['nft', '-f', '/etc/nftables.conf'])\n"
+             "iso_run(['nft', 'insert', 'rule', 'inet', 'app_gate', 'output', 'ip', 'daddr', '1.1.1.1', 'accept', 'comment', 'selftest-emg-bypass'])\n"
+             "Path('/etc/nftables.conf').write_text('INVALID NFTABLES SYNTAX FOR ISOLATED SELFTEST;\\n')\n"
+             "try:\n"
+             "    d.restore_trusted_firewall('selftest-broken-restore')\n"
+             "except RuntimeError:\n"
+             "    pass\n"
+             "ev_emg = dict(d.last_tamper_event or {})\n"
+             "out_after_emg = iso_run(['nft', 'list', 'chain', 'inet', 'app_gate', 'output']).stdout\n"
+             "emg_ok = ev_emg.get('lockdown') is True and ev_emg.get('emergency_nft_applied') is True and 'selftest-emg-bypass' not in out_after_emg and '@direct_cgroups' not in out_after_emg\n"
+             "in_clean = d._verify_emergency_lockdown_active()\n"
+             "iso_run(['nft', 'insert', 'rule', 'inet', 'app_gate', 'input', 'tcp', 'dport', '22', 'accept'])\n"
+             "in_tamper_rejected = (not d._verify_emergency_lockdown_active())\n"
+             "d_brk = vpnd.VPNDaemon()\n"
+             "d_brk.profiles = {}\n"
+             "d_brk.netns_meta = {}\n"
+             "try:\n"
+             "    d_brk.restore_trusted_firewall('startup-broken')\n"
+             "except RuntimeError:\n"
+             "    pass\n"
+             "brk_ev = dict(d_brk.last_tamper_event or {})\n"
+             "brk_vfi_failed = False\n"
+             "try:\n"
+             "    d_brk.verify_firewall_integrity()\n"
+             "except Exception:\n"
+             "    brk_vfi_failed = True\n"
+             "restart_broken_ok = brk_ev.get('lockdown') is True and brk_ev.get('emergency_nft_applied') is True and brk_vfi_failed\n"
+             "Path('/etc/nftables.conf').write_text(orig_nft_txt)\n"
+             "d_rec = vpnd.VPNDaemon()\n"
+             "d_rec.profiles = {}\n"
+             "d_rec.netns_meta = {}\n"
+             "d_rec.sets_initialized = True\n"
+             "rec_ev = d_rec.restore_trusted_firewall('startup-repaired')\n"
+             "startup_recover_ok = rec_ev.get('restored') is True and d_rec.verify_firewall_integrity() == 2\n"
+             "fail_iface = None\n"
+             "def fake_nft_fail(cmd, check=True, input_text=None):\n"
+             "    if cmd[0] == 'nft':\n"
+             "        return subprocess.CompletedProcess(cmd, 1, '', 'simulated nft failure')\n"
+             "    if cmd[0] == 'systemctl':\n"
+             "        return subprocess.CompletedProcess(cmd, 0, '', '')\n"
+             "    if fail_iface and cmd[:5] == ['ip', 'link', 'set', 'dev', fail_iface]:\n"
+             "        return subprocess.CompletedProcess(cmd, 1, '', 'simulated down failure')\n"
+             "    return orig_run(cmd, check=check, input_text=input_text)\n"
+             "vpnd.run_cmd = fake_nft_fail\n"
+             "try:\n"
+             "    d_rec.restore_trusted_firewall('selftest-full-nic')\n"
+             "except RuntimeError:\n"
+             "    pass\n"
+             "ev1 = dict(d_rec.last_tamper_event or {})\n"
+             "l1 = {x['ifname']: x.get('flags', []) for x in json.loads(orig_run(['ip', '-j', 'link', 'show']).stdout)}\n"
+             "orig_run(['ip', 'link', 'set', 'dev', 'vpnd-emg0', 'up'])\n"
+             "orig_run(['ip', 'link', 'set', 'dev', 'vpnd-emg1', 'up'])\n"
+             "fail_iface = 'vpnd-emg1'\n"
+             "try:\n"
+             "    d_rec.restore_trusted_firewall('selftest-partial-nic')\n"
+             "except RuntimeError:\n"
+             "    pass\n"
+             "ev2 = dict(d_rec.last_tamper_event or {})\n"
+             "l2 = {x['ifname']: x.get('flags', []) for x in json.loads(orig_run(['ip', '-j', 'link', 'show']).stdout)}\n"
+             "out_p.write_text(json.dumps({'emg_ok': emg_ok, 'in_clean': in_clean, 'in_tamper_rejected': in_tamper_rejected, 'restart_broken_ok': restart_broken_ok, 'startup_recover_ok': startup_recover_ok, 'ev1': ev1, 'l1': l1, 'ev2': ev2, 'l2': l2}))\n"
+         )
+         br_res = run([
+             "ip", "netns", "exec", emg_ns,
+             "/usr/bin/unshare", "--mount", "--propagation", "private",
+             "/usr/bin/python3", "-c", emg_iso_script, str(emg_res_json), str(work_dir),
+         ])
+        finally:
+         if created_emg_ns:
+             run(["ip", "netns", "del", emg_ns])
+
+        host_nft_untouched = (_file_sig(nft_conf_p) == nft_sig_before)
+        host_meta_untouched = (_file_sig(meta_p) == meta_sig_before)
+        host_dns_untouched = ((sorted(x.name for x in dns_base_p.iterdir()) if dns_base_p.exists() else []) == dns_before)
+        host_ns_after = sorted(line.split()[0] for line in run(["ip", "netns", "list"]).stdout.splitlines() if line.strip())
+        st_after_17 = rpc_as_user(target_user, {"action": "status"})
+        cur_ns_vals = list((st_after_17.get("current_namespaces") or {}).values())
+        host_ns_untouched = (host_ns_after == host_ns_before) and all(n in host_ns_after for n in cur_ns_vals)
+        host_runtime_untouched = all([host_nft_untouched, host_meta_untouched, host_dns_untouched, host_ns_untouched])
+
+        if br_res.returncode == 0 and emg_res_json.exists():
+         br = json.loads(emg_res_json.read_text())
+         emg_lockdown_ok = br.get("emg_ok") is True
+         emg_in_verify_ok = br.get("in_clean") is True and br.get("in_tamper_rejected") is True
+         restart_broken_ok = br.get("restart_broken_ok") is True
+         startup_recover_ok = br.get("startup_recover_ok") is True
+         ev1, l1 = br["ev1"], br["l1"]
+         ev2, l2 = br["ev2"], br["l2"]
+         nic_full_ok = (
+             ev1.get("emergency_nft_applied") is False
+             and ev1.get("lockdown") is True
+             and ev1.get("lockdown_partial") is False
+             and set(ev1.get("interfaces_disabled", [])) == {"vpnd-emg0", "vpnd-emg1"}
+             and ev1.get("interfaces_failed") == []
+             and "UP" not in l1.get("vpnd-emg0", [])
+             and "UP" not in l1.get("vpnd-emg1", [])
+         )
+         failed_names = [x.get("iface") for x in ev2.get("interfaces_failed", [])]
+         nic_partial_ok = (
+             ev2.get("emergency_nft_applied") is False
+             and ev2.get("lockdown") is False
+             and ev2.get("lockdown_partial") is True
+             and ev2.get("interfaces_disabled") == ["vpnd-emg0"]
+             and failed_names == ["vpnd-emg1"]
+             and "UP" not in l2.get("vpnd-emg0", [])
+             and "UP" in l2.get("vpnd-emg1", [])
+         )
+         emg_all_ok = all([emg_lockdown_ok, emg_in_verify_ok, restart_broken_ok, startup_recover_ok, nic_full_ok, nic_partial_ok, host_runtime_untouched])
+         emg_detail = f"lockdown={emg_lockdown_ok}, in_verify={emg_in_verify_ok}, restart_broken={restart_broken_ok}, startup_recover={startup_recover_ok}, nic_full={nic_full_ok}, nic_partial={nic_partial_ok}, host_runtime_untouched={host_runtime_untouched}"
+        else:
+         emg_detail = f"rc={br_res.returncode} err={br_res.stderr.strip()}"
+
+        ok_all &= report(
+         "17. Isolated emergency lockdown, input-chain check, recovery & NIC fallback",
+         emg_all_ok,
+         emg_detail,
+        )
+
+        # 18. DNS directory-overlay modes inside private mount namespace (zero host /etc or /run mutation)
+        resolv_p = Path("/etc/resolv.conf")
+        st_before = os.lstat(resolv_p)
+        sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns, st_before.st_mode, st_before.st_uid, st_before.st_gid)
+        res_dir_json = work_dir / "dir-overlay-results.json"
+
+        child_mount_probe = (
+            "import json, os, socket, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "for b in cfg['binds']:\n"
+            "    src, dst = b.split(':', 1)\n"
+            "    subprocess.run(['mount', '--bind', src, dst], check=True)\n"
+            "    subprocess.run(['mount', '-o', 'remount,ro,bind', dst], check=True)\n"
+            "os.setgid(cfg['gid'])\n"
+            "os.setuid(cfg['uid'])\n"
+            "sf, cf = Path(cfg['sf']), Path(cfg['cf'])\n"
+            "r1 = Path('/etc/resolv.conf').read_text()\n"
+            "nss1 = Path('/etc/nsswitch.conf').read_text()\n"
+            "unrel = Path(cfg['unrelated']).read_text().strip()\n"
+            "ips = [x[4][0] for x in socket.getaddrinfo('cloudflare.com', 443, socket.AF_INET)]\n"
+            "sf.write_text(json.dumps({'phase': 'pre', 'res': {'uid': os.getuid(), 'r1': r1, 'nss1': nss1, 'unrel': unrel, 'ips': ips[:2]}}))\n"
+            "while not cf.exists():\n"
+            "    time.sleep(0.05)\n"
+            "r2 = Path('/etc/resolv.conf').read_text()\n"
+            "sf.write_text(json.dumps({'phase': 'post', 'res': {'r2': r2}}))\n"
+        )
+
+        outer_mntns_script = (
+            "import json, os, subprocess, sys, time, uuid\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, '/usr/local/lib/vpnd')\n"
+            "import vpnd\n"
+            "out_p = Path(sys.argv[1])\n"
+            "wdir = Path(sys.argv[2])\n"
+            "t_uid, t_gid = int(sys.argv[3]), int(sys.argv[4])\n"
+            "child_code = sys.argv[5]\n"
+            "d = vpnd.VPNDaemon()\n"
+            "d._check_direct_dns_reachability(d.config['direct_dns'])\n"
+            "ovl = wdir / f'ovl-{uuid.uuid4().hex[:8]}'\n"
+            "ovl.mkdir(mode=0o755)\n"
+            "subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)\n"
+            "for sub in ('etc_up', 'etc_work', 'run_up', 'run_work'):\n"
+            "    (ovl / sub).mkdir(mode=0o755)\n"
+            "subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)\n"
+            "subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)\n"
+            "results = []\n"
+            "for rt_dir_str, rt_fname in (('/run/systemd/resolve', 'stub-resolv.conf'), ('/run/NetworkManager', 'resolv.conf')):\n"
+            "    rt_dir = Path(rt_dir_str)\n"
+            "    rt_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    os.chmod(rt_dir, 0o755)\n"
+            "    rt_target = rt_dir / rt_fname\n"
+            "    unrelated = rt_dir / f'vpnd-selftest-unrelated-{uuid.uuid4().hex}.dat'\n"
+            "    rt_target.unlink(missing_ok=True)\n"
+            "    rt_target.write_text('nameserver 127.0.0.53\\n')\n"
+            "    os.chmod(rt_target, 0o644)\n"
+            "    unrelated.write_text('unrelated-runtime-ok\\n')\n"
+            "    os.chmod(unrelated, 0o644)\n"
+            "    tmp_lnk = Path(f'/etc/.resolv.conf.vpnd-{uuid.uuid4().hex[:8]}')\n"
+            "    os.symlink(str(rt_target), tmp_lnk)\n"
+            "    os.replace(tmp_lnk, '/etc/resolv.conf')\n"
+            "    _gn, _gd, dns_binds, nss_bind = d.prepare_direct_dns_generation()\n"
+            "    sf = wdir / f'dns-{rt_dir.name}-{uuid.uuid4().hex[:6]}.json'\n"
+            "    cf = wdir / f'dns-{rt_dir.name}-{uuid.uuid4().hex[:6]}.cmd'\n"
+            "    cfg = {'binds': dns_binds + [nss_bind], 'uid': t_uid, 'gid': t_gid, 'sf': str(sf), 'cf': str(cf), 'unrelated': str(unrelated)}\n"
+            "    pr = subprocess.Popen(['/usr/bin/unshare', '--mount', '--propagation', 'private', '/usr/bin/python3', '-c', child_code, json.dumps(cfg)], text=True, stderr=subprocess.PIPE)\n"
+            "    dl = time.time() + 10.0\n"
+            "    pre_d = None\n"
+            "    while time.time() < dl:\n"
+            "        if sf.exists():\n"
+            "            obj = json.loads(sf.read_text())\n"
+            "            if obj.get('phase') == 'pre':\n"
+            "                pre_d = obj['res']; break\n"
+            "        if pr.poll() is not None:\n"
+            "            break\n"
+            "        time.sleep(0.05)\n"
+            "    tmp_sw = rt_dir / f'.{rt_fname}.{uuid.uuid4().hex[:8]}'\n"
+            "    tmp_sw.write_text('nameserver 127.0.0.99\\n')\n"
+            "    os.chmod(tmp_sw, 0o644)\n"
+            "    os.replace(tmp_sw, rt_target)\n"
+            "    cf.write_text('go')\n"
+            "    pr.wait(timeout=10)\n"
+            "    post_d = json.loads(sf.read_text()).get('res', {}) if sf.exists() else {}\n"
+            "    ok_m = (\n"
+            "        pr.returncode == 0\n"
+            "        and d.resolv_mode == 'dir'\n"
+            "        and bool(pre_d)\n"
+            "        and pre_d.get('uid') == t_uid\n"
+            "        and '127.0.0.53' not in pre_d.get('r1', '')\n"
+            "        and 'nameserver ' in pre_d.get('r1', '')\n"
+            "        and 'hosts: files dns' in pre_d.get('nss1', '')\n"
+            "        and pre_d.get('unrel') == 'unrelated-runtime-ok'\n"
+            "        and bool(pre_d.get('ips'))\n"
+            "        and '127.0.0.99' not in post_d.get('r2', '')\n"
+            "        and 'nameserver ' in post_d.get('r2', '')\n"
+            "    )\n"
+            "    results.append([rt_dir_str, ok_m, (pr.stderr.read() if pr.stderr else '').strip()])\n"
+            "out_p.write_text(json.dumps(results))\n"
+        )
+
+        unit_tag = uuid.uuid4().hex[:8]
+        dir_run = run([
+            "systemd-run", "--system", "--wait", "--collect",
+            "--slice=vpnddirect.slice",
+            f"--unit=vpnd-dnsprobe-dirtest-{unit_tag}.service",
+            "-p", "Type=exec",
+            "-p", "NFTSet=cgroup:inet:app_gate:direct_cgroups",
+            "--", "/usr/bin/unshare", "--mount", "--propagation", "private",
+            "/usr/bin/python3", "-c", outer_mntns_script,
+            str(res_dir_json), str(work_dir), str(pw.pw_uid), str(pw.pw_gid), child_mount_probe,
+        ])
+        st_after = os.lstat(resolv_p)
+        sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_mode, st_after.st_uid, st_after.st_gid)
+        host_untouched = (sig_before == sig_after)
+        no_host_artifacts = not any(
+            list(Path(d).glob("vpnd-selftest-unrelated-*"))
+            for d in ("/run/systemd/resolve", "/run/NetworkManager")
+            if Path(d).exists()
+        )
+        dir_mode_results = json.loads(res_dir_json.read_text()) if res_dir_json.exists() else []
+        dir_all_ok = (
+            dir_run.returncode == 0
+            and len(dir_mode_results) == 2
+            and all(item[1] for item in dir_mode_results)
+            and host_untouched
+            and no_host_artifacts
+        )
+        dir_detail = (
+            ", ".join(f"{r[0]}={'OK' if r[1] else 'FAIL'}" for r in dir_mode_results)
+            + f", host_untouched={host_untouched}, no_artifacts={no_host_artifacts}"
+        ) if dir_mode_results else f"rc={dir_run.returncode} err={dir_run.stderr.strip()}"
+
+        ok_all &= report(
+            "18. DNS directory-overlay modes in private mount namespace (zero host mutation)",
+            dir_all_ok,
+            dir_detail,
+        )
+
+        # 19. Isolated vpn-master 3-state fail-closed, flock/transition-lock TOCTOU, 5s timeout lockdown, SIGKILL & NIC retry
+        m_nft_before = _file_sig(Path("/etc/nftables.conf"))
+        m_meta_before = _file_sig(Path("/run/vpnd/netns-meta.json"))
+        m_bypass_before = Path("/run/vpnd/bypass").exists()
+        m_state_before = _file_sig(Path("/run/vpnd/master-state"))
+        m_tlock_before = _file_sig(Path("/run/vpnd/transition.lock"))
+        m_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
+        m_ns_before = sorted(line.split()[0] for line in run(["ip", "netns", "list"]).stdout.splitlines() if line.strip())
+
+        m_ns = f"vpnd-master-{uuid.uuid4().hex[:8]}"
+        created_m_ns = False
+        m_res_json = work_dir / f"master-res-{uuid.uuid4().hex[:8]}.json"
+        m_all_ok = False
+        m_detail = "uninitialized"
+        try:
+            run(["ip", "netns", "add", m_ns], check=True)
+            created_m_ns = True
+            run(["ip", "-n", m_ns, "link", "set", "lo", "up"], check=True)
+            run(["ip", "-n", m_ns, "link", "add", "vpnd-m0", "type", "dummy"], check=True)
+            run(["ip", "-n", m_ns, "link", "add", "vpnd-m1", "type", "dummy"], check=True)
+            run(["ip", "-n", m_ns, "link", "add", "vpnd-m2", "type", "dummy"], check=True)
+            run(["ip", "-n", m_ns, "link", "set", "vpnd-m0", "up"], check=True)
+            run(["ip", "-n", m_ns, "link", "set", "vpnd-m1", "up"], check=True)
+
+            m_iso_script = r"""
+import contextlib, errno, fcntl, io, json, os, signal, socket, subprocess, sys, time, uuid
+from importlib.machinery import SourceFileLoader
+from importlib.util import spec_from_loader, module_from_spec
+from pathlib import Path
+
+out_p, wdir = Path(sys.argv[1]), Path(sys.argv[2])
+ovl = wdir / f'm-ovl-{uuid.uuid4().hex[:8]}'
+ovl.mkdir(mode=0o755)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
+for sub in ('etc_up', 'etc_work', 'var_vpnd'):
+    (ovl / sub).mkdir(mode=0o755)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
+Path('/run/netns').mkdir(parents=True, exist_ok=True)
+Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/netns'], check=True)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/vpnd'], check=True)
+
+sys.path.insert(0, '/usr/local/lib/vpnd')
+import vpnd
+vpnd.RUN_DIR = Path('/run/vpnd')
+vpnd.DNS_BASE = vpnd.RUN_DIR / 'dns'
+vpnd.MIRROR_BASE = vpnd.RUN_DIR / 'dir-mirror'
+vpnd.NETNS_META_FILE = vpnd.RUN_DIR / 'netns-meta.json'
+vpnd.STATE_FILE = ovl / 'var_vpnd' / 'state.json'
+
+loader = SourceFileLoader('vpn_master', '/usr/local/bin/vpn-master')
+spec = spec_from_loader('vpn_master', loader)
+vm = module_from_spec(spec)
+loader.exec_module(vm)
+
+orig_nft_txt = Path('/etc/nftables.conf').read_text()
+real_run = vm.run
+flags = {
+    'svc_active': True,
+    'fail_stop': False,
+    'keep_active': False,
+    'ambig_is_active': False,
+    'fail_nft_list': False,
+    'fail_nft_del': False,
+    'fail_nft': False,
+    'fail_nic_down': None,
+    'pause_hook': None,
+}
+obs = {
+    'write_ahead_before_down': None,
+    'state_during_rpc_on': None,
+    'bypass_during_rpc_on': None,
+}
+
+def iso_run(cmd, input_text=None):
+    if cmd[0] == 'systemctl':
+        if cmd[1] == 'stop':
+            if flags['fail_stop']:
+                return subprocess.CompletedProcess(cmd, 1, '', 'simulated stop failure')
+            if not flags['keep_active']:
+                flags['svc_active'] = False
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        if cmd[1] == 'is-active':
+            if flags['ambig_is_active']:
+                return subprocess.CompletedProcess(cmd, 1, '', 'dbus transport error')
+            return subprocess.CompletedProcess(
+                cmd,
+                0 if flags['svc_active'] else 3,
+                'active\n' if flags['svc_active'] else 'inactive\n',
+                '',
+            )
+        if cmd[1] == 'restart':
+            flags['svc_active'] = True
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+    if flags['fail_nft_list'] and cmd == ['nft', 'list', 'tables']:
+        return subprocess.CompletedProcess(cmd, 1, '', 'simulated netlink error')
+    if flags['fail_nft'] and cmd[0] == 'nft':
+        return subprocess.CompletedProcess(cmd, 1, '', 'simulated nft failure')
+    if cmd[:3] == ['nft', 'delete', 'table']:
+        if flags['fail_nft_del']:
+            return subprocess.CompletedProcess(cmd, 1, '', 'simulated nft delete failure')
+        res = real_run(cmd, input_text=input_text)
+        if flags['pause_hook'] is not None and flags['pause_hook'][0] == 'after_nft_del':
+            os.write(flags['pause_hook'][1], b'K')
+            time.sleep(15)
+        return res
+    if cmd == ['nft', '-f', '/etc/nftables.conf']:
+        if flags['pause_hook'] is not None and flags['pause_hook'][0] == 'before_nft_load':
+            os.write(flags['pause_hook'][1], b'K')
+            time.sleep(15)
+    if cmd == ['ip', 'link', 'set', 'dev', 'vpnd-m0', 'down'] and obs['write_ahead_before_down'] is None:
+        obs['write_ahead_before_down'] = ('vpnd-m0' in vm._load_disabled_nics())
+    bad_nic = flags['fail_nic_down']
+    if bad_nic and cmd == ['ip', 'link', 'set', 'dev', bad_nic, 'down']:
+        return subprocess.CompletedProcess(cmd, 1, '', f'simulated link down failure for {bad_nic}')
+    return real_run(cmd, input_text=input_text)
+
+vm.run = iso_run
+
+def _links():
+    return {x['ifname']: x.get('flags', []) for x in json.loads(real_run(['ip', '-j', 'link', 'show']).stdout)}
+
+def _tx_packets(ifname):
+    info = json.loads(real_run(['ip', '-j', '-s', 'link', 'show', 'dev', ifname]).stdout)[0]
+    return int(info['stats64']['tx']['packets'])
+
+def _check_emg_active():
+    orig = vpnd.run_cmd
+    vpnd.run_cmd = lambda c, check=True, input_text=None: real_run(c, input_text=input_text)
+    try:
+        return vpnd.VPNDaemon()._verify_emergency_lockdown_active()
+    finally:
+        vpnd.run_cmd = orig
+
+def _vpn_run_rc():
+    return subprocess.run(['/usr/local/bin/vpn-run', '--autostart', '--', '/bin/true'], capture_output=True).returncode
+
+# 1. System-wide flock serialization: concurrent invocation returns rc=4 without mutating state
+r1, w1 = os.pipe()
+r2, w2 = os.pipe()
+lpid = os.fork()
+if lpid == 0:
+    os.close(r1)
+    os.close(w2)
+    fd = os.open(str(vm.LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.write(w1, b'L')
+    os.read(r2, 1)
+    os.close(fd)
+    os._exit(0)
+os.close(w1)
+os.close(r2)
+os.read(r1, 1)
+os.close(r1)
+rc_lock_off = vm.turn_off()
+rc_lock_on = vm.turn_on(status_timeout=0.5)
+os.write(w2, b'G')
+os.close(w2)
+os.waitpid(lpid, 0)
+lock_ok = (rc_lock_off == vm.EXIT_LOCKED and rc_lock_on == vm.EXIT_LOCKED)
+
+# 2. Explicit OFF verification & fail-closed degraded state on any OFF error
+real_run(['nft', '-f', '/etc/nftables.conf'])
+flags['fail_stop'] = True
+rc_os1 = vm.turn_off()
+flags['fail_stop'] = False
+
+flags['keep_active'] = True
+rc_os2 = vm.turn_off()
+flags['keep_active'] = False
+
+flags['ambig_is_active'] = True
+rc_os3 = vm.turn_off()
+flags['ambig_is_active'] = False
+
+flags['fail_nft_list'] = True
+rc_os4 = vm.turn_off()
+flags['fail_nft_list'] = False
+
+flags['fail_nft_del'] = True
+rc_os5 = vm.turn_off()
+flags['fail_nft_del'] = False
+
+off_fail_caught = (
+    rc_os1 == 1 and rc_os2 == 1 and rc_os3 == 1 and rc_os4 == 1 and rc_os5 == 1
+    and vm._read_master_state()['state'] == 'degraded'
+    and not vm.BYPASS.exists()
+    and _vpn_run_rc() != 0
+    and 'table inet app_gate' in real_run(['nft', 'list', 'tables']).stdout
+)
+
+rc_off = vm.turn_off()
+off_ok = (
+    off_fail_caught
+    and rc_off == 0
+    and vm._read_master_state()['state'] == 'off'
+    and vm.BYPASS.exists() and vm.BYPASS.stat().st_uid == 0
+    and vm.TRANSITION_LOCK_FILE.exists()
+    and (vm.TRANSITION_LOCK_FILE.stat().st_mode & 0o777) == 0o640
+    and _vpn_run_rc() == 0
+    and 'table inet app_gate' not in real_run(['nft', 'list', 'tables']).stdout
+)
+
+# 3. Genuine SIGKILL mid-OFF (right after nft delete, before state=off): vpn-run refuses launch & locks auto-release
+real_run(['nft', '-f', '/etc/nftables.conf'])
+vm._set_master_state('on', reason='pre-kill-off')
+flags['svc_active'] = True
+kr, kw = os.pipe()
+kpid = os.fork()
+if kpid == 0:
+    os.close(kr)
+    flags['pause_hook'] = ('after_nft_del', kw)
+    vm.turn_off()
+    os._exit(0)
+os.close(kw)
+sig_b = os.read(kr, 1)
+os.close(kr)
+os.kill(kpid, signal.SIGKILL)
+_, kst = os.waitpid(kpid, 0)
+vm.rpc_status = lambda timeout=2.0: {'ok': True, 'firewall_ok': True, 'direct_cgroups_ok': True}
+kill_off_state = vm._read_master_state()['state']
+kill_off_byp = vm.BYPASS.exists()
+kill_off_run_rc = _vpn_run_rc()
+rc_rec_off = vm.turn_on(status_timeout=1.0)
+sigkill_off_ok = (
+    sig_b == b'K'
+    and os.WIFSIGNALED(kst) and os.WTERMSIG(kst) == signal.SIGKILL
+    and kill_off_state == 'transitioning'
+    and not kill_off_byp
+    and kill_off_run_rc != 0
+    and rc_rec_off == 0
+    and vm._read_master_state()['state'] == 'on'
+)
+
+# 4. Genuine SIGKILL mid-ON (from OFF, right before nft load): bypass already removed, state=transitioning, vpn-run refuses launch, recovery works
+vm.turn_off()
+kr2, kw2 = os.pipe()
+kpid2 = os.fork()
+if kpid2 == 0:
+    os.close(kr2)
+    flags['pause_hook'] = ('before_nft_load', kw2)
+    vm.turn_on(status_timeout=1.0)
+    os._exit(0)
+os.close(kw2)
+sig_b2 = os.read(kr2, 1)
+os.close(kr2)
+os.kill(kpid2, signal.SIGKILL)
+_, kst2 = os.waitpid(kpid2, 0)
+kill_on_state = vm._read_master_state()['state']
+kill_on_byp = vm.BYPASS.exists()
+kill_on_run_rc = _vpn_run_rc()
+rc_rec_on = vm.turn_on(status_timeout=1.0)
+sigkill_on_ok = (
+    sig_b2 == b'K'
+    and os.WIFSIGNALED(kst2) and os.WTERMSIG(kst2) == signal.SIGKILL
+    and kill_on_state == 'transitioning'
+    and not kill_on_byp
+    and kill_on_run_rc != 0
+    and rc_rec_on == 0
+    and vm._read_master_state()['state'] == 'on'
+)
+
+# 4b. Deterministic Launcher / Master TOCTOU concurrency tests:
+# (i) Launcher pauses between marker validation and os.execvp() (< 5s) -> ON blocks until execve releases O_CLOEXEC LOCK_SH
+vm.turn_off()
+vr_r1, vr_w1 = os.pipe()
+vr_r2, vr_w2 = os.pipe()
+pid_run = os.fork()
+if pid_run == 0:
+    os.close(vr_r1)
+    os.close(vr_w2)
+    r_loader = SourceFileLoader('vpn_run_mod', '/usr/local/bin/vpn-run')
+    r_spec = spec_from_loader('vpn_run_mod', r_loader)
+    vr = module_from_spec(r_spec)
+    r_loader.exec_module(vr)
+    real_execvp = vr.os.execvp
+    def paused_execvp(file, args):
+        os.write(vr_w1, b'V')
+        os.close(vr_w1)
+        os.read(vr_r2, 1)
+        os.close(vr_r2)
+        real_execvp(file, args)
+    vr.os.execvp = paused_execvp
+    sys.argv = ['vpn-run', '--autostart', '--', '/bin/true']
+    try:
+        vr.main()
+    except SystemExit as e:
+        os._exit(int(e.code) if isinstance(e.code, int) else 1)
+    os._exit(0)
+os.close(vr_w1)
+os.close(vr_r2)
+sig_val = os.read(vr_r1, 1)
+os.close(vr_r1)
+
+pid_on = os.fork()
+if pid_on == 0:
+    rc_c = vm.turn_on(status_timeout=2.0, transition_lock_timeout=5.0)
+    os._exit(rc_c)
+
+time.sleep(0.25)
+on_still_waiting = (os.waitpid(pid_on, os.WNOHANG) == (0, 0))
+state_while_paused = vm._read_master_state()['state']
+byp_while_paused = vm.BYPASS.exists()
+os.write(vr_w2, b'G')
+os.close(vr_w2)
+_, st_run = os.waitpid(pid_run, 0)
+_, st_on = os.waitpid(pid_on, 0)
+toctou_pause_ok = (
+    sig_val == b'V'
+    and on_still_waiting
+    and state_while_paused == 'off'
+    and byp_while_paused is True
+    and os.WIFEXITED(st_run) and os.WEXITSTATUS(st_run) == 0
+    and os.WIFEXITED(st_on) and os.WEXITSTATUS(st_on) == 0
+    and vm._read_master_state()['state'] == 'on'
+    and not vm.BYPASS.exists()
+)
+
+# (ii) Master holds transition.lock LOCK_EX -> vpn-run immediately fails closed even if off+bypass still on disk
+vm.turn_off()
+ex_r1, ex_w1 = os.pipe()
+ex_r2, ex_w2 = os.pipe()
+pid_ex = os.fork()
+if pid_ex == 0:
+    os.close(ex_r1)
+    os.close(ex_w2)
+    tfd = os.open(str(vm.TRANSITION_LOCK_FILE), os.O_RDWR)
+    fcntl.flock(tfd, fcntl.LOCK_EX)
+    os.write(ex_w1, b'X')
+    os.read(ex_r2, 1)
+    os.close(tfd)
+    os._exit(0)
+os.close(ex_w1)
+os.close(ex_r2)
+os.read(ex_r1, 1)
+os.close(ex_r1)
+rc_during_ex = _vpn_run_rc()
+os.write(ex_w2, b'G')
+os.close(ex_w2)
+os.waitpid(pid_ex, 0)
+toctou_block_ok = (rc_during_ex != 0)
+
+# (iii) turn_off() timeout refuses unsynchronized OFF (rc=4) and keeps firewall + ON state intact
+vm.turn_on(status_timeout=1.0)
+sh_r1, sh_w1 = os.pipe()
+sh_r2, sh_w2 = os.pipe()
+pid_sh = os.fork()
+if pid_sh == 0:
+    os.close(sh_r1)
+    os.close(sh_w2)
+    tfd = os.open(str(vm.TRANSITION_LOCK_FILE), os.O_RDONLY)
+    fcntl.flock(tfd, fcntl.LOCK_SH)
+    os.write(sh_w1, b'S')
+    os.read(sh_r2, 1)
+    os.close(tfd)
+    os._exit(0)
+os.close(sh_w1)
+os.close(sh_r2)
+os.read(sh_r1, 1)
+os.close(sh_r1)
+rc_off_to = vm.turn_off(transition_lock_timeout=0.25)
+os.write(sh_w2, b'G')
+os.close(sh_w2)
+os.waitpid(pid_sh, 0)
+off_timeout_ok = (
+    rc_off_to == vm.EXIT_LOCKED
+    and vm._read_master_state()['state'] == 'on'
+    and not vm.BYPASS.exists()
+    and 'table inet app_gate' in real_run(['nft', 'list', 'tables']).stdout
+)
+
+# (iv) Real paused vpn-run exceeding the FULL 5.0s timeout: Master ON aborts into verified emergency lockdown (rc=1, degraded);
+# resumed launcher cannot send a single packet (EPERM + 0 tx packets); subsequent ON recovers cleanly once lock clears.
+real_run(['ip', 'addr', 'replace', '198.51.100.2/24', 'dev', 'vpnd-m0'])
+real_run(['ip', 'route', 'replace', 'default', 'dev', 'vpnd-m0'])
+vm.turn_off()
+tx_pre0 = _tx_packets('vpnd-m0')
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s_pre:
+    pre_sent = _s_pre.sendto(b'pre', ('1.1.1.1', 53))
+tx_pre1 = _tx_packets('vpnd-m0')
+pre_off_send_ok = (pre_sent == 3 and tx_pre1 > tx_pre0)
+
+probe_script = ovl / 'probe_net.py'
+probe_out = ovl / 'probe_out.json'
+probe_script.write_text(
+    'import json, socket, sys\n'
+    'out = {"sent": False, "errno": None, "err": ""}\n'
+    'try:\n'
+    '    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n'
+    '    n = s.sendto(b"leak", ("1.1.1.1", 53))\n'
+    '    out["sent"] = (n > 0)\n'
+    '    s.close()\n'
+    'except OSError as e:\n'
+    '    out["errno"] = e.errno\n'
+    '    out["err"] = str(e)\n'
+    'open(sys.argv[1], "w").write(json.dumps(out))\n'
+)
+
+to_r1, to_w1 = os.pipe()
+to_r2, to_w2 = os.pipe()
+pid_to_run = os.fork()
+if pid_to_run == 0:
+    os.close(to_r1)
+    os.close(to_w2)
+    r_loader = SourceFileLoader('vpn_run_to', '/usr/local/bin/vpn-run')
+    r_spec = spec_from_loader('vpn_run_to', r_loader)
+    vr = module_from_spec(r_spec)
+    r_loader.exec_module(vr)
+    real_execvp = vr.os.execvp
+    def paused_execvp_to(file, args):
+        os.write(to_w1, b'V')
+        os.close(to_w1)
+        os.read(to_r2, 1)
+        os.close(to_r2)
+        real_execvp(file, args)
+    vr.os.execvp = paused_execvp_to
+    sys.argv = ['vpn-run', '--autostart', '--', '/usr/bin/python3', str(probe_script), str(probe_out)]
+    try:
+        vr.main()
+    except SystemExit as e:
+        os._exit(int(e.code) if isinstance(e.code, int) else 1)
+    os._exit(0)
+os.close(to_w1)
+os.close(to_r2)
+sig_to = os.read(to_r1, 1)
+os.close(to_r1)
+
+t0 = time.monotonic()
+to_buf = io.StringIO()
+with contextlib.redirect_stderr(to_buf):
+    rc_to = vm.turn_on(status_timeout=1.0)
+elapsed_to = time.monotonic() - t0
+state_after_to = vm._read_master_state()['state']
+byp_after_to = vm.BYPASS.exists()
+emg_before_resume = _check_emg_active()
+new_run_blocked = (_vpn_run_rc() != 0)
+tx_before_resume = _tx_packets('vpnd-m0')
+
+os.write(to_w2, b'G')
+os.close(to_w2)
+_, st_to_run = os.waitpid(pid_to_run, 0)
+tx_after_resume = _tx_packets('vpnd-m0')
+probe_res = json.loads(probe_out.read_text()) if probe_out.exists() else {}
+rc_to_recover = vm.turn_on(status_timeout=2.0)
+
+on_timeout_lockdown_ok = (
+    pre_off_send_ok
+    and sig_to == b'V'
+    and elapsed_to >= 4.8
+    and rc_to == vm.EXIT_FAIL
+    and 'transition.lock timeout' in to_buf.getvalue()
+    and state_after_to == 'degraded'
+    and not byp_after_to
+    and emg_before_resume
+    and new_run_blocked
+    and os.WIFEXITED(st_to_run) and os.WEXITSTATUS(st_to_run) == 0
+    and probe_res.get('sent') is False
+    and probe_res.get('errno') == errno.EPERM
+    and tx_after_resume == tx_before_resume
+    and rc_to_recover == 0
+    and vm._read_master_state()['state'] == 'on'
+    and not vm.BYPASS.exists()
+)
+
+# 5. Partial NIC fallback MUST be DEGRADED, remove bypass, and refuse vpn-run launches
+vm.turn_off()
+flags['fail_nft'] = True
+flags['fail_nic_down'] = 'vpnd-m1'
+err_buf = io.StringIO()
+with contextlib.redirect_stderr(err_buf):
+    rc_part = vm.turn_on(status_timeout=1.0)
+flags['fail_nic_down'] = None
+flags['fail_nft'] = False
+lp = _links()
+err_txt = err_buf.getvalue()
+nic_partial_ok = (
+    rc_part == 1
+    and obs['write_ahead_before_down'] is True
+    and vm._read_master_state()['state'] == 'degraded'
+    and not vm.BYPASS.exists()
+    and _vpn_run_rc() != 0
+    and '"lockdown_partial": true' in err_txt
+    and '"vpnd-m1"' in err_txt
+    and 'UP' not in lp.get('vpnd-m0', [])
+    and 'UP' in lp.get('vpnd-m1', [])
+    and 'UP' not in lp.get('vpnd-m2', [])
+    and vm._load_disabled_nics() == ['vpnd-m0']
+)
+
+# 6. Full NIC fallback, unhealthy ON keeps NICs DOWN, missing NIC returns rc=3 and retries cleanly to rc=0
+flags['fail_nft'] = True
+rc_full = vm.turn_on(status_timeout=1.0)
+flags['fail_nft'] = False
+lf = _links()
+nic_full_ok = (
+    rc_full == 1
+    and vm._read_master_state()['state'] == 'degraded'
+    and not vm.BYPASS.exists()
+    and _vpn_run_rc() != 0
+    and 'UP' not in lf.get('vpnd-m0', [])
+    and 'UP' not in lf.get('vpnd-m1', [])
+    and 'UP' not in lf.get('vpnd-m2', [])
+    and vm._load_disabled_nics() == ['vpnd-m0', 'vpnd-m1']
+)
+
+Path('/etc/nftables.conf').write_text(orig_nft_txt)
+vm.rpc_status = lambda timeout=2.0: {'ok': True, 'firewall_ok': False, 'firewall_error': 'simulated unhealthy'}
+rc_unh = vm.turn_on(status_timeout=0.5)
+lu = _links()
+unhealthy_ok = (
+    rc_unh == 1
+    and vm._read_master_state()['state'] == 'degraded'
+    and not vm.BYPASS.exists()
+    and _check_emg_active()
+    and 'UP' not in lu.get('vpnd-m0', [])
+    and 'UP' not in lu.get('vpnd-m1', [])
+    and 'UP' not in lu.get('vpnd-m2', [])
+    and vm._load_disabled_nics() == ['vpnd-m0', 'vpnd-m1']
+)
+
+vm.turn_off()
+real_run(['ip', 'link', 'del', 'vpnd-m1'])
+
+def healthy_rpc(timeout=2.0):
+    if obs['state_during_rpc_on'] is None:
+        obs['state_during_rpc_on'] = vm._read_master_state()['state']
+        obs['bypass_during_rpc_on'] = vm.BYPASS.exists()
+    return {'ok': True, 'firewall_ok': True, 'direct_cgroups_ok': True}
+
+vm.rpc_status = healthy_rpc
+rc_miss = vm.turn_on(status_timeout=2.0)
+lm = _links()
+missing_retain_ok = (
+    rc_miss == 3
+    and obs['state_during_rpc_on'] == 'transitioning'
+    and obs['bypass_during_rpc_on'] is False
+    and vm._read_master_state()['state'] == 'on'
+    and not vm.BYPASS.exists()
+    and 'UP' in lm.get('vpnd-m0', [])
+    and 'UP' not in lm.get('vpnd-m2', [])
+    and vm._load_disabled_nics() == ['vpnd-m1']
+)
+
+real_run(['ip', 'link', 'add', 'vpnd-m1', 'type', 'dummy'])
+rc_rec = vm.turn_on(status_timeout=2.0)
+lr = _links()
+out_rec = real_run(['nft', 'list', 'chain', 'inet', 'app_gate', 'output']).stdout
+nic_recover_ok = (
+    rc_rec == 0
+    and vm._read_master_state()['state'] == 'on'
+    and not vm.BYPASS.exists()
+    and '@direct_cgroups' in out_rec
+    and 'UP' in lr.get('vpnd-m0', [])
+    and 'UP' in lr.get('vpnd-m1', [])
+    and 'UP' not in lr.get('vpnd-m2', [])
+    and not vm.NIC_STATE_FILE.exists()
+)
+
+out_p.write_text(json.dumps({
+    'lock_ok': lock_ok,
+    'off_ok': off_ok,
+    'sigkill_off_ok': sigkill_off_ok,
+    'sigkill_on_ok': sigkill_on_ok,
+    'toctou_pause_ok': toctou_pause_ok,
+    'toctou_block_ok': toctou_block_ok,
+    'off_timeout_ok': off_timeout_ok,
+    'on_timeout_lockdown_ok': on_timeout_lockdown_ok,
+    'nic_partial_ok': nic_partial_ok,
+    'nic_full_ok': nic_full_ok,
+    'unhealthy_ok': unhealthy_ok,
+    'missing_retain_ok': missing_retain_ok,
+    'nic_recover_ok': nic_recover_ok,
+}))
+"""
+            m_run = run([
+                "ip", "netns", "exec", m_ns,
+                "/usr/bin/unshare", "--mount", "--propagation", "private",
+                "/usr/bin/python3", "-c", m_iso_script, str(m_res_json), str(work_dir),
+            ])
+        finally:
+            if created_m_ns:
+                run(["ip", "netns", "del", m_ns])
+
+        m_ns_after = sorted(line.split()[0] for line in run(["ip", "netns", "list"]).stdout.splitlines() if line.strip())
+        m_meta_txt = Path("/run/vpnd/netns-meta.json").read_text(encoding="utf-8", errors="ignore") if Path("/run/vpnd/netns-meta.json").exists() else ""
+        m_host_checks = {
+            "nft_conf": _file_sig(Path("/etc/nftables.conf")) == m_nft_before,
+            "meta_no_leak": (m_ns not in m_meta_txt and "vpnd-master-" not in m_meta_txt),
+            "bypass": Path("/run/vpnd/bypass").exists() == m_bypass_before,
+            "master_state": _file_sig(Path("/run/vpnd/master-state")) == m_state_before,
+            "transition_lock": _file_sig(Path("/run/vpnd/transition.lock")) == m_tlock_before,
+            "disabled_nics": _file_sig(Path("/run/vpnd/disabled-nics.json")) == m_nic_before,
+            "netns_no_leak": (m_ns not in m_ns_after and set(m_ns_after).issubset(set(m_ns_before))),
+        }
+        m_host_untouched = all(m_host_checks.values())
+        m_host_err = "" if m_host_untouched else f"({[k for k, v in m_host_checks.items() if not v]})"
+        if m_run.returncode == 0 and m_res_json.exists():
+            mr = json.loads(m_res_json.read_text())
+            m_all_ok = all([
+                mr.get("lock_ok"),
+                mr.get("off_ok"),
+                mr.get("sigkill_off_ok"),
+                mr.get("sigkill_on_ok"),
+                mr.get("toctou_pause_ok"),
+                mr.get("toctou_block_ok"),
+                mr.get("off_timeout_ok"),
+                mr.get("on_timeout_lockdown_ok"),
+                mr.get("nic_partial_ok"),
+                mr.get("nic_full_ok"),
+                mr.get("unhealthy_ok"),
+                mr.get("missing_retain_ok"),
+                mr.get("nic_recover_ok"),
+                m_host_untouched,
+            ])
+            m_detail = (
+                f"flock={mr.get('lock_ok')}, off_verify={mr.get('off_ok')}, "
+                f"sigkill_off={mr.get('sigkill_off_ok')}, sigkill_on={mr.get('sigkill_on_ok')}, "
+                f"toctou_sync={mr.get('toctou_pause_ok')}/{mr.get('toctou_block_ok')}, "
+                f"off_to_busy={mr.get('off_timeout_ok')}, on_5s_to_lockdown_0pkt={mr.get('on_timeout_lockdown_ok')}, "
+                f"partial_fail_closed={mr.get('nic_partial_ok')}, nic_full={mr.get('nic_full_ok')}, "
+                f"unhealthy={mr.get('unhealthy_ok')}, rc3_retain={mr.get('missing_retain_ok')}, "
+                f"auto_restore={mr.get('nic_recover_ok')}, host_untouched={m_host_untouched}{m_host_err}"
+            )
+        else:
+            m_detail = f"rc={m_run.returncode} err={m_run.stderr.strip()}"
+
+        ok_all &= report(
+            "19. Isolated vpn-master 3-state fail-closed, flock/transition-lock TOCTOU, 5s timeout lockdown, SIGKILL & NIC retry",
+            m_all_ok,
+            m_detail,
+        )
+
+        # 20. Live host real systemd vpn-master OFF -> ON integration test (incl. non-root vpn-run bypass check)
+        t20_off_ok = False
+        t20_bypass_ok = False
+        t20_on_ok = False
+        t20_status_ok = False
+        t20_err = ""
+        t20_user = target_user
+        try:
+            r20_off = run(["/usr/local/bin/vpn-master", "off"])
+            act_off = run(["systemctl", "is-active", "vpnd.service"])
+            tbl_off = run(["nft", "list", "tables"])
+            ms_off = json.loads(Path("/run/vpnd/master-state").read_text()) if Path("/run/vpnd/master-state").exists() else {}
+            t20_off_ok = (
+                r20_off.returncode == 0
+                and act_off.returncode != 0
+                and act_off.stdout.strip() in ("inactive", "failed")
+                and tbl_off.returncode == 0
+                and "table inet app_gate" not in tbl_off.stdout
+                and ms_off.get("state") == "off"
+                and Path("/run/vpnd/bypass").exists()
+                and Path("/run/vpnd/transition.lock").exists()
+            )
+            r20_byp = run(["runuser", "-u", t20_user, "--", "/usr/local/bin/vpn-run", "--autostart", "--", "/bin/true"])
+            t20_bypass_ok = (r20_byp.returncode == 0)
+            if r20_off.returncode != 0:
+                t20_err = f"off_rc={r20_off.returncode}({r20_off.stderr.strip()})"
+        except Exception as e:
+            t20_err = f"off_exc={e}"
+        finally:
+            r20_on = run(["/usr/local/bin/vpn-master", "on"])
+            act_nft = run(["systemctl", "is-active", "nftables.service"])
+            act_vpnd = run(["systemctl", "is-active", "vpnd.service"])
+            tbl_on = run(["nft", "list", "chain", "inet", "app_gate", "output"])
+            ms_on = json.loads(Path("/run/vpnd/master-state").read_text()) if Path("/run/vpnd/master-state").exists() else {}
+            t20_on_ok = (
+                r20_on.returncode == 0
+                and act_nft.returncode == 0 and act_nft.stdout.strip() == "active"
+                and act_vpnd.returncode == 0 and act_vpnd.stdout.strip() == "active"
+                and tbl_on.returncode == 0 and "@direct_cgroups" in tbl_on.stdout
+                and ms_on.get("state") == "on"
+                and not Path("/run/vpnd/bypass").exists()
+            )
+            if r20_on.returncode != 0:
+                t20_err = (t20_err + f" on_rc={r20_on.returncode}({r20_on.stderr.strip()})").strip()
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s20:
+                    s20.settimeout(5.0)
+                    s20.connect("/run/vpnd/vpnd.sock")
+                    s20.sendall((json.dumps({"action": "status"}) + "\n").encode())
+                    b20 = b""
+                    while not b20.endswith(b"\n"):
+                        c20 = s20.recv(65536)
+                        if not c20:
+                            break
+                        b20 += c20
+                st20 = json.loads(b20.decode())
+                t20_status_ok = (
+                    st20.get("ok") is True
+                    and st20.get("firewall_ok") is True
+                    and st20.get("direct_cgroups_ok") is True
+                )
+            except Exception as e:
+                t20_err = (t20_err + f" status_exc={e}").strip()
+
+            for ns_line in run(["ip", "netns", "list"]).stdout.splitlines():
+                ns_n = ns_line.split()[0] if ns_line.strip() else ""
+                if ns_n.startswith("ns-"):
+                    run(["ip", "netns", "exec", ns_n, "curl", "-4", "--max-time", "4", "-s", "-o", "/dev/null", "https://www.cloudflare.com/cdn-cgi/trace"])
+
+        ok_all &= report(
+            "20. Live host real systemd vpn-master OFF -> ON integration",
+            all([t20_off_ok, t20_bypass_ok, t20_on_ok, t20_status_ok]),
+            f"off_verified={t20_off_ok}, nonroot_bypass_exec={t20_bypass_ok}({t20_user}), on_systemd_verified={t20_on_ok}, rpc_healthy={t20_status_ok}"
+            + (f", err={t20_err}" if t20_err else ""),
+        )
+
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    print("\nALL TESTS PASSED" if ok_all else "\nSOME TESTS FAILED")
+    sys.exit(0 if ok_all else 1)
+
+
+if __name__ == "__main__":
+    main()

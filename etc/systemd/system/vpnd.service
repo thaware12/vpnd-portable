@@ -1,0 +1,16 @@
+[Unit]
+Description=Portable Default-Deny Per-App VPN Daemon
+Requires=nftables.service
+After=nftables.service systemd-udevd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 /usr/local/lib/vpnd/vpnd.py
+Restart=on-failure
+RestartSec=2
+WatchdogSec=30s
+TimeoutStopSec=10s
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
