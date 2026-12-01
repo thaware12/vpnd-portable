@@ -8,7 +8,7 @@ for arg in "$@"; do
     --activate) ACTIVATE=1 ;;
     --allow-no-profiles) ALLOW_NO_PROFILES=1 ;;
     -h|--help)
-      echo "Usage: sudo ./install.sh [--activate] [--allow-no-profiles]"
+      echo "Usage: sudo bash install.sh [--activate] [--allow-no-profiles]"
       echo "  (default)            Install packages, scripts, and staged templates without touching /etc/nftables.conf, drop-ins, tray units, or enabling services."
       echo "  --activate           Enforce wheel access, back up existing nftables & tray units/symlinks, wrap wheel-user apps, enable services, and switch Master ON."
       echo "  --allow-no-profiles  Allow --activate even if /etc/vpnd/profiles/ has no .conf files yet."
@@ -22,7 +22,7 @@ for arg in "$@"; do
 done
 
 if [ "${EUID}" -ne 0 ]; then
-  echo "Run as root via sudo: sudo ./install.sh" >&2
+  echo "Run as root via sudo: sudo bash install.sh" >&2
   exit 1
 fi
 
@@ -39,8 +39,26 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 for fw in ufw.service firewalld.service; do
+  fw_active=0
+  fw_enabled=0
   if systemctl is-active --quiet "$fw"; then
-    echo "Error: $fw is currently active and conflicts with nftables.service." >&2
+    fw_active=1
+  fi
+  fw_en_state="$(systemctl is-enabled "$fw" 2>/dev/null || true)"
+  case "$fw_en_state" in
+    enabled|enabled-runtime)
+      fw_enabled=1
+      ;;
+  esac
+  if [ "$fw_active" -eq 1 ] || [ "$fw_enabled" -eq 1 ]; then
+    if [ "$fw_active" -eq 1 ] && [ "$fw_enabled" -eq 1 ]; then
+      fw_status="active and enabled"
+    elif [ "$fw_active" -eq 1 ]; then
+      fw_status="currently active"
+    else
+      fw_status="enabled at boot ($fw_en_state)"
+    fi
+    echo "Error: $fw is $fw_status and conflicts with nftables.service." >&2
     echo "Disable it first: sudo systemctl disable --now $fw" >&2
     exit 1
   fi
@@ -115,12 +133,12 @@ if [ "$ACTIVATE" -eq 0 ]; then
 
 INSTALL COMPLETE (NOT ACTIVATED YET — /etc/nftables.conf, DROP-INS, GLOBAL TRAY UNIT, AND ALL SERVICES ARE UNCHANGED).
 Next steps:
-  1. Ensure your desktop user is in the 'wheel' group:
+1. Ensure your desktop user is in the 'wheel' group:
        sudo usermod -aG wheel <username>   (then re-login)
-  2. Add at least one WireGuard .conf profile (numeric Endpoint IP:port):
+2. Add at least one WireGuard .conf profile (numeric Endpoint IP:port):
        sudo install -Dm600 your-vpn.conf /etc/vpnd/profiles/your-vpn.conf
-  3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
-       sudo ./install.sh --activate
+3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
+       sudo bash install.sh --activate
 DONE_SAFE
   exit 0
 fi
