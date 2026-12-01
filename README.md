@@ -6,7 +6,7 @@ Fail-closed, default-deny per-app WireGuard routing using `nftables`, cgroup v2 
 - Arch Linux, CachyOS, or compatible Arch-based distro with `pacman`
 - `systemd >= 255` with unified cgroup v2 (non-systemd distros like Artix are not supported)
 - Desktop user in the `wheel` group (Wayland or X11)
-- No conflicting firewall manager (`ufw` / `firewalld` must be disabled)
+- No conflicting firewall manager (`ufw` / `firewalld` must be both stopped and disabled at boot)
 
 ## Safe Two-Step Install
 1. Install files and packages without modifying `/etc/nftables.conf`, drop-ins, global tray units, or enabling services (reboot-safe):
@@ -38,5 +38,7 @@ sudo bash install.sh --activate
 ## Uninstall
 ```bash
 sudo bash uninstall.sh
+# Or automatically stop running routed apps during uninstall:
+sudo bash uninstall.sh --stop-apps
 ```
-Distinguishes firewall present, confirmed absent, and inspection failure—aborting if `nft list tables` fails, `table inet app_gate` remains active, or any emergency-disabled network interface in `/run/vpnd/disabled-nics.json` fails to restore (checked unconditionally even if `vpnd.service` is already stopped and `table inet app_gate` is already absent, preserving recovery metadata). Validates all backups and the global tray symlink manifest before touching the host, restores and verifies `/etc/nftables.conf`, `/etc/systemd/system/nftables.service.d/vpnd.conf`, `/etc/systemd/user/vpn-tray.service` (unit/mask and symlinks), `nftables.service` enabled/active state, and user desktop/autostart entries **first**, and removes controller binaries, `vpnd.service`, and recovery metadata only as the final step. If `/var/lib/vpnd/pre-install-state` is missing on a legacy activated install, uninstall aborts with manual-recovery instructions instead of deleting controller files.
+Refuses to uninstall by default while any `vpnd-direct-*`, `vpnd-vpn-*`, or `vpnd-offline-*` transient application units are active (pass `--stop-apps` to stop them automatically). Distinguishes firewall present, confirmed absent, and inspection failure—aborting if `nft list tables` fails, `table inet app_gate` remains active, or any emergency-disabled network interface in `/run/vpnd/disabled-nics.json` fails to restore (checked unconditionally even if `vpnd.service` is already stopped and `table inet app_gate` is already absent, preserving recovery metadata). Validates all backups and the global tray symlink manifest before touching the host, restores and verifies `/etc/nftables.conf`, `/etc/systemd/system/nftables.service.d/vpnd.conf`, `/etc/systemd/user/vpn-tray.service` (unit/mask and symlinks), `nftables.service` enabled/active state, and user desktop/autostart entries **first**, and removes controller binaries, `vpnd.service`, and recovery metadata only as the final step. If `/var/lib/vpnd/pre-install-state` is missing on a legacy activated install, uninstall aborts with manual-recovery instructions instead of deleting controller files.
