@@ -1882,7 +1882,7 @@ nic_partial_ok = (
     and vm._load_disabled_nics() == ['vpnd-m0']
 )
 
-# 6. Full NIC fallback, unhealthy ON keeps NICs DOWN, missing NIC returns rc=3 and retries cleanly to rc=0
+# 6. Full NIC fallback, unhealthy ON keeps NICs DOWN, OFF + ON retain missing NIC (rc=3), and clean recovery returns rc=0
 flags['fail_nft'] = True
 rc_full = vm.turn_on(status_timeout=1.0)
 flags['fail_nft'] = False
@@ -1913,8 +1913,22 @@ unhealthy_ok = (
     and vm._load_disabled_nics() == ['vpnd-m0', 'vpnd-m1']
 )
 
-vm.turn_off()
+# Regression: turn_off() with missing NIC restores present NIC, fails rc=3 (degraded), and preserves disabled-nics.json
+# even on a second invocation when vpnd.service is already stopped and table inet app_gate is already absent.
 real_run(['ip', 'link', 'del', 'vpnd-m1'])
+rc_off_miss = vm.turn_off()
+lo_miss = _links()
+rc_off_miss2 = vm.turn_off()
+off_nic_miss_ok = (
+    rc_off_miss == vm.EXIT_PARTIAL_NIC
+    and rc_off_miss2 == vm.EXIT_PARTIAL_NIC
+    and vm._read_master_state()['state'] == 'degraded'
+    and not vm.BYPASS.exists()
+    and 'table inet app_gate' not in real_run(['nft', 'list', 'tables']).stdout
+    and 'UP' in lo_miss.get('vpnd-m0', [])
+    and 'UP' not in lo_miss.get('vpnd-m2', [])
+    and vm._load_disabled_nics() == ['vpnd-m1']
+)
 
 def healthy_rpc(timeout=2.0):
     if obs['state_during_rpc_on'] is None:
@@ -1951,6 +1965,20 @@ nic_recover_ok = (
     and not vm.NIC_STATE_FILE.exists()
 )
 
+# Regression: turn_off() restores pending NICs cleanly even when daemon is stopped & app_gate is already absent
+vm.turn_off()
+real_run(['ip', 'link', 'set', 'dev', 'vpnd-m1', 'down'])
+vm._save_disabled_nics(['vpnd-m1'])
+rc_off_clean_nic = vm.turn_off()
+lo_clean = _links()
+off_nic_clean_ok = (
+    rc_off_clean_nic == vm.EXIT_OK
+    and vm._read_master_state()['state'] == 'off'
+    and vm.BYPASS.exists()
+    and 'UP' in lo_clean.get('vpnd-m1', [])
+    and not vm.NIC_STATE_FILE.exists()
+)
+
 out_p.write_text(json.dumps({
     'lock_ok': lock_ok,
     'off_ok': off_ok,
@@ -1963,8 +1991,10 @@ out_p.write_text(json.dumps({
     'nic_partial_ok': nic_partial_ok,
     'nic_full_ok': nic_full_ok,
     'unhealthy_ok': unhealthy_ok,
+    'off_nic_miss_ok': off_nic_miss_ok,
     'missing_retain_ok': missing_retain_ok,
     'nic_recover_ok': nic_recover_ok,
+    'off_nic_clean_ok': off_nic_clean_ok,
 }))
 """
             m_run = run([
@@ -2003,8 +2033,10 @@ out_p.write_text(json.dumps({
                 mr.get("nic_partial_ok"),
                 mr.get("nic_full_ok"),
                 mr.get("unhealthy_ok"),
+                mr.get("off_nic_miss_ok"),
                 mr.get("missing_retain_ok"),
                 mr.get("nic_recover_ok"),
+                mr.get("off_nic_clean_ok"),
                 m_host_untouched,
             ])
             m_detail = (
@@ -2013,8 +2045,9 @@ out_p.write_text(json.dumps({
                 f"toctou_sync={mr.get('toctou_pause_ok')}/{mr.get('toctou_block_ok')}, "
                 f"off_to_busy={mr.get('off_timeout_ok')}, on_5s_to_lockdown_0pkt={mr.get('on_timeout_lockdown_ok')}, "
                 f"partial_fail_closed={mr.get('nic_partial_ok')}, nic_full={mr.get('nic_full_ok')}, "
-                f"unhealthy={mr.get('unhealthy_ok')}, rc3_retain={mr.get('missing_retain_ok')}, "
-                f"auto_restore={mr.get('nic_recover_ok')}, host_untouched={m_host_untouched}{m_host_err}"
+                f"unhealthy={mr.get('unhealthy_ok')}, off_nic_miss={mr.get('off_nic_miss_ok')}, "
+                f"rc3_retain={mr.get('missing_retain_ok')}, auto_restore={mr.get('nic_recover_ok')}, "
+                f"off_nic_clean={mr.get('off_nic_clean_ok')}, host_untouched={m_host_untouched}{m_host_err}"
             )
         else:
             m_detail = f"rc={m_run.returncode} err={m_run.stderr.strip()}"
@@ -2100,6 +2133,221 @@ out_p.write_text(json.dumps({
             f"off_verified={t20_off_ok}, nonroot_bypass_exec={t20_bypass_ok}({t20_user}), on_systemd_verified={t20_on_ok}, rpc_healthy={t20_status_ok}"
             + (f", err={t20_err}" if t20_err else ""),
         )
+
+        # 21. Isolated uninstall.sh pending-NIC recovery regression (daemon stopped + app_gate absent)
+        u_candidates = []
+        if os.environ.get("VPND_UNINSTALL_SH"):
+            u_candidates.append(Path(os.environ["VPND_UNINSTALL_SH"]))
+        u_candidates.extend([
+            Path(__file__).resolve().parent.parent / "uninstall.sh",
+            Path.cwd() / "uninstall.sh",
+            Path(pw.pw_dir) / "vpnd-portable" / "uninstall.sh",
+        ])
+        uninstall_sh = next((p.resolve() for p in u_candidates if p.is_file()), None)
+
+        if uninstall_sh is None:
+            print("[SKIP] 21. Isolated uninstall.sh pending-NIC recovery regression — uninstall.sh not found (run from repo or set VPND_UNINSTALL_SH)")
+        else:
+            u_nft_before = _file_sig(Path("/etc/nftables.conf"))
+            u_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
+            u_master_before = _file_sig(Path("/usr/local/bin/vpn-master"))
+            u_state_before = _file_sig(Path("/var/lib/vpnd/pre-install-state"))
+            u_ns = f"vpnd-uninst-{uuid.uuid4().hex[:8]}"
+            created_u_ns = False
+            u_res_json = work_dir / f"uninst-res-{uuid.uuid4().hex[:8]}.json"
+            u_all_ok = False
+            u_detail = "uninitialized"
+            try:
+                run(["ip", "netns", "add", u_ns], check=True)
+                created_u_ns = True
+                run(["ip", "-n", u_ns, "link", "set", "lo", "up"], check=True)
+                run(["ip", "-n", u_ns, "link", "add", "vpnd-u0", "type", "dummy"], check=True)
+                run(["ip", "-n", u_ns, "link", "add", "vpnd-u1", "type", "dummy"], check=True)
+
+                u_iso_script = r"""
+import json, os, shutil, subprocess, sys, uuid
+from pathlib import Path
+
+out_p, wdir, uninst_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+ovl = wdir / f'u-ovl-{uuid.uuid4().hex[:8]}'
+ovl.mkdir(mode=0o755)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
+for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'fake_bin'):
+    (ovl / sub).mkdir(mode=0o755)
+
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
+for mp in ('/run/vpnd', '/run/netns', '/var/lib/vpnd'):
+    Path(mp).mkdir(parents=True, exist_ok=True)
+    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', mp], check=True)
+
+repo_dir = uninst_path.parent
+if (repo_dir / 'bin' / 'vpn-master').is_file():
+    Path('/usr/local/bin').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_dir / 'bin' / 'vpn-master', '/usr/local/bin/vpn-master')
+    os.chmod('/usr/local/bin/vpn-master', 0o755)
+if (repo_dir / 'lib' / 'vpnd.py').is_file():
+    Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_dir / 'lib' / 'vpnd.py', '/usr/local/lib/vpnd/vpnd.py')
+    os.chmod('/usr/local/lib/vpnd/vpnd.py', 0o755)
+
+sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
+sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+os.chmod(sync_stub, 0o755)
+
+fake_sc = ovl / 'fake_bin' / 'systemctl'
+fake_sc.write_text(
+    '#!/bin/sh\n'
+    'for a in "$@"; do\n'
+    '  case "$a" in\n'
+    '    is-active)\n'
+    '      for b in "$@"; do [ "$b" = "--quiet" ] && exit 3; done\n'
+    '      echo "inactive"\n'
+    '      exit 3\n'
+    '      ;;\n'
+    '    is-enabled)\n'
+    '      echo "disabled"\n'
+    '      exit 1\n'
+    '      ;;\n'
+    '  esac\n'
+    'done\n'
+    'exit 0\n',
+    encoding='utf-8',
+)
+os.chmod(fake_sc, 0o755)
+
+env = dict(os.environ)
+env['PATH'] = f"{ovl / 'fake_bin'}:/usr/local/bin:/usr/bin:/bin"
+
+bak_dir = Path('/var/lib/vpnd/backups')
+bak_dir.mkdir(parents=True, exist_ok=True)
+tray_links = bak_dir / 'tray-links.json'
+tray_links.write_text('[]\n', encoding='utf-8')
+state_file = Path('/var/lib/vpnd/pre-install-state')
+state_file.write_text(
+    'NFT_WAS_ENABLED="disabled"\n'
+    'NFT_WAS_ACTIVE="inactive"\n'
+    'NFT_CONF_EXISTED="no"\n'
+    'NFT_CONF_BACKUP=""\n'
+    'NFT_DROPIN_EXISTED="no"\n'
+    'NFT_DROPIN_BACKUP=""\n'
+    'TRAY_UNIT_EXISTED="no"\n'
+    'TRAY_UNIT_BACKUP=""\n'
+    f'TRAY_LINKS_BACKUP="{tray_links}"\n',
+    encoding='utf-8',
+)
+
+nic_file = Path('/run/vpnd/disabled-nics.json')
+master_bin = Path('/usr/local/bin/vpn-master')
+
+def _links():
+    out = subprocess.run(['ip', '-j', 'link', 'show'], text=True, capture_output=True, check=True).stdout
+    return {x['ifname']: x.get('flags', []) for x in json.loads(out)}
+
+def _read_nics():
+    if not nic_file.exists():
+        return None
+    return json.loads(nic_file.read_text(encoding='utf-8')).get('interfaces')
+
+# Remove vpnd-u1 so restoration fails while vpnd.service is stopped and table inet app_gate is absent
+subprocess.run(['ip', 'link', 'del', 'vpnd-u1'], check=True)
+nic_file.write_text(json.dumps({'interfaces': ['vpnd-u0', 'vpnd-u1']}, indent=2) + '\n', encoding='utf-8')
+os.chown(nic_file, 0, 0)
+os.chmod(nic_file, 0o644)
+
+# Case A: vpn-master present, daemon stopped, app_gate absent, vpnd-u1 missing -> must abort & preserve disabled-nics.json
+ra = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+la = _links()
+case_a_ok = (
+    ra.returncode != 0
+    and nic_file.exists()
+    and _read_nics() == ['vpnd-u1']
+    and 'UP' in la.get('vpnd-u0', [])
+    and master_bin.exists()
+    and state_file.exists()
+)
+
+# Case B: vpn-master absent (fallback path), daemon stopped, app_gate absent, vpnd-u1 missing -> must abort & preserve disabled-nics.json
+master_bak = Path('/usr/local/bin/vpn-master.bak')
+master_bin.rename(master_bak)
+rb = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+master_bak.rename(master_bin)
+case_b_ok = (
+    rb.returncode != 0
+    and nic_file.exists()
+    and _read_nics() == ['vpnd-u1']
+    and state_file.exists()
+)
+
+# Case C: legacy missing pre-install-state with pending disabled-nics.json -> must abort & preserve disabled-nics.json
+state_bak = Path('/var/lib/vpnd/pre-install-state.bak')
+state_file.rename(state_bak)
+rc = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+state_bak.rename(state_file)
+case_c_ok = (
+    rc.returncode != 0
+    and nic_file.exists()
+    and _read_nics() == ['vpnd-u1']
+    and master_bin.exists()
+)
+
+# Case D: vpnd-u1 returns (DOWN), daemon still stopped, app_gate still absent -> restores vpnd-u1 UP and uninstalls cleanly
+subprocess.run(['ip', 'link', 'add', 'vpnd-u1', 'type', 'dummy'], check=True)
+rd = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+ld = _links()
+case_d_ok = (
+    rd.returncode == 0
+    and 'UP' in ld.get('vpnd-u1', [])
+    and not Path('/run/vpnd').exists()
+    and not master_bin.exists()
+)
+
+out_p.write_text(json.dumps({
+    'case_a_ok': case_a_ok,
+    'case_b_ok': case_b_ok,
+    'case_c_ok': case_c_ok,
+    'case_d_ok': case_d_ok,
+    'err_d': rd.stderr.strip(),
+}), encoding='utf-8')
+"""
+                u_run = run([
+                    "ip", "netns", "exec", u_ns,
+                    "/usr/bin/unshare", "--mount", "--propagation", "private",
+                    "/usr/bin/python3", "-c", u_iso_script, str(u_res_json), str(work_dir), str(uninstall_sh),
+                ])
+            finally:
+                if created_u_ns:
+                    run(["ip", "netns", "del", u_ns])
+
+            u_host_untouched = all([
+                _file_sig(Path("/etc/nftables.conf")) == u_nft_before,
+                _file_sig(Path("/run/vpnd/disabled-nics.json")) == u_nic_before,
+                _file_sig(Path("/usr/local/bin/vpn-master")) == u_master_before,
+                _file_sig(Path("/var/lib/vpnd/pre-install-state")) == u_state_before,
+            ])
+            if u_run.returncode == 0 and u_res_json.exists():
+                ur = json.loads(u_res_json.read_text())
+                u_all_ok = all([
+                    ur.get("case_a_ok"),
+                    ur.get("case_b_ok"),
+                    ur.get("case_c_ok"),
+                    ur.get("case_d_ok"),
+                    u_host_untouched,
+                ])
+                u_detail = (
+                    f"abort_with_master={ur.get('case_a_ok')}, abort_fallback={ur.get('case_b_ok')}, "
+                    f"abort_legacy={ur.get('case_c_ok')}, clean_recover_uninstall={ur.get('case_d_ok')}, "
+                    f"host_untouched={u_host_untouched}"
+                    + (f", err_d={ur.get('err_d')}" if ur.get("err_d") else "")
+                )
+            else:
+                u_detail = f"rc={u_run.returncode} err={u_run.stderr.strip()}"
+
+            ok_all &= report(
+                "21. Isolated uninstall.sh pending-NIC recovery regression (daemon stopped + app_gate absent)",
+                u_all_ok,
+                u_detail,
+            )
 
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
