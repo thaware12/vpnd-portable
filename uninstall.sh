@@ -44,6 +44,23 @@ check_app_gate_table() {
   return 1
 }
 
+# Returns: 0 = active/transitioning, 1 = confirmed stopped (inactive/failed/unknown), 2 = inspection failed
+check_vpnd_service_state() {
+  local st
+  st="$(systemctl is-active vpnd.service 2>/dev/null || true)"
+  case "$st" in
+    active|activating|reloading|deactivating)
+      return 0
+      ;;
+    inactive|failed|unknown)
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
 # Prints active/transitioning vpnd transient routed app unit names, one per line.
 # Returns non-zero if systemctl inspection fails.
 list_active_routed_units() {
@@ -55,6 +72,67 @@ list_active_routed_units() {
     printf "%s\n" "$out" | awk 'NF {print $1}'
   fi
   return 0
+}
+
+# Args: $1 = phase ("initial" or "post-disable")
+handle_active_routed_units() {
+  local phase="$1"
+  local units_raw post_raw
+  local -a units=() post_units=()
+
+  if ! units_raw="$(list_active_routed_units)"; then
+    echo "ABORTED: Unable to inspect active vpnd routed application units via systemctl ($phase check). Preserving controller files and recovery metadata." >&2
+    exit 1
+  fi
+  if [ -z "$units_raw" ]; then
+    return 0
+  fi
+  mapfile -t units <<< "$units_raw"
+
+  if [ "$STOP_APPS" -eq 0 ]; then
+    {
+      if [ "$phase" = "post-disable" ]; then
+        echo "ABORTED: Late-starting vpnd routed application unit(s) detected after disabling vpnd/firewall:"
+      else
+        echo "ABORTED: Active vpnd routed application unit(s) are still running:"
+      fi
+      for u in "${units[@]}"; do
+        echo "  - $u"
+      done
+      echo ""
+      echo "Preserving controller files and recovery metadata."
+      echo "Close these applications first so they are not left stranded in old network namespaces or with stale DNS mounts,"
+      echo "or re-run with --stop-apps to stop them automatically:"
+      echo "  sudo bash uninstall.sh --stop-apps"
+      if [ "$phase" = "post-disable" ]; then
+        echo "To re-enable firewall protection instead of uninstalling, run:"
+        echo "  sudo /usr/local/bin/vpn-master on --wait"
+      fi
+    } >&2
+    exit 1
+  fi
+
+  if [ "$phase" = "post-disable" ]; then
+    echo "Stopping ${#units[@]} late-starting vpnd routed application unit(s)..."
+  else
+    echo "Stopping ${#units[@]} active vpnd routed application unit(s)..."
+  fi
+  if ! systemctl stop "${units[@]}"; then
+    echo "ABORTED: Failed to stop active vpnd routed application units ($phase check). Preserving controller and recovery metadata." >&2
+    exit 1
+  fi
+  if ! post_raw="$(list_active_routed_units)"; then
+    echo "ABORTED: Post-stop inspection of vpnd routed application units failed ($phase check). Preserving controller and recovery metadata." >&2
+    exit 1
+  fi
+  if [ -n "$post_raw" ]; then
+    mapfile -t post_units <<< "$post_raw"
+    echo "ABORTED: Some vpnd routed application units are still active after stop ($phase check):" >&2
+    for u in "${post_units[@]}"; do
+      echo "  - $u" >&2
+    done
+    exit 1
+  fi
 }
 
 # Returns: 0 = pending disabled NICs present, 1 = confirmed none pending, 2 = inspection failed
@@ -188,13 +266,13 @@ if [ -f "$STATE_FILE" ]; then
   source "$STATE_FILE"
 
   if [ "$NFT_CONF_EXISTED" = "yes" ]; then
-    if [ -z "$NFT_CONF_BACKUP" ] || [ ! -f "$NFT_CONF_BACKUP" ]; then
+    if [ -z "$NFT_CONF_BACKUP" ] \vert{}\vert{} [ ! -f "$NFT_CONF_BACKUP" ]; then
       echo "ABORTED: Recorded /etc/nftables.conf backup '$NFT_CONF_BACKUP' is missing. Preserving $STATE_FILE and leaving vpnd installed." >&2
       exit 1
     fi
   fi
   if [ "$NFT_DROPIN_EXISTED" = "yes" ]; then
-    if [ -z "$NFT_DROPIN_BACKUP" ] || [ ! -f "$NFT_DROPIN_BACKUP" ]; then
+    if [ -z "$NFT_DROPIN_BACKUP" ] \vert{}\vert{} [ ! -f "$NFT_DROPIN_BACKUP" ]; then
       echo "ABORTED: Recorded drop-in backup '$NFT_DROPIN_BACKUP' is missing. Preserving $STATE_FILE and leaving vpnd installed." >&2
       exit 1
     fi
@@ -205,7 +283,7 @@ if [ -f "$STATE_FILE" ]; then
       exit 1
     fi
   fi
-  if [ -z "$TRAY_LINKS_BACKUP" ] || [ ! -f "$TRAY_LINKS_BACKUP" ]; then
+  if [ -z "$TRAY_LINKS_BACKUP" ] \vert{}\vert{} [ ! -f "$TRAY_LINKS_BACKUP" ]; then
     echo "ABORTED: Recorded tray symlink manifest '$TRAY_LINKS_BACKUP' is missing. Preserving $STATE_FILE and leaving vpnd installed." >&2
     exit 1
   fi
@@ -238,6 +316,8 @@ check_app_gate_table
 TBL_RC=$?
 check_pending_disabled_nics
 NIC_RC=$?
+check_vpnd_service_state
+VPND_RC=$?
 set -e
 
 if [ "$TBL_RC" -eq 2 ]; then
@@ -250,33 +330,36 @@ if [ "$NIC_RC" -eq 2 ]; then
   exit 1
 fi
 
-if ! ROUTED_UNITS_RAW="$(list_active_routed_units)"; then
-  echo "ABORTED: Unable to inspect active vpnd routed application units via systemctl. Refusing to delete controller files." >&2
+if [ "$VPND_RC" -eq 2 ]; then
+  echo "ABORTED: Unable to inspect vpnd.service state via systemctl. Refusing to delete controller files." >&2
   exit 1
-fi
-ACTIVE_ROUTED_UNITS=()
-if [ -n "$ROUTED_UNITS_RAW" ]; then
-  mapfile -t ACTIVE_ROUTED_UNITS <<< "$ROUTED_UNITS_RAW"
 fi
 
 if [ "$HAS_PRE_STATE" -eq 0 ]; then
+  if ! ROUTED_UNITS_RAW="$(list_active_routed_units)"; then
+    echo "ABORTED: Unable to inspect active vpnd routed application units via systemctl. Refusing to delete controller files." >&2
+    exit 1
+  fi
+  ACTIVE_ROUTED_UNITS=()
+  if [ -n "$ROUTED_UNITS_RAW" ]; then
+    mapfile -t ACTIVE_ROUTED_UNITS <<< "$ROUTED_UNITS_RAW"
+  fi
+
   LEGACY_REASONS=()
   [ "$TBL_RC" -eq 0 ] && LEGACY_REASONS+=("live nftables table 'inet app_gate' is loaded")
   [ "$NIC_RC" -eq 0 ] && LEGACY_REASONS+=("$NIC_STATE_FILE lists emergency-disabled network interfaces awaiting restoration")
   [ "${#ACTIVE_ROUTED_UNITS[@]}" -gt 0 ] && LEGACY_REASONS+=("${#ACTIVE_ROUTED_UNITS[@]} active vpnd routed application unit(s) are still running")
-  if systemctl is-active --quiet vpnd.service; then
-    LEGACY_REASONS+=("vpnd.service is currently active")
-  fi
+  [ "$VPND_RC" -eq 0 ] && LEGACY_REASONS+=("vpnd.service is currently active/transitioning")
   if [ "$(systemctl is-enabled vpnd.service 2>/dev/null || true)" = "enabled" ]; then
     LEGACY_REASONS+=("vpnd.service is enabled")
   fi
   if [ -f /etc/nftables.conf ] && grep -q "table inet app_gate" /etc/nftables.conf; then
     LEGACY_REASONS+=("/etc/nftables.conf contains 'table inet app_gate'")
   fi
-  if [ -e "$DROPIN_PATH" ] || [ -L "$DROPIN_PATH" ]; then
+  if [ -e "$DROPIN_PATH" ] \vert{}\vert{} [ -L "$DROPIN_PATH" ]; then
     LEGACY_REASONS+=("$DROPIN_PATH exists")
   fi
-  if [ -e "$HOOK_PATH" ] || [ -L "$HOOK_PATH" ]; then
+  if [ -e "$HOOK_PATH" ] \vert{}\vert{} [ -L "$HOOK_PATH" ]; then
     LEGACY_REASONS+=("$HOOK_PATH exists")
   fi
   if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -q "/usr/local/bin/vpn-tray" "$TRAY_UNIT_PATH"; then
@@ -296,7 +379,7 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
       echo "  2. Disable active firewall gate, daemon, and restore NICs: sudo /usr/local/bin/vpn-master off --wait"
       echo "  3. Restore user desktop/autostart files:                  sudo /usr/local/bin/vpn-sync-all-users --restore"
       echo "  4. Disable vpnd.service:                                  sudo systemctl disable --now vpnd.service"
-      echo "  5. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and $HOOK_PATH,"
+      echo "  5. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and$HOOK_PATH,"
       echo "     disable/remove $TRAY_UNIT_PATH if vpnd-managed, and adjust nftables.service to your desired state."
       echo "  6. Re-run sudo bash uninstall.sh once those legacy activation artifacts are cleaned up."
     } >&2
@@ -304,44 +387,17 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
   fi
 fi
 
-if [ "${#ACTIVE_ROUTED_UNITS[@]}" -gt 0 ]; then
-  if [ "$STOP_APPS" -eq 0 ]; then
-    {
-      echo "ABORTED: Active vpnd routed application unit(s) are still running:"
-      for u in "${ACTIVE_ROUTED_UNITS[@]}"; do
-        echo "  - $u"
-      done
-      echo ""
-      echo "Close these applications first so they are not left stranded in old network namespaces or with stale DNS mounts,"
-      echo "or re-run with --stop-apps to stop them automatically:"
-      echo "  sudo bash uninstall.sh --stop-apps"
-    } >&2
-    exit 1
-  fi
-  echo "Stopping ${#ACTIVE_ROUTED_UNITS[@]} active vpnd routed application unit(s)..."
-  if ! systemctl stop "${ACTIVE_ROUTED_UNITS[@]}"; then
-    echo "ABORTED: Failed to stop active vpnd routed application units. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-  if ! POST_ROUTED_RAW="$(list_active_routed_units)"; then
-    echo "ABORTED: Post-stop inspection of vpnd routed application units failed. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-  if [ -n "$POST_ROUTED_RAW" ]; then
-    echo "ABORTED: Some vpnd routed application units are still active after stop:" >&2
-    printf "  - %s\n" $POST_ROUTED_RAW >&2
-    exit 1
-  fi
-fi
+# Initial routed-app check before disabling daemon/firewall
+handle_active_routed_units "initial"
 
-if systemctl is-active --quiet vpnd.service || [ "$TBL_RC" -eq 0 ] || [ "$NIC_RC" -eq 0 ]; then
+if [ "$VPND_RC" -eq 0 ] || [ "$TBL_RC" -eq 0 ] \vert{}\vert{} [ "$NIC_RC" -eq 0 ]; then
   if [ -x /usr/local/bin/vpn-master ]; then
     if ! /usr/local/bin/vpn-master off --wait; then
       echo "ABORTED: vpn-master off failed. Preserving controller files and $NIC_STATE_FILE so you are not stranded behind an active firewall or disabled NICs." >&2
       exit 1
     fi
   else
-    if systemctl is-active --quiet vpnd.service; then
+    if [ "$VPND_RC" -eq 0 ]; then
       systemctl stop vpnd.service
     fi
     if [ "$TBL_RC" -eq 0 ]; then
@@ -357,12 +413,18 @@ if systemctl is-active --quiet vpnd.service || [ "$TBL_RC" -eq 0 ] || [ "$NIC_RC
 fi
 
 set +e
+check_vpnd_service_state
+POST_VPND_RC=$?
 check_app_gate_table
 POST_RC=$?
 check_pending_disabled_nics
 POST_NIC_RC=$?
 set -e
 
+if [ "$POST_VPND_RC" -ne 1 ]; then
+  echo "ABORTED: vpnd.service is still active/transitioning or could not be verified stopped. Preserving controller files and recovery metadata." >&2
+  exit 1
+fi
 if [ "$POST_RC" -eq 2 ]; then
   echo "ABORTED: Post-disable nftables inspection failed. Refusing to delete controller files." >&2
   exit 1
@@ -380,10 +442,14 @@ if [ "$POST_NIC_RC" -eq 0 ]; then
   exit 1
 fi
 
+# Post-disable routed-app re-check: catches in-flight vpn-run launch RPCs that spawned
+# transient units after the initial scan and before vpnd.service stopped.
+handle_active_routed_units "post-disable"
+
 echo "[2/4] Restoring and verifying exact pre-activation nftables, drop-in, and global tray symlinks..."
 if [ "$HAS_PRE_STATE" -eq 1 ]; then
   if [ "$NFT_CONF_EXISTED" = "yes" ]; then
-    if [ -z "$NFT_CONF_BACKUP" ] || [ ! -f "$NFT_CONF_BACKUP" ]; then
+    if [ -z "$NFT_CONF_BACKUP" ] \vert{}\vert{} [ ! -f "$NFT_CONF_BACKUP" ]; then
       echo "ABORTED: Backup '$NFT_CONF_BACKUP' missing during restoration. Preserving controller and $STATE_FILE." >&2
       exit 1
     fi
@@ -405,7 +471,7 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
   fi
 
   if [ "$NFT_DROPIN_EXISTED" = "yes" ]; then
-    if [ -z "$NFT_DROPIN_BACKUP" ] || [ ! -f "$NFT_DROPIN_BACKUP" ]; then
+    if [ -z "$NFT_DROPIN_BACKUP" ] \vert{}\vert{} [ ! -f "$NFT_DROPIN_BACKUP" ]; then
       echo "ABORTED: Drop-in backup '$NFT_DROPIN_BACKUP' missing during restoration. Preserving controller and $STATE_FILE." >&2
       exit 1
     fi
@@ -415,7 +481,7 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
       echo "ABORTED: Verification failed after restoring $DROPIN_PATH. Preserving controller and recovery metadata." >&2
       exit 1
     fi
-    echo "Restored and verified $DROPIN_PATH from $NFT_DROPIN_BACKUP"
+    echo "Restored and verified $DROPIN_PATH from$NFT_DROPIN_BACKUP"
   else
     rm -f "$DROPIN_PATH"
     if [ -e "$DROPIN_PATH" ]; then
@@ -436,240 +502,4 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
 import os
 from pathlib import Path
 
-root = Path("/etc/systemd/user")
-unit_path = root / "vpn-tray.service"
-if root.is_dir():
-    for p in sorted(root.rglob("*")):
-        if p == unit_path or not p.is_symlink():
-            continue
-        target = os.readlink(p)
-        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
-            p.unlink()
-PY
-  then
-    echo "ABORTED: Failed to clear active global tray symlinks. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-
-  rm -f "$TRAY_UNIT_PATH"
-
-  if [ "$TRAY_UNIT_EXISTED" = "yes" ]; then
-    if [ -z "$TRAY_UNIT_BACKUP" ] || { [ ! -f "$TRAY_UNIT_BACKUP" ] && [ ! -L "$TRAY_UNIT_BACKUP" ]; }; then
-      echo "ABORTED: Tray backup '$TRAY_UNIT_BACKUP' missing during restoration. Preserving controller and $STATE_FILE." >&2
-      exit 1
-    fi
-    install -d -m755 /etc/systemd/user
-    cp -a "$TRAY_UNIT_BACKUP" "$TRAY_UNIT_PATH"
-    if [ -L "$TRAY_UNIT_BACKUP" ]; then
-      if [ ! -L "$TRAY_UNIT_PATH" ] || [ "$(readlink "$TRAY_UNIT_BACKUP")" != "$(readlink "$TRAY_UNIT_PATH")" ]; then
-        echo "ABORTED: Symlink verification failed after restoring $TRAY_UNIT_PATH. Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-    elif ! cmp -s "$TRAY_UNIT_BACKUP" "$TRAY_UNIT_PATH"; then
-      echo "ABORTED: Content verification failed after restoring $TRAY_UNIT_PATH. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-  elif [ "$TRAY_UNIT_EXISTED" = "masked" ]; then
-    install -d -m755 /etc/systemd/user
-    ln -snf /dev/null "$TRAY_UNIT_PATH"
-    if [ ! -L "$TRAY_UNIT_PATH" ] || [ "$(readlink "$TRAY_UNIT_PATH")" != "/dev/null" ]; then
-      echo "ABORTED: Failed to restore /dev/null mask symlink at $TRAY_UNIT_PATH. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-  else
-    if [ -e "$TRAY_UNIT_PATH" ] || [ -L "$TRAY_UNIT_PATH" ]; then
-      echo "ABORTED: Failed to remove $TRAY_UNIT_PATH. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-  fi
-
-  if ! python3 - "$TRAY_LINKS_BACKUP" << 'PY'
-import json, os, sys
-from pathlib import Path
-
-root = Path("/etc/systemd/user")
-unit_path = root / "vpn-tray.service"
-expected = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-
-for item in expected:
-    dest = root / item["rel"]
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() or dest.is_symlink():
-        dest.unlink()
-    os.symlink(item["target"], dest)
-
-default_wants = root / "default.target.wants"
-if default_wants.is_dir():
-    try:
-        default_wants.rmdir()
-    except OSError:
-        pass
-
-actual = []
-if root.is_dir():
-    for p in sorted(root.rglob("*")):
-        if p == unit_path or not p.is_symlink():
-            continue
-        target = os.readlink(p)
-        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
-            actual.append({"rel": p.relative_to(root).as_posix(), "target": target})
-
-expected_sorted = sorted(expected, key=lambda x: (x["rel"], x["target"]))
-if actual != expected_sorted:
-    print(f"Tray symlink verification mismatch: actual={actual} expected={expected_sorted}", file=sys.stderr)
-    sys.exit(1)
-PY
-  then
-    echo "ABORTED: Global tray symlink restoration/verification failed. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-  echo "Restored and verified global tray state ($TRAY_UNIT_EXISTED) and symlinks directly under /etc/systemd/user/"
-
-  if ! systemctl daemon-reload; then
-    echo "ABORTED: systemctl daemon-reload failed. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-
-  case "$NFT_WAS_ENABLED" in
-    enabled)
-      if ! systemctl enable nftables.service; then
-        echo "ABORTED: Failed to re-enable nftables.service. Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      CUR_EN="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
-      if [ "$CUR_EN" != "enabled" ]; then
-        echo "ABORTED: nftables.service enabled-state verification failed (expected 'enabled', got '$CUR_EN'). Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      ;;
-    disabled)
-      if ! systemctl disable nftables.service; then
-        echo "ABORTED: Failed to disable nftables.service. Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      CUR_EN="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
-      if [ "$CUR_EN" != "disabled" ]; then
-        echo "ABORTED: nftables.service enabled-state verification failed (expected 'disabled', got '$CUR_EN'). Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      ;;
-    masked)
-      if ! systemctl mask nftables.service; then
-        echo "ABORTED: Failed to re-mask nftables.service. Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      CUR_EN="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
-      if [ "$CUR_EN" != "masked" ]; then
-        echo "ABORTED: nftables.service enabled-state verification failed (expected 'masked', got '$CUR_EN'). Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      ;;
-    *)
-      if ! systemctl disable nftables.service; then
-        echo "ABORTED: Failed to revert nftables.service from enabled state. Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      CUR_EN="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
-      if [ "$CUR_EN" = "enabled" ]; then
-        echo "ABORTED: nftables.service remained enabled (expected '$NFT_WAS_ENABLED'). Preserving controller and recovery metadata." >&2
-        exit 1
-      fi
-      ;;
-  esac
-
-  if [ "$NFT_WAS_ACTIVE" = "active" ]; then
-    if ! systemctl restart nftables.service; then
-      echo "ABORTED: Failed to restart nftables.service to restore prior active state. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-    REMAIN="$(systemctl show -p RemainAfterExit --value nftables.service 2>/dev/null || true)"
-    RESULT="$(systemctl show -p Result --value nftables.service 2>/dev/null || true)"
-    if [ "$RESULT" != "success" ] || { [ "$REMAIN" = "yes" ] && ! systemctl is-active --quiet nftables.service; }; then
-      echo "ABORTED: nftables.service active-state verification failed (Result='$RESULT', RemainAfterExit='$REMAIN'). Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-  else
-    if ! systemctl stop nftables.service; then
-      echo "ABORTED: Failed to stop nftables.service to restore prior inactive state. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-    if systemctl is-active --quiet nftables.service; then
-      echo "ABORTED: nftables.service remained active after stop. Preserving controller and recovery metadata." >&2
-      exit 1
-    fi
-  fi
-else
-  echo "Install-only mode confirmed (no activation artifacts present); leaving /etc/nftables.conf, drop-ins, global tray units, and nftables.service untouched."
-fi
-
-echo "[3/4] Restoring user desktop and autostart entries..."
-if [ -x /usr/local/bin/vpn-sync-all-users ] && [ -x /usr/local/bin/vpn-sync-desktop ]; then
-  if ! /usr/local/bin/vpn-sync-all-users --restore; then
-    echo "ABORTED: Failed to restore user desktop/autostart entries. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-fi
-
-set +e
-check_pending_disabled_nics
-FINAL_NIC_RC=$?
-set -e
-if [ "$FINAL_NIC_RC" -ne 1 ]; then
-  echo "ABORTED: Pending or unreadable NIC recovery metadata detected at $NIC_STATE_FILE before final removal; preserving controller files and /run/vpnd." >&2
-  exit 1
-fi
-
-echo "[4/4] Disabling vpnd.service and removing controller binaries, units, hooks, and recovery metadata..."
-if [ -f /etc/systemd/system/vpnd.service ]; then
-  if ! systemctl disable --now vpnd.service; then
-    echo "ABORTED: Failed to disable/stop vpnd.service. Preserving controller and recovery metadata." >&2
-    exit 1
-  fi
-fi
-
-rm -rf /usr/local/lib/vpnd
-rm -f \
-  /usr/local/bin/vpn-run \
-  /usr/local/bin/vpn-ctl \
-  /usr/local/bin/vpn-master \
-  /usr/local/bin/vpn-tray \
-  /usr/local/bin/vpn-sync-desktop \
-  /usr/local/bin/vpn-sync-all-users \
-  /usr/local/bin/vpn-selftest \
-  /usr/local/bin/vpn-make-bundle \
-  /etc/vpnd/nftables.conf.vpnd \
-  /etc/vpnd/vpn-tray.service.vpnd \
-  /etc/systemd/system/vpnd.service \
-  "$HOOK_PATH" \
-  /etc/polkit-1/rules.d/50-vpnd-master.rules
-
-if ! systemctl daemon-reload; then
-  echo "ABORTED: Final systemctl daemon-reload failed." >&2
-  exit 1
-fi
-
-if [ "$HAS_PRE_STATE" -eq 1 ]; then
-  rm -f "$STATE_FILE"
-  [ -n "$NFT_CONF_BACKUP" ] && rm -f "$NFT_CONF_BACKUP"
-  [ -n "$NFT_DROPIN_BACKUP" ] && rm -f "$NFT_DROPIN_BACKUP"
-  [ -n "$TRAY_UNIT_BACKUP" ] && rm -f "$TRAY_UNIT_BACKUP"
-  [ -n "$TRAY_LINKS_BACKUP" ] && rm -f "$TRAY_LINKS_BACKUP"
-  rmdir /var/lib/vpnd/backups 2>/dev/null || true
-fi
-
-set +e
-check_pending_disabled_nics
-PRE_RM_NIC_RC=$?
-set -e
-if [ "$PRE_RM_NIC_RC" -ne 1 ]; then
-  echo "ABORTED: Pending or unreadable NIC recovery metadata detected at $NIC_STATE_FILE; preserving /run/vpnd." >&2
-  exit 1
-fi
-
-rm -rf /run/vpnd
-
-if [ "$HAS_PRE_STATE" -eq 1 ]; then
-  echo "UNINSTALL COMPLETE. Firewall table verified absent; emergency-disabled NIC recovery verified clean; user desktop entries, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."
-else
-  echo "UNINSTALL COMPLETE (install-only). Removed staged files and binaries without modifying host firewall or service state; profiles in /etc/vpnd/profiles/ were left untouched."
-fi
+root = Path("/
