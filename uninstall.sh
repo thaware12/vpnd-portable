@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+STOP_APPS=0
+for arg in "$@"; do
+  case "$arg" in
+    --stop-apps) STOP_APPS=1 ;;
+    -h|--help)
+      echo "Usage: sudo bash uninstall.sh [--stop-apps]"
+      echo "  (default)    Refuse to uninstall while vpnd-direct-*, vpnd-vpn-*, or vpnd-offline-* transient app units are running."
+      echo "  --stop-apps  Automatically stop running vpnd transient app units before disabling the firewall and uninstalling."
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg (use --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
 if [ "${EUID}" -ne 0 ]; then
   echo "Run as root via sudo: sudo bash uninstall.sh" >&2
   exit 1
@@ -25,6 +42,19 @@ check_app_gate_table() {
     return 0
   fi
   return 1
+}
+
+# Prints active/transitioning vpnd transient routed app unit names, one per line.
+# Returns non-zero if systemctl inspection fails.
+list_active_routed_units() {
+  local out
+  if ! out="$(systemctl list-units --type=service --state=active,activating,reloading,deactivating --no-legend --plain --no-pager 'vpnd-direct-*.service' 'vpnd-vpn-*.service' 'vpnd-offline-*.service' 2>/dev/null)"; then
+    return 1
+  fi
+  if [ -n "$out" ]; then
+    printf "%s\n" "$out" | awk 'NF {print $1}'
+  fi
+  return 0
 }
 
 # Returns: 0 = pending disabled NICs present, 1 = confirmed none pending, 2 = inspection failed
@@ -202,7 +232,7 @@ PY
   fi
 fi
 
-echo "[1/4] Inspecting firewall state and verifying recovery metadata..."
+echo "[1/4] Inspecting firewall state, running routed apps, and recovery metadata..."
 set +e
 check_app_gate_table
 TBL_RC=$?
@@ -220,10 +250,20 @@ if [ "$NIC_RC" -eq 2 ]; then
   exit 1
 fi
 
+if ! ROUTED_UNITS_RAW="$(list_active_routed_units)"; then
+  echo "ABORTED: Unable to inspect active vpnd routed application units via systemctl. Refusing to delete controller files." >&2
+  exit 1
+fi
+ACTIVE_ROUTED_UNITS=()
+if [ -n "$ROUTED_UNITS_RAW" ]; then
+  mapfile -t ACTIVE_ROUTED_UNITS <<< "$ROUTED_UNITS_RAW"
+fi
+
 if [ "$HAS_PRE_STATE" -eq 0 ]; then
   LEGACY_REASONS=()
   [ "$TBL_RC" -eq 0 ] && LEGACY_REASONS+=("live nftables table 'inet app_gate' is loaded")
   [ "$NIC_RC" -eq 0 ] && LEGACY_REASONS+=("$NIC_STATE_FILE lists emergency-disabled network interfaces awaiting restoration")
+  [ "${#ACTIVE_ROUTED_UNITS[@]}" -gt 0 ] && LEGACY_REASONS+=("${#ACTIVE_ROUTED_UNITS[@]} active vpnd routed application unit(s) are still running")
   if systemctl is-active --quiet vpnd.service; then
     LEGACY_REASONS+=("vpnd.service is currently active")
   fi
@@ -252,13 +292,44 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
       echo ""
       echo "Refusing automatic uninstall so controller binaries and NIC recovery records are not deleted while firewall/service state cannot be safely restored."
       echo "Manual recovery steps:"
-      echo "  1. Disable active firewall gate, daemon, and restore NICs: sudo /usr/local/bin/vpn-master off --wait"
-      echo "  2. Restore user desktop/autostart files:                  sudo /usr/local/bin/vpn-sync-all-users --restore"
-      echo "  3. Disable vpnd.service:                                  sudo systemctl disable --now vpnd.service"
-      echo "  4. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and $HOOK_PATH,"
+      echo "  1. Close running vpnd routed apps (or stop vpnd-direct-*, vpnd-vpn-*, vpnd-offline-* units)."
+      echo "  2. Disable active firewall gate, daemon, and restore NICs: sudo /usr/local/bin/vpn-master off --wait"
+      echo "  3. Restore user desktop/autostart files:                  sudo /usr/local/bin/vpn-sync-all-users --restore"
+      echo "  4. Disable vpnd.service:                                  sudo systemctl disable --now vpnd.service"
+      echo "  5. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and $HOOK_PATH,"
       echo "     disable/remove $TRAY_UNIT_PATH if vpnd-managed, and adjust nftables.service to your desired state."
-      echo "  5. Re-run sudo bash uninstall.sh once those legacy activation artifacts are cleaned up."
+      echo "  6. Re-run sudo bash uninstall.sh once those legacy activation artifacts are cleaned up."
     } >&2
+    exit 1
+  fi
+fi
+
+if [ "${#ACTIVE_ROUTED_UNITS[@]}" -gt 0 ]; then
+  if [ "$STOP_APPS" -eq 0 ]; then
+    {
+      echo "ABORTED: Active vpnd routed application unit(s) are still running:"
+      for u in "${ACTIVE_ROUTED_UNITS[@]}"; do
+        echo "  - $u"
+      done
+      echo ""
+      echo "Close these applications first so they are not left stranded in old network namespaces or with stale DNS mounts,"
+      echo "or re-run with --stop-apps to stop them automatically:"
+      echo "  sudo bash uninstall.sh --stop-apps"
+    } >&2
+    exit 1
+  fi
+  echo "Stopping ${#ACTIVE_ROUTED_UNITS[@]} active vpnd routed application unit(s)..."
+  if ! systemctl stop "${ACTIVE_ROUTED_UNITS[@]}"; then
+    echo "ABORTED: Failed to stop active vpnd routed application units. Preserving controller and recovery metadata." >&2
+    exit 1
+  fi
+  if ! POST_ROUTED_RAW="$(list_active_routed_units)"; then
+    echo "ABORTED: Post-stop inspection of vpnd routed application units failed. Preserving controller and recovery metadata." >&2
+    exit 1
+  fi
+  if [ -n "$POST_ROUTED_RAW" ]; then
+    echo "ABORTED: Some vpnd routed application units are still active after stop:" >&2
+    printf "  - %s\n" $POST_ROUTED_RAW >&2
     exit 1
   fi
 fi
