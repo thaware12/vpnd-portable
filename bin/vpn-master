@@ -454,8 +454,23 @@ def turn_off(wait_lock: bool = False, transition_lock_timeout: float = 5.0):
                     print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
                     return EXIT_FAIL
 
+                restored, restore_failed, restore_missing = _restore_disabled_interfaces()
+                if restore_failed or restore_missing:
+                    details = {
+                        "restored": restored,
+                        "failed": restore_failed,
+                        "missing": restore_missing,
+                    }
+                    msg = f"NIC restore incomplete during OFF: {json.dumps(details)}"
+                    _set_master_state("degraded", reason=msg, extra=details)
+                    print(f"VPN Master OFF FAILED: {msg}", file=sys.stderr)
+                    return EXIT_PARTIAL_NIC
+
                 _set_master_state("off", reason="explicit bypass verified")
-                print("VPN Master: OFF (bypass verified)")
+                if restored:
+                    print(f"VPN Master: OFF (bypass verified; restored NICs: {', '.join(restored)})")
+                else:
+                    print("VPN Master: OFF (bypass verified)")
                 return EXIT_OK
     except BlockingIOError:
         print("VPN Master BUSY: another operation is already in progress", file=sys.stderr)
