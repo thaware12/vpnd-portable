@@ -3,15 +3,18 @@ set -euo pipefail
 
 ACTIVATE=0
 ALLOW_NO_PROFILES=0
+KEEP_NM_CONNECTIVITY=0
 for arg in "$@"; do
   case "$arg" in
     --activate) ACTIVATE=1 ;;
     --allow-no-profiles) ALLOW_NO_PROFILES=1 ;;
+    --keep-nm-connectivity) KEEP_NM_CONNECTIVITY=1 ;;
     -h|--help)
-      echo "Usage: sudo bash install.sh [--activate] [--allow-no-profiles]"
-      echo "  (default)            Install packages, scripts, and staged templates without touching /etc/nftables.conf, drop-ins, tray units, or enabling services."
-      echo "  --activate           Enforce wheel access, back up existing nftables & tray units/symlinks, wrap wheel-user apps, enable services, and switch Master ON."
-      echo "  --allow-no-profiles  Allow --activate even if /etc/vpnd/profiles/ has no .conf files yet."
+      echo "Usage: sudo bash install.sh [--activate] [--allow-no-profiles] [--keep-nm-connectivity]"
+      echo "  (default)               Install packages, scripts, and staged templates without touching /etc/nftables.conf, drop-ins, tray units, NetworkManager, or enabling services."
+      echo "  --activate              Enforce wheel access, back up existing nftables/tray/NM files, wrap wheel-user apps, enable services, and switch Master ON."
+      echo "  --allow-no-profiles     Allow --activate even if /etc/vpnd/profiles/ has no .conf files yet."
+      echo "  --keep-nm-connectivity  During --activate, leave NetworkManager connectivity checks completely untouched."
       exit 0
       ;;
     *)
@@ -70,6 +73,21 @@ if [ -z "$SD_VER" ] || [ "$SD_VER" -lt 255 ]; then
   exit 1
 fi
 
+nm_is_installed() {
+  [ -d /etc/NetworkManager ] || systemctl cat NetworkManager.service >/dev/null 2>&1
+}
+
+reload_nm_conf() {
+  if ! systemctl is-active --quiet NetworkManager.service; then
+    return 0
+  fi
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli general reload conf
+  else
+    systemctl reload NetworkManager.service
+  fi
+}
+
 echo "[1/5] Installing dependencies..."
 pacman -S --needed --noconfirm \
   nftables \
@@ -100,6 +118,7 @@ install -d -m700 /etc/vpnd/profiles
 [ -f /etc/vpnd/autostart.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/autostart.json" /etc/vpnd/autostart.json
 install -Dm644 "$SCRIPT_DIR/etc/nftables.conf" /etc/vpnd/nftables.conf.vpnd
 install -Dm644 "$SCRIPT_DIR/etc/systemd/user/vpn-tray.service" /etc/vpnd/vpn-tray.service.vpnd
+install -Dm644 "$SCRIPT_DIR/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf" /etc/vpnd/99-vpnd-connectivity.conf.vpnd
 
 install -Dm644 "$SCRIPT_DIR/etc/systemd/system/vpnd.service" /etc/systemd/system/vpnd.service
 install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-master.rules" /etc/polkit-1/rules.d/50-vpnd-master.rules
@@ -127,11 +146,11 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
 fi
 
 if [ "$ACTIVATE" -eq 0 ]; then
-  echo "[4/5] Skipping firewall, tray-unit, desktop-wrapper, and service activation (safe install-only mode)."
+  echo "[4/5] Skipping firewall, tray-unit, NetworkManager, desktop-wrapper, and service activation (safe install-only mode)."
   echo "[5/5] Done."
   cat << 'DONE_SAFE'
 
-INSTALL COMPLETE (NOT ACTIVATED YET — /etc/nftables.conf, DROP-INS, GLOBAL TRAY UNIT, AND ALL SERVICES ARE UNCHANGED).
+INSTALL COMPLETE (NOT ACTIVATED YET — /etc/nftables.conf, DROP-INS, GLOBAL TRAY UNIT, NETWORKMANAGER, AND ALL SERVICES ARE UNCHANGED).
 Next steps:
 1. Ensure your desktop user is in the 'wheel' group:
        sudo usermod -aG wheel <username>   (then re-login)
@@ -139,6 +158,7 @@ Next steps:
        sudo install -Dm600 your-vpn.conf /etc/vpnd/profiles/your-vpn.conf
 3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
        sudo bash install.sh --activate
+   (Pass --keep-nm-connectivity to leave NetworkManager connectivity checks untouched.)
 DONE_SAFE
   exit 0
 fi
@@ -183,14 +203,22 @@ if [ "$PROFILE_COUNT" -eq 0 ] && [ "$ALLOW_NO_PROFILES" -eq 0 ]; then
   exit 1
 fi
 
-echo "[4/5] Recording exact pre-activation state, backing up existing firewall/tray files, and wrapping wheel-user desktop entries..."
+echo "[4/5] Recording exact pre-activation state, backing up existing firewall/tray/NM files, and wrapping wheel-user desktop entries..."
+STATE_FILE="/var/lib/vpnd/pre-install-state"
 TRAY_UNIT_PATH="/etc/systemd/user/vpn-tray.service"
 DROPIN_PATH="/etc/systemd/system/nftables.service.d/vpnd.conf"
+NM_CONF_PATH="/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf"
+NM_STAGED_PATH="/etc/vpnd/99-vpnd-connectivity.conf.vpnd"
 
-if [ ! -f /var/lib/vpnd/pre-install-state ]; then
-  TS="$(date +%Y%m%d-%H%M%S)"
-  install -d -m700 /var/lib/vpnd/backups
+MANAGE_NM_NOW=0
+if [ "$KEEP_NM_CONNECTIVITY" -eq 0 ] && nm_is_installed; then
+  MANAGE_NM_NOW=1
+fi
 
+TS="$(date +%Y%m%d-%H%M%S)"
+install -d -m700 /var/lib/vpnd/backups
+
+if [ ! -f "$STATE_FILE" ]; then
   NFT_WAS_ENABLED="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
   [ -n "$NFT_WAS_ENABLED" ] || NFT_WAS_ENABLED="disabled"
   NFT_WAS_ACTIVE="$(systemctl is-active nftables.service 2>/dev/null || true)"
@@ -246,6 +274,18 @@ out_path.write_text(json.dumps(links, indent=2) + "\n", encoding="utf-8")
 os.chmod(out_path, 0o600)
 PY
 
+  NM_CONN_MANAGED="no"
+  NM_CONN_EXISTED="no"
+  NM_CONN_BACKUP=""
+  if [ "$MANAGE_NM_NOW" -eq 1 ]; then
+    NM_CONN_MANAGED="yes"
+    if [ -L "$NM_CONF_PATH" ] || [ -f "$NM_CONF_PATH" ]; then
+      NM_CONN_EXISTED="yes"
+      NM_CONN_BACKUP="/var/lib/vpnd/backups/99-vpnd-connectivity.conf.pre-vpnd.${TS}.bak"
+      cp -a "$NM_CONF_PATH" "$NM_CONN_BACKUP"
+    fi
+  fi
+
   STATE_TMP="/var/lib/vpnd/.pre-install-state.$$.tmp"
   {
     printf 'NFT_WAS_ENABLED=%q\n' "$NFT_WAS_ENABLED"
@@ -257,13 +297,71 @@ PY
     printf 'TRAY_UNIT_EXISTED=%q\n' "$TRAY_UNIT_EXISTED"
     printf 'TRAY_UNIT_BACKUP=%q\n' "$TRAY_UNIT_BACKUP"
     printf 'TRAY_LINKS_BACKUP=%q\n' "$TRAY_LINKS_BACKUP"
+    printf 'NM_CONN_MANAGED=%q\n' "$NM_CONN_MANAGED"
+    printf 'NM_CONN_EXISTED=%q\n' "$NM_CONN_EXISTED"
+    printf 'NM_CONN_BACKUP=%q\n' "$NM_CONN_BACKUP"
   } > "$STATE_TMP"
   chmod 600 "$STATE_TMP"
-  mv -f "$STATE_TMP" /var/lib/vpnd/pre-install-state
+  mv -f "$STATE_TMP" "$STATE_FILE"
+else
+  # Atomic migration/extension for upgrades from older pre-install-state files
+  NM_CONN_MANAGED=""
+  NM_CONN_EXISTED=""
+  NM_CONN_BACKUP=""
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+
+  NEED_NM_STATE_UPDATE=0
+  if [ -z "$NM_CONN_MANAGED" ]; then
+    NM_CONN_MANAGED="no"
+    NM_CONN_EXISTED="no"
+    NM_CONN_BACKUP=""
+    NEED_NM_STATE_UPDATE=1
+  fi
+
+  if [ "$MANAGE_NM_NOW" -eq 1 ] && [ "$NM_CONN_MANAGED" != "yes" ]; then
+    NM_CONN_MANAGED="yes"
+    if [ -L "$NM_CONF_PATH" ] || [ -f "$NM_CONF_PATH" ]; then
+      NM_CONN_EXISTED="yes"
+      NM_CONN_BACKUP="/var/lib/vpnd/backups/99-vpnd-connectivity.conf.pre-vpnd.${TS}.bak"
+      cp -a "$NM_CONF_PATH" "$NM_CONN_BACKUP"
+    else
+      NM_CONN_EXISTED="no"
+      NM_CONN_BACKUP=""
+    fi
+    NEED_NM_STATE_UPDATE=1
+  fi
+
+  if [ "$NEED_NM_STATE_UPDATE" -eq 1 ]; then
+    STATE_TMP="/var/lib/vpnd/.pre-install-state.$$.tmp"
+    {
+      grep -v -E '^NM_CONN_(MANAGED|EXISTED|BACKUP)=' "$STATE_FILE" || true
+      printf 'NM_CONN_MANAGED=%q\n' "$NM_CONN_MANAGED"
+      printf 'NM_CONN_EXISTED=%q\n' "$NM_CONN_EXISTED"
+      printf 'NM_CONN_BACKUP=%q\n' "$NM_CONN_BACKUP"
+    } > "$STATE_TMP"
+    chmod 600 "$STATE_TMP"
+    mv -f "$STATE_TMP" "$STATE_FILE"
+  fi
 fi
 
 install -Dm644 /etc/vpnd/nftables.conf.vpnd /etc/nftables.conf
 install -Dm644 "$SCRIPT_DIR/etc/systemd/system/nftables.service.d/vpnd.conf" "$DROPIN_PATH"
+
+if [ "$MANAGE_NM_NOW" -eq 1 ]; then
+  rm -f "$NM_CONF_PATH"
+  install -Dm644 "$NM_STAGED_PATH" "$NM_CONF_PATH"
+  if ! cmp -s "$NM_STAGED_PATH" "$NM_CONF_PATH"; then
+    echo "Error: Verification failed after installing $NM_CONF_PATH." >&2
+    exit 1
+  fi
+  if systemctl is-active --quiet NetworkManager.service; then
+    if ! reload_nm_conf; then
+      echo "Error: Failed to reload NetworkManager configuration after installing $NM_CONF_PATH." >&2
+      exit 1
+    fi
+  fi
+fi
 
 # Clear any prior tray links/mask after backup is committed, then install and enable our global tray unit
 python3 - << 'PY'
