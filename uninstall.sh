@@ -27,7 +27,19 @@ STATE_FILE="/var/lib/vpnd/pre-install-state"
 DROPIN_PATH="/etc/systemd/system/nftables.service.d/vpnd.conf"
 HOOK_PATH="/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook"
 TRAY_UNIT_PATH="/etc/systemd/user/vpn-tray.service"
+NM_CONF_PATH="/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf"
 NIC_STATE_FILE="/run/vpnd/disabled-nics.json"
+
+reload_nm_conf() {
+  if ! systemctl is-active --quiet NetworkManager.service; then
+    return 0
+  fi
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli general reload conf
+  else
+    systemctl reload NetworkManager.service
+  fi
+}
 
 # Returns: 0 = table present, 1 = table confirmed absent, 2 = inspection failed
 check_app_gate_table() {
@@ -231,6 +243,9 @@ NFT_DROPIN_BACKUP=""
 TRAY_UNIT_EXISTED="no"
 TRAY_UNIT_BACKUP=""
 TRAY_LINKS_BACKUP=""
+NM_CONN_MANAGED="no"
+NM_CONN_EXISTED="no"
+NM_CONN_BACKUP=""
 
 if [ -f "$STATE_FILE" ]; then
   HAS_PRE_STATE=1
@@ -258,6 +273,12 @@ if [ -f "$STATE_FILE" ]; then
   if [ -z "$TRAY_LINKS_BACKUP" ] || [ ! -f "$TRAY_LINKS_BACKUP" ]; then
     echo "ABORTED: Recorded tray symlink manifest '$TRAY_LINKS_BACKUP' is missing. Preserving $STATE_FILE and leaving vpnd installed." >&2
     exit 1
+  fi
+  if [ "$NM_CONN_MANAGED" = "yes" ] && [ "$NM_CONN_EXISTED" = "yes" ]; then
+    if [ -z "$NM_CONN_BACKUP" ] || { [ ! -f "$NM_CONN_BACKUP" ] && [ ! -L "$NM_CONN_BACKUP" ]; }; then
+      echo "ABORTED: Recorded NetworkManager connectivity backup '$NM_CONN_BACKUP' is missing. Preserving $STATE_FILE and leaving vpnd installed." >&2
+      exit 1
+    fi
   fi
   if ! python3 - "$TRAY_LINKS_BACKUP" << 'PY'
 import json, sys
@@ -332,6 +353,9 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
   if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -q "/usr/local/bin/vpn-tray" "$TRAY_UNIT_PATH"; then
     LEGACY_REASONS+=("$TRAY_UNIT_PATH is a vpnd-managed global tray unit")
   fi
+  if [ ! -L "$NM_CONF_PATH" ] && [ -f "$NM_CONF_PATH" ] && grep -q "Managed by vpnd-portable" "$NM_CONF_PATH"; then
+    LEGACY_REASONS+=("$NM_CONF_PATH is a vpnd-managed NetworkManager connectivity drop-in")
+  fi
 
   if [ "${#LEGACY_REASONS[@]}" -gt 0 ]; then
     {
@@ -346,7 +370,8 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
       echo "  2. Disable active firewall gate, daemon, and restore NICs: sudo /usr/local/bin/vpn-master off --wait"
       echo "  3. Restore user desktop/autostart files:                  sudo /usr/local/bin/vpn-sync-all-users --restore"
       echo "  4. Disable vpnd.service:                                  sudo systemctl disable --now vpnd.service"
-      echo "  5. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH and $HOOK_PATH,"
+      echo "  5. Manually restore or clean /etc/nftables.conf (removing 'table inet app_gate'), remove $DROPIN_PATH, $HOOK_PATH,"
+      echo "     and $NM_CONF_PATH (then run 'sudo nmcli general reload conf' if NetworkManager is active),"
       echo "     disable/remove $TRAY_UNIT_PATH if vpnd-managed, and adjust nftables.service to your desired state."
       echo "  6. Re-run sudo bash uninstall.sh once those legacy activation artifacts are cleaned up."
     } >&2
@@ -406,7 +431,7 @@ fi
 # units spawned by an in-flight vpn-run launch RPC between the initial scan and Master OFF.
 handle_active_routed_units "after disabling vpnd"
 
-echo "[2/4] Restoring and verifying exact pre-activation nftables, drop-in, and global tray symlinks..."
+echo "[2/4] Restoring and verifying exact pre-activation nftables, drop-in, NetworkManager, and global tray symlinks..."
 if [ "$HAS_PRE_STATE" -eq 1 ]; then
   if [ "$NFT_CONF_EXISTED" = "yes" ]; then
     if [ -z "$NFT_CONF_BACKUP" ] || [ ! -f "$NFT_CONF_BACKUP" ]; then
@@ -449,6 +474,42 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
       exit 1
     fi
     rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true
+  fi
+
+  if [ "$NM_CONN_MANAGED" = "yes" ]; then
+    if [ "$NM_CONN_EXISTED" = "yes" ]; then
+      if [ -z "$NM_CONN_BACKUP" ] || { [ ! -f "$NM_CONN_BACKUP" ] && [ ! -L "$NM_CONN_BACKUP" ]; }; then
+        echo "ABORTED: NetworkManager backup '$NM_CONN_BACKUP' missing during restoration. Preserving controller and $STATE_FILE." >&2
+        exit 1
+      fi
+      install -d -m755 /etc/NetworkManager/conf.d
+      rm -f "$NM_CONF_PATH"
+      cp -a "$NM_CONN_BACKUP" "$NM_CONF_PATH"
+      if [ -L "$NM_CONN_BACKUP" ]; then
+        if [ ! -L "$NM_CONF_PATH" ] || [ "$(readlink "$NM_CONN_BACKUP")" != "$(readlink "$NM_CONF_PATH")" ]; then
+          echo "ABORTED: Symlink verification failed after restoring $NM_CONF_PATH. Preserving controller and recovery metadata." >&2
+          exit 1
+        fi
+      elif ! cmp -s "$NM_CONN_BACKUP" "$NM_CONF_PATH"; then
+        echo "ABORTED: Content verification failed after restoring $NM_CONF_PATH. Preserving controller and recovery metadata." >&2
+        exit 1
+      fi
+      echo "Restored and verified $NM_CONF_PATH from $NM_CONN_BACKUP"
+    else
+      rm -f "$NM_CONF_PATH"
+      if [ -e "$NM_CONF_PATH" ] || [ -L "$NM_CONF_PATH" ]; then
+        echo "ABORTED: Failed to remove $NM_CONF_PATH. Preserving controller and recovery metadata." >&2
+        exit 1
+      fi
+      rmdir /etc/NetworkManager/conf.d 2>/dev/null || true
+      echo "Removed $NM_CONF_PATH (did not exist prior to vpnd activation)."
+    fi
+    if systemctl is-active --quiet NetworkManager.service; then
+      if ! reload_nm_conf; then
+        echo "ABORTED: Failed to reload NetworkManager configuration after restoring $NM_CONF_PATH. Preserving controller and recovery metadata." >&2
+        exit 1
+      fi
+    fi
   fi
 
   if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -q "/usr/local/bin/vpn-tray" "$TRAY_UNIT_PATH"; then
@@ -625,7 +686,7 @@ PY
     fi
   fi
 else
-  echo "Install-only mode confirmed (no activation artifacts present); leaving /etc/nftables.conf, drop-ins, global tray units, and nftables.service untouched."
+  echo "Install-only mode confirmed (no activation artifacts present); leaving /etc/nftables.conf, drop-ins, NetworkManager, global tray units, and nftables.service untouched."
 fi
 
 echo "[3/4] Restoring user desktop and autostart entries..."
@@ -665,6 +726,7 @@ rm -f \
   /usr/local/bin/vpn-make-bundle \
   /etc/vpnd/nftables.conf.vpnd \
   /etc/vpnd/vpn-tray.service.vpnd \
+  /etc/vpnd/99-vpnd-connectivity.conf.vpnd \
   /etc/systemd/system/vpnd.service \
   "$HOOK_PATH" \
   /etc/polkit-1/rules.d/50-vpnd-master.rules
@@ -680,6 +742,7 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
   [ -n "$NFT_DROPIN_BACKUP" ] && rm -f "$NFT_DROPIN_BACKUP"
   [ -n "$TRAY_UNIT_BACKUP" ] && rm -f "$TRAY_UNIT_BACKUP"
   [ -n "$TRAY_LINKS_BACKUP" ] && rm -f "$TRAY_LINKS_BACKUP"
+  [ -n "$NM_CONN_BACKUP" ] && rm -f "$NM_CONN_BACKUP"
   rmdir /var/lib/vpnd/backups 2>/dev/null || true
 fi
 
@@ -695,7 +758,7 @@ fi
 rm -rf /run/vpnd
 
 if [ "$HAS_PRE_STATE" -eq 1 ]; then
-  echo "UNINSTALL COMPLETE. Firewall table verified absent; emergency-disabled NIC recovery verified clean; user desktop entries, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."
+  echo "UNINSTALL COMPLETE. Firewall table verified absent; emergency-disabled NIC recovery verified clean; user desktop entries, NetworkManager connectivity config, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."
 else
   echo "UNINSTALL COMPLETE (install-only). Removed staged files and binaries without modifying host firewall or service state; profiles in /etc/vpnd/profiles/ were left untouched."
 fi
