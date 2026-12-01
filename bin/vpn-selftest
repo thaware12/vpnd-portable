@@ -2147,6 +2147,7 @@ out_p.write_text(json.dumps({
 
         if uninstall_sh is None:
             print("[SKIP] 21. Isolated uninstall.sh pending-NIC recovery regression — uninstall.sh not found (run from repo or set VPND_UNINSTALL_SH)")
+            print("[SKIP] 22. Isolated uninstall.sh active routed-app guard & post-OFF race regression — uninstall.sh not found (run from repo or set VPND_UNINSTALL_SH)")
         else:
             u_nft_before = _file_sig(Path("/etc/nftables.conf"))
             u_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
@@ -2347,6 +2348,324 @@ out_p.write_text(json.dumps({
                 "21. Isolated uninstall.sh pending-NIC recovery regression (daemon stopped + app_gate absent)",
                 u_all_ok,
                 u_detail,
+            )
+
+            # 22. Isolated uninstall.sh active routed-app guard & post-OFF race regression (both modes)
+            u2_nft_before = _file_sig(Path("/etc/nftables.conf"))
+            u2_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
+            u2_master_before = _file_sig(Path("/usr/local/bin/vpn-master"))
+            u2_state_before = _file_sig(Path("/var/lib/vpnd/pre-install-state"))
+            u2_ns = f"vpnd-uninst-app-{uuid.uuid4().hex[:8]}"
+            created_u2_ns = False
+            u2_res_json = work_dir / f"uninst-app-res-{uuid.uuid4().hex[:8]}.json"
+            u2_all_ok = False
+            u2_detail = "uninitialized"
+            try:
+                run(["ip", "netns", "add", u2_ns], check=True)
+                created_u2_ns = True
+                run(["ip", "-n", u2_ns, "link", "set", "lo", "up"], check=True)
+
+                u2_iso_script = r"""
+import json, os, shutil, subprocess, sys, uuid
+from pathlib import Path
+
+out_p, wdir, uninst_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+ovl = wdir / f'u2-ovl-{uuid.uuid4().hex[:8]}'
+ovl.mkdir(mode=0o755)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
+for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'fake_bin', 'saved'):
+    (ovl / sub).mkdir(mode=0o755)
+
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
+for mp in ('/run/vpnd', '/run/netns', '/var/lib/vpnd'):
+    Path(mp).mkdir(parents=True, exist_ok=True)
+    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', mp], check=True)
+
+repo_dir = uninst_path.parent
+src_master = (repo_dir / 'bin' / 'vpn-master') if (repo_dir / 'bin' / 'vpn-master').is_file() else Path('/usr/local/bin/vpn-master')
+src_vpnd = (repo_dir / 'lib' / 'vpnd.py') if (repo_dir / 'lib' / 'vpnd.py').is_file() else Path('/usr/local/lib/vpnd/vpnd.py')
+shutil.copy2(src_master, ovl / 'saved' / 'vpn-master')
+shutil.copy2(src_vpnd, ovl / 'saved' / 'vpnd.py')
+
+sc_state_file = ovl / 'sc_state.json'
+fake_sc = ovl / 'fake_bin' / 'systemctl'
+fake_sc.write_text(
+    '#!/usr/bin/env python3\n'
+    'import json, os, sys\n'
+    'from pathlib import Path\n'
+    'st_path = Path(os.environ["VPND_FAKE_SC_STATE"])\n'
+    'st = json.loads(st_path.read_text(encoding="utf-8"))\n'
+    'args = sys.argv[1:]\n'
+    'quiet = "--quiet" in args\n'
+    'now_flag = "--now" in args\n'
+    'pos = []\n'
+    'i = 0\n'
+    'while i < len(args):\n'
+    '    a = args[i]\n'
+    '    if a in ("-p", "--property", "--type", "--state"):\n'
+    '        i += 2\n'
+    '        continue\n'
+    '    if a.startswith("-"):\n'
+    '        i += 1\n'
+    '        continue\n'
+    '    pos.append(a)\n'
+    '    i += 1\n'
+    'cmd = pos[0] if pos else ""\n'
+    'rest = pos[1:]\n'
+    'def save():\n'
+    '    st_path.write_text(json.dumps(st), encoding="utf-8")\n'
+    'if cmd == "list-units":\n'
+    '    st["events"].append("list-units")\n'
+    '    save()\n'
+    '    for u in st.get("active_routed", []):\n'
+    '        print(f"{u} loaded active running vpnd test unit")\n'
+    '    sys.exit(0)\n'
+    'if cmd == "is-active":\n'
+    '    unit = rest[0] if rest else ""\n'
+    '    act = bool(st.get("vpnd_active")) if unit == "vpnd.service" else False\n'
+    '    if not quiet:\n'
+    '        print("active" if act else "inactive")\n'
+    '    sys.exit(0 if act else 3)\n'
+    'if cmd == "is-enabled":\n'
+    '    print("disabled")\n'
+    '    sys.exit(1)\n'
+    'if cmd == "stop":\n'
+    '    for u in rest:\n'
+    '        st["events"].append(f"stop:{u}")\n'
+    '        if u == "vpnd.service":\n'
+    '            st["vpnd_active"] = False\n'
+    '            late = st.get("inject_late_on_vpnd_stop")\n'
+    '            if late:\n'
+    '                if late not in st["active_routed"]:\n'
+    '                    st["active_routed"].append(late)\n'
+    '                st["inject_late_on_vpnd_stop"] = ""\n'
+    '        elif u in st.get("active_routed", []):\n'
+    '            st["active_routed"] = [x for x in st["active_routed"] if x != u]\n'
+    '    save()\n'
+    '    sys.exit(0)\n'
+    'if cmd == "disable":\n'
+    '    if now_flag and "vpnd.service" in rest:\n'
+    '        st["vpnd_active"] = False\n'
+    '        save()\n'
+    '    sys.exit(0)\n'
+    'sys.exit(0)\n',
+    encoding='utf-8',
+)
+os.chmod(fake_sc, 0o755)
+
+env = dict(os.environ)
+env['PATH'] = f"{ovl / 'fake_bin'}:/usr/local/bin:/usr/bin:/bin"
+env['VPND_FAKE_SC_STATE'] = str(sc_state_file)
+
+master_bin = Path('/usr/local/bin/vpn-master')
+state_file = Path('/var/lib/vpnd/pre-install-state')
+
+def reset_sandbox(active_routed, vpnd_active=True, inject_late="", with_state=True, load_table=True):
+    Path('/usr/local/bin').mkdir(parents=True, exist_ok=True)
+    Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ovl / 'saved' / 'vpn-master', master_bin)
+    os.chmod(master_bin, 0o755)
+    shutil.copy2(ovl / 'saved' / 'vpnd.py', '/usr/local/lib/vpnd/vpnd.py')
+    os.chmod('/usr/local/lib/vpnd/vpnd.py', 0o755)
+    sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
+    sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    os.chmod(sync_stub, 0o755)
+    sync_desk = Path('/usr/local/bin/vpn-sync-desktop')
+    sync_desk.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    os.chmod(sync_desk, 0o755)
+
+    run_dir = Path('/run/vpnd')
+    if run_dir.exists():
+        for child in run_dir.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    else:
+        run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o755)
+
+    bak_dir = Path('/var/lib/vpnd/backups')
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    tray_links = bak_dir / 'tray-links.json'
+    tray_links.write_text('[]\n', encoding='utf-8')
+    if with_state:
+        state_file.write_text(
+            'NFT_WAS_ENABLED="disabled"\n'
+            'NFT_WAS_ACTIVE="inactive"\n'
+            'NFT_CONF_EXISTED="no"\n'
+            'NFT_CONF_BACKUP=""\n'
+            'NFT_DROPIN_EXISTED="no"\n'
+            'NFT_DROPIN_BACKUP=""\n'
+            'TRAY_UNIT_EXISTED="no"\n'
+            'TRAY_UNIT_BACKUP=""\n'
+            f'TRAY_LINKS_BACKUP="{tray_links}"\n',
+            encoding='utf-8',
+        )
+    else:
+        state_file.unlink(missing_ok=True)
+
+    subprocess.run(['nft', 'delete', 'table', 'inet', 'app_gate'], capture_output=True, check=False)
+    if load_table:
+        subprocess.run(
+            ['nft', '-f', '-'],
+            input='table inet app_gate { chain output { type filter hook output priority 0; policy accept; } }\n',
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+
+    sc_state_file.write_text(json.dumps({
+        'vpnd_active': vpnd_active,
+        'active_routed': list(active_routed),
+        'inject_late_on_vpnd_stop': inject_late,
+        'events': [],
+    }), encoding='utf-8')
+
+def read_sc_state():
+    return json.loads(sc_state_file.read_text(encoding='utf-8'))
+
+def app_gate_loaded():
+    out = subprocess.run(['nft', 'list', 'tables'], text=True, capture_output=True, check=True).stdout
+    return 'table inet app_gate' in out
+
+# Case A: Initial active routed unit + default mode (no --stop-apps) -> abort before vpn-master off & preserve everything
+reset_sandbox(active_routed=['vpnd-vpn-wg0-app-11111111.service'])
+ra = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+sa = read_sc_state()
+case_a_ok = (
+    ra.returncode != 0
+    and 'vpnd-vpn-wg0-app-11111111.service' in ra.stderr
+    and 'stop:vpnd-vpn-wg0-app-11111111.service' not in sa['events']
+    and 'stop:vpnd.service' not in sa['events']
+    and sa['vpnd_active'] is True
+    and app_gate_loaded()
+    and master_bin.exists()
+    and state_file.exists()
+)
+
+# Case B: Initial active routed unit + --stop-apps -> stop app before vpnd.service, re-check after OFF, uninstall cleanly
+reset_sandbox(active_routed=['vpnd-vpn-wg0-app-11111111.service'])
+rb = subprocess.run(['bash', str(uninst_path), '--stop-apps'], text=True, capture_output=True, env=env)
+sb = read_sc_state()
+ev_b = sb['events']
+b_order_ok = (
+    'stop:vpnd-vpn-wg0-app-11111111.service' in ev_b
+    and 'stop:vpnd.service' in ev_b
+    and ev_b.index('stop:vpnd-vpn-wg0-app-11111111.service') < ev_b.index('stop:vpnd.service')
+    and 'list-units' in ev_b[ev_b.index('stop:vpnd.service') + 1:]
+)
+case_b_ok = (
+    rb.returncode == 0
+    and b_order_ok
+    and sb['active_routed'] == []
+    and not app_gate_loaded()
+    and not master_bin.exists()
+    and not state_file.exists()
+    and not Path('/run/vpnd').exists()
+)
+
+# Case C: Late-arriving unit spawned during vpn-master off + default mode -> abort & preserve controller/recovery files
+reset_sandbox(active_routed=[], inject_late='vpnd-direct-late-22222222.service')
+rc = subprocess.run(['bash', str(uninst_path)], text=True, capture_output=True, env=env)
+sc = read_sc_state()
+ev_c = sc['events']
+case_c_ok = (
+    rc.returncode != 0
+    and 'vpnd-direct-late-22222222.service' in rc.stderr
+    and 'after disabling vpnd' in rc.stderr
+    and 'stop:vpnd.service' in ev_c
+    and 'list-units' in ev_c[ev_c.index('stop:vpnd.service') + 1:]
+    and 'stop:vpnd-direct-late-22222222.service' not in ev_c
+    and sc['active_routed'] == ['vpnd-direct-late-22222222.service']
+    and master_bin.exists()
+    and state_file.exists()
+    and Path('/run/vpnd').exists()
+)
+
+# Case D: Late-arriving unit spawned during vpn-master off + --stop-apps -> stop late unit, verify inactive, uninstall cleanly
+reset_sandbox(active_routed=[], inject_late='vpnd-offline-late-33333333.service')
+rd = subprocess.run(['bash', str(uninst_path), '--stop-apps'], text=True, capture_output=True, env=env)
+sd = read_sc_state()
+ev_d = sd['events']
+d_order_ok = (
+    'stop:vpnd.service' in ev_d
+    and 'stop:vpnd-offline-late-33333333.service' in ev_d
+    and ev_d.index('stop:vpnd.service') < ev_d.index('stop:vpnd-offline-late-33333333.service')
+    and 'list-units' in ev_d[ev_d.index('stop:vpnd.service') + 1 : ev_d.index('stop:vpnd-offline-late-33333333.service')]
+    and 'list-units' in ev_d[ev_d.index('stop:vpnd-offline-late-33333333.service') + 1:]
+)
+case_d_ok = (
+    rd.returncode == 0
+    and d_order_ok
+    and sd['active_routed'] == []
+    and not app_gate_loaded()
+    and not master_bin.exists()
+    and not state_file.exists()
+    and not Path('/run/vpnd').exists()
+)
+
+# Case E: Missing pre-install-state + active routed unit + --stop-apps -> legacy guard aborts without stopping app
+reset_sandbox(active_routed=['vpnd-vpn-wg0-leg-44444444.service'], with_state=False)
+re_res = subprocess.run(['bash', str(uninst_path), '--stop-apps'], text=True, capture_output=True, env=env)
+se = read_sc_state()
+case_e_ok = (
+    re_res.returncode != 0
+    and 'stop:vpnd-vpn-wg0-leg-44444444.service' not in se['events']
+    and 'stop:vpnd.service' not in se['events']
+    and master_bin.exists()
+)
+
+out_p.write_text(json.dumps({
+    'case_a_ok': case_a_ok,
+    'case_b_ok': case_b_ok,
+    'case_c_ok': case_c_ok,
+    'case_d_ok': case_d_ok,
+    'case_e_ok': case_e_ok,
+    'err_b': rb.stderr.strip(),
+    'err_d': rd.stderr.strip(),
+}), encoding='utf-8')
+"""
+                u2_run = run([
+                    "ip", "netns", "exec", u2_ns,
+                    "/usr/bin/unshare", "--mount", "--propagation", "private",
+                    "/usr/bin/python3", "-c", u2_iso_script, str(u2_res_json), str(work_dir), str(uninstall_sh),
+                ])
+            finally:
+                if created_u2_ns:
+                    run(["ip", "netns", "del", u2_ns])
+
+            u2_host_untouched = all([
+                _file_sig(Path("/etc/nftables.conf")) == u2_nft_before,
+                _file_sig(Path("/run/vpnd/disabled-nics.json")) == u2_nic_before,
+                _file_sig(Path("/usr/local/bin/vpn-master")) == u2_master_before,
+                _file_sig(Path("/var/lib/vpnd/pre-install-state")) == u2_state_before,
+            ])
+            if u2_run.returncode == 0 and u2_res_json.exists():
+                u2r = json.loads(u2_res_json.read_text())
+                u2_all_ok = all([
+                    u2r.get("case_a_ok"),
+                    u2r.get("case_b_ok"),
+                    u2r.get("case_c_ok"),
+                    u2r.get("case_d_ok"),
+                    u2r.get("case_e_ok"),
+                    u2_host_untouched,
+                ])
+                u2_detail = (
+                    f"default_abort={u2r.get('case_a_ok')}, stop_apps_clean={u2r.get('case_b_ok')}, "
+                    f"late_race_abort={u2r.get('case_c_ok')}, late_race_stop_apps={u2r.get('case_d_ok')}, "
+                    f"legacy_abort={u2r.get('case_e_ok')}, host_untouched={u2_host_untouched}"
+                    + (f", err_b={u2r.get('err_b')}" if u2r.get("err_b") else "")
+                    + (f", err_d={u2r.get('err_d')}" if u2r.get("err_d") else "")
+                )
+            else:
+                u2_detail = f"rc={u2_run.returncode} err={u2_run.stderr.strip()}"
+
+            ok_all &= report(
+                "22. Isolated uninstall.sh active routed-app guard & post-OFF race regression",
+                u2_all_ok,
+                u2_detail,
             )
 
     finally:
