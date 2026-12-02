@@ -2174,14 +2174,17 @@ out_p, wdir, uninst_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3
 ovl = wdir / f'u-ovl-{uuid.uuid4().hex[:8]}'
 ovl.mkdir(mode=0o755)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
-for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'fake_bin'):
+for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'run_up', 'run_work', 'fake_bin'):
     (ovl / sub).mkdir(mode=0o755)
 
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
-for mp in ('/run/vpnd', '/run/netns', '/var/lib/vpnd'):
-    Path(mp).mkdir(parents=True, exist_ok=True)
-    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', mp], check=True)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)
+shutil.rmtree('/run/vpnd', ignore_errors=True)
+Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
+os.chmod('/run/vpnd', 0o755)
+Path('/var/lib/vpnd').mkdir(parents=True, exist_ok=True)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
 
 repo_dir = uninst_path.parent
 if (repo_dir / 'bin' / 'vpn-master').is_file():
@@ -2374,14 +2377,17 @@ out_p, wdir, uninst_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3
 ovl = wdir / f'u2-ovl-{uuid.uuid4().hex[:8]}'
 ovl.mkdir(mode=0o755)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
-for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'fake_bin', 'saved'):
+for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'run_up', 'run_work', 'fake_bin', 'saved'):
     (ovl / sub).mkdir(mode=0o755)
 
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
-for mp in ('/run/vpnd', '/run/netns', '/var/lib/vpnd'):
-    Path(mp).mkdir(parents=True, exist_ok=True)
-    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', mp], check=True)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)
+shutil.rmtree('/run/vpnd', ignore_errors=True)
+Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
+os.chmod('/run/vpnd', 0o755)
+Path('/var/lib/vpnd').mkdir(parents=True, exist_ok=True)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
 
 repo_dir = uninst_path.parent
 src_master = (repo_dir / 'bin' / 'vpn-master') if (repo_dir / 'bin' / 'vpn-master').is_file() else Path('/usr/local/bin/vpn-master')
@@ -2477,14 +2483,8 @@ def reset_sandbox(active_routed, vpnd_active=True, inject_late="", with_state=Tr
     os.chmod(sync_desk, 0o755)
 
     run_dir = Path('/run/vpnd')
-    if run_dir.exists():
-        for child in run_dir.iterdir():
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-    else:
-        run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o755)
 
     bak_dir = Path('/var/lib/vpnd/backups')
@@ -2511,7 +2511,7 @@ def reset_sandbox(active_routed, vpnd_active=True, inject_late="", with_state=Tr
     if load_table:
         subprocess.run(
             ['nft', '-f', '-'],
-            input='table inet app_gate { chain output { type filter hook output priority 0; policy accept; } }\n',
+            input='table inet app_gate {\n    chain output {\n        type filter hook output priority 0; policy accept;\n    }\n}\n',
             text=True,
             capture_output=True,
             check=True,
@@ -2677,32 +2677,30 @@ out_p.write_text(json.dumps({
                 nm_conf_host = Path("/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf")
                 u3_nm_before = ("symlink", os.readlink(nm_conf_host)) if nm_conf_host.is_symlink() else ("file", _file_sig(nm_conf_host))
                 u3_state_before = _file_sig(Path("/var/lib/vpnd/pre-install-state"))
-                u3_ns = f"vpnd-nmtest-{uuid.uuid4().hex[:8]}"
-                created_u3_ns = False
                 u3_res_json = work_dir / f"nm-res-{uuid.uuid4().hex[:8]}.json"
                 u3_all_ok = False
                 u3_detail = "uninitialized"
-                try:
-                    run(["ip", "netns", "add", u3_ns], check=True)
-                    created_u3_ns = True
-                    run(["ip", "-n", u3_ns, "link", "set", "lo", "up"], check=True)
 
-                    u3_iso_script = r"""
+                u3_iso_script = r"""
 import json, os, shutil, subprocess, sys, uuid
 from pathlib import Path
 
 out_p, wdir, uninst_path, inst_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 ovl = wdir / f'u3-ovl-{uuid.uuid4().hex[:8]}'
 ovl.mkdir(mode=0o755)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
-for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'fake_bin'):
+for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'run_up', 'run_work', 'fake_bin'):
     (ovl / sub).mkdir(mode=0o755)
 
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
-for mp in ('/run/vpnd', '/run/netns', '/var/lib/vpnd'):
-    Path(mp).mkdir(parents=True, exist_ok=True)
-    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', mp], check=True)
+subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)
+shutil.rmtree('/run/vpnd', ignore_errors=True)
+Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
+os.chmod('/run/vpnd', 0o755)
+Path('/var/lib/vpnd').mkdir(parents=True, exist_ok=True)
+subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
 
 # Copy repo into tmpfs and stub vpn-sync-all-users + vpn-master so install.sh --activate never touches /home or live vpnd.sock
 sandbox_repo = ovl / 'repo'
@@ -2817,7 +2815,9 @@ def prep_uninstall_state(nm_managed='yes', nm_existed='no', nm_backup='', includ
         sp = Path('/usr/local/bin') / stub
         sp.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
         os.chmod(sp, 0o755)
+    shutil.rmtree('/run/vpnd', ignore_errors=True)
     Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
+    os.chmod('/run/vpnd', 0o755)
 
 # 1. Newly created NM file removed on uninstall + nmcli reload called when NM active
 nm_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -2937,15 +2937,11 @@ out_p.write_text(json.dumps({
     'err9': (r9a.stderr + r9b.stderr + r9c.stderr).strip(),
 }), encoding='utf-8')
 """
-                    u3_run = run([
-                        "ip", "netns", "exec", u3_ns,
-                        "/usr/bin/unshare", "--mount", "--propagation", "private",
-                        "/usr/bin/python3", "-c", u3_iso_script,
-                        str(u3_res_json), str(work_dir), str(uninstall_sh), str(install_sh),
-                    ])
-                finally:
-                    if created_u3_ns:
-                        run(["ip", "netns", "del", u3_ns])
+                u3_run = run([
+                    "/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
+                    "/usr/bin/python3", "-c", u3_iso_script,
+                    str(u3_res_json), str(work_dir), str(uninstall_sh), str(install_sh),
+                ])
 
                 u3_nm_after = ("symlink", os.readlink(nm_conf_host)) if nm_conf_host.is_symlink() else ("file", _file_sig(nm_conf_host))
                 u3_host_untouched = (
