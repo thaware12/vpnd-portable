@@ -1,0 +1,19 @@
+[package]
+name = "vpnd-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["femtovg", "skia"]
+femtovg = ["slint/renderer-winit-femtovg"]
+skia = ["slint/renderer-winit-skia"]
+
+[dependencies]
+vpnd-core = { path = "../vpnd-core" }
+slint = { version = "1.19.1", default-features = false, features = ["compat-1-18", "std", "backend-winit", "unstable-winit-030"] }
+rfd = { version = "0.17.0", default-features = false, features = ["xdg-portal"] }
+
+[build-dependencies]
+slint-build = "1.19.1"

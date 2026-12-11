@@ -1,0 +1,245 @@
+import { Theme } from "theme.slint";
+
+export component TrafficLights inherits HorizontalLayout {
+    in property <bool> window-maximized: false;
+    callback close-clicked();
+    callback minimize-clicked();
+    callback maximize-clicked();
+
+    spacing: 8px;
+    alignment: start;
+
+    // Close (Red)
+    close-btn := Rectangle {
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: close-ta.has-hover ? #FF6B63 : #FF5F57;
+        border-width: 0.5px;
+        border-color: #00000033;
+
+        Text {
+            text: close-ta.has-hover ? "×" : "";
+            color: #4D0000;
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        close-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.close-clicked(); }
+        }
+    }
+
+    // Minimize (Yellow)
+    min-btn := Rectangle {
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: min-ta.has-hover ? #FFC84A : #FEBC2E;
+        border-width: 0.5px;
+        border-color: #00000033;
+
+        Text {
+            text: min-ta.has-hover ? "−" : "";
+            color: #6B4700;
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        min-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.minimize-clicked(); }
+        }
+    }
+
+    // Zoom / Maximize (Green)
+    max-btn := Rectangle {
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: max-ta.has-hover ? #3DD754 : #28C840;
+        border-width: 0.5px;
+        border-color: #00000033;
+
+        Text {
+            text: max-ta.has-hover ? (root.window-maximized ? "↙" : "+") : "";
+            color: #004D0F;
+            font-size: 9px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        max-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.maximize-clicked(); }
+        }
+    }
+}
+
+export component SidebarNavItem inherits Rectangle {
+    in property <string> title;
+    in property <string> badge: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.compact-density ? 30px : 34px;
+    border-radius: 8px;
+    background: root.active
+        ? Theme.accent.with-alpha(0.22)
+        : (ta.has-hover ? Theme.card-hover-bg : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.accent.with-alpha(0.45);
+
+    animate background { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.base-font-size;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        if root.badge != "" : Rectangle {
+            height: 18px;
+            min-width: 24px;
+            border-radius: 9px;
+            background: Theme.accent.with-alpha(0.2);
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: root.badge;
+                    color: Theme.accent-hover;
+                    font-size: 10px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component GlassCard inherits Rectangle {
+    in property <bool> use-blur: false;
+    border-radius: Theme.card-radius-px;
+    background: Theme.card-bg;
+    border-width: Theme.border-width-px;
+    border-color: Theme.border-subtle;
+    backdrop-blur: root.use-blur ? Theme.backdrop-blur-px : 0px;
+    clip: true;
+}
+
+export component MacButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: Theme.compact-density ? 28px : 32px;
+    border-radius: 7px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.primary
+        ? (ta.pressed ? Theme.accent : (ta.has-hover ? Theme.accent-hover : Theme.accent))
+        : (ta.pressed ? Theme.card-bg : (ta.has-hover ? Theme.card-hover-bg : Theme.card-bg));
+    border-width: root.primary ? 0px : Theme.border-width-px;
+    border-color: Theme.border-subtle;
+
+    animate background { duration: 100ms; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.label;
+            color: root.primary ? #FFFFFF : Theme.text-primary;
+            font-size: Theme.base-font-size - 0.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <color> dot-color: Theme.status-ok;
+
+    height: 24px;
+    border-radius: 12px;
+    background: root.dot-color.with-alpha(0.14);
+    border-width: 1px;
+    border-color: root.dot-color.with-alpha(0.35);
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: root.dot-color;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.text-primary;
+            font-size: Theme.base-font-size - 1.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component KeyValueRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> monospace: false;
+    in property <color> value-color: Theme.text-primary;
+
+    spacing: 12px;
+    min-height: Theme.compact-density ? 20px : 24px;
+
+    Text {
+        width: 155px;
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: Theme.base-font-size - 0.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-size: Theme.base-font-size - 0.5px;
+        font-family: root.monospace ? "monospace" : "";
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+    }
+}

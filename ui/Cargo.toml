@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+    "vpnd-core",
+    "vpnd-manager",
+    "vpnd-tray-proto",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

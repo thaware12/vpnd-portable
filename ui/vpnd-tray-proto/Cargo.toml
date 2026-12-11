@@ -1,0 +1,10 @@
+[package]
+name = "vpnd-tray-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+vpnd-core = { path = "../vpnd-core" }
+ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }

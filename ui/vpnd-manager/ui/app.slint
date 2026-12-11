@@ -1,0 +1,736 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    GlassCard,
+    KeyValueRow,
+    MacButton,
+    SidebarNavItem,
+    StatusPill,
+    TrafficLights,
+} from "components.slint";
+
+export struct FallbackEntry {
+    name: string,
+    is-dir: bool,
+    path: string,
+}
+
+export { Theme }
+
+export component AppWindow inherits Window {
+    title: "vpnd Manager (Phase 2 Prototype)";
+    no-frame: !Theme.ssd-mode;
+    background: transparent;
+    preferred-width: 980px;
+    preferred-height: 660px;
+    min-width: 780px;
+    min-height: 540px;
+
+    // Navigation & window state
+    in-out property <int> active-tab: 0;
+    in-out property <bool> window-maximized: false;
+
+    // Live vpnd.sock status telemetry
+    in-out property <bool> daemon-online: false;
+    in-out property <string> daemon-status-text: "Connecting to /run/vpnd/vpnd.sock…";
+    in-out property <string> global-route-text: "-";
+    in-out property <string> firewall-text: "-";
+    in-out property <string> profiles-count-text: "0";
+
+    // Theme Lab state
+    in-out property <string> theme-status-text: "Loaded built-in macOS Sequoia Dark preset.";
+    in-out property <bool> theme-status-ok: true;
+    in-out property <string> theme-metrics-text: "";
+
+    // WireGuard .conf safe preview state (never contains PrivateKey)
+    in-out property <bool> preview-loaded: false;
+    in-out property <string> preview-error: "";
+    in-out property <string> preview-file-path: "";
+    in-out property <string> preview-suggested-name: "-";
+    in-out property <string> preview-collision-note: "";
+    in-out property <string> preview-pubkey: "-";
+    in-out property <string> preview-addresses: "-";
+    in-out property <string> preview-dns: "-";
+    in-out property <string> preview-mtu: "-";
+    in-out property <string> preview-listen-port: "-";
+    in-out property <string> preview-endpoints: "-";
+    in-out property <string> preview-peers-summary: "-";
+    in-out property <string> preview-stripped: "None";
+    in-out property <string> preview-warnings: "None";
+    in-out property <string> preview-private-key-badge: "Pending";
+    in-out property <string> preview-psk-badge: "None";
+
+    // Pure-Slint fallback file modal state (for minimal WMs without portal/zenity)
+    in-out property <bool> fallback-visible: false;
+    in-out property <bool> fallback-save-mode: false;
+    in-out property <string> fallback-title: "Select File";
+    in-out property <string> fallback-current-dir: "";
+    in-out property <string> fallback-path-input: "";
+    in-out property <string> fallback-error: "";
+    in-out property <[FallbackEntry]> fallback-entries: [];
+
+    // Window & action callbacks
+    callback close-window();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback refresh-daemon();
+
+    callback import-theme-portal();
+    callback export-theme-portal();
+    callback import-theme-fallback();
+    callback export-theme-fallback();
+
+    callback pick-conf-portal();
+    callback pick-conf-fallback();
+
+    callback fallback-up();
+    callback fallback-entry-clicked(string, bool);
+    callback fallback-confirm(string);
+    callback fallback-cancel();
+
+    shell := Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
+        background: Theme.window-bg;
+        border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        HorizontalLayout {
+            // Frosted Sidebar
+            sidebar := Rectangle {
+                width: 232px;
+                background: Theme.sidebar-bg;
+                border-width: 0px;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    // macOS CSD titlebar region in sidebar: drag only on empty gap
+                    if !Theme.ssd-mode : Rectangle {
+                        height: 28px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                TrafficLights {
+                                    window-maximized: root.window-maximized;
+                                    close-clicked => { root.close-window(); }
+                                    minimize-clicked => { root.minimize-window(); }
+                                    maximize-clicked => { root.toggle-maximize-window(); }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 28px;
+
+                                WindowMoveArea {
+                                    enabled: !Theme.ssd-mode;
+                                }
+                            }
+
+                            Text {
+                                text: "vpnd v3";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        padding-top: Theme.ssd-mode ? 4px : 2px;
+                        Text {
+                            text: "VPND MANAGER";
+                            color: Theme.text-muted;
+                            font-size: 10.5px;
+                            font-weight: 700;
+                            letter-spacing: 0.8px;
+                        }
+                        Text {
+                            text: "Phase 2 Prototype";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size + 2px;
+                            font-weight: 700;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    SidebarNavItem {
+                        title: "Blur & Theme Lab";
+                        badge: Theme.appearance-mode;
+                        active: root.active-tab == 0;
+                        clicked => { root.active-tab = 0; }
+                    }
+
+                    SidebarNavItem {
+                        title: "Safe .conf Preview";
+                        badge: root.preview-loaded ? "OK" : "";
+                        active: root.active-tab == 1;
+                        clicked => { root.active-tab = 1; }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // Live daemon readout card in sidebar footer
+                    GlassCard {
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            StatusPill {
+                                text: root.daemon-online ? "Daemon Active" : "Daemon Offline";
+                                dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
+                            }
+
+                            Text {
+                                text: "Global: " + root.global-route-text;
+                                color: Theme.text-secondary;
+                                font-size: Theme.base-font-size - 1.5px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "Backend: " + Theme.active-backend;
+                                color: Theme.text-muted;
+                                font-size: Theme.base-font-size - 2px;
+                                font-family: "monospace";
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // Right hairline divider
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    height: 100%;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // Main Content Column
+            VerticalLayout {
+                horizontal-stretch: 1;
+
+                // Top toolbar: drag restricted strictly to empty middle spacer
+                toolbar := Rectangle {
+                    height: 52px;
+                    background: transparent;
+
+                    HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        spacing: 10px;
+
+                        Text {
+                            text: root.active-tab == 0
+                                ? "Compositor Translucency, Backdrop Blur & Theme Config"
+                                : "Portal File Picker & Safe WireGuard .conf Preview";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size + 1.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 24px;
+                            height: 52px;
+
+                            WindowMoveArea {
+                                enabled: !Theme.ssd-mode;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            StatusPill {
+                                text: Theme.ssd-mode ? "SSD" : "CSD";
+                                dot-color: Theme.accent;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            MacButton {
+                                label: "Refresh RPC";
+                                clicked => { root.refresh-daemon(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+                }
+
+                // Scrollable body
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        // TAB 0: Blur & Theme Lab (Checks a & b)
+                        if root.active-tab == 0 : VerticalLayout {
+                            spacing: 14px;
+
+                            // In-window Slint 1.19 backdrop-blur showcase + compositor translucency test
+                            GlassCard {
+                                height: 158px;
+
+                                // Vibrant underlayer orbs inside the card to test Slint 1.19 backdrop-blur
+                                Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+                                    background: transparent;
+
+                                    Rectangle {
+                                        x: 24px;
+                                        y: 18px;
+                                        width: 120px;
+                                        height: 120px;
+                                        border-radius: 60px;
+                                        background: Theme.accent.with-alpha(0.65);
+                                    }
+
+                                    Rectangle {
+                                        x: 190px;
+                                        y: -14px;
+                                        width: 140px;
+                                        height: 140px;
+                                        border-radius: 70px;
+                                        background: Theme.status-ok.with-alpha(0.55);
+                                    }
+
+                                    Rectangle {
+                                        x: 370px;
+                                        y: 34px;
+                                        width: 110px;
+                                        height: 110px;
+                                        border-radius: 55px;
+                                        background: Theme.status-warn.with-alpha(0.45);
+                                    }
+                                }
+
+                                // Frosted Slint 1.19 backdrop-blur overlay
+                                Rectangle {
+                                    x: 16px;
+                                    y: 16px;
+                                    width: parent.width - 32px;
+                                    height: parent.height - 32px;
+                                    border-radius: Theme.card-radius-px;
+                                    background: Theme.card-bg;
+                                    backdrop-blur: Theme.backdrop-blur-px;
+                                    border-width: Theme.border-width-px;
+                                    border-color: Theme.border-subtle;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: "macOS Translucent Glass & Backdrop Blur Probe";
+                                                color: Theme.text-primary;
+                                                font-size: Theme.base-font-size + 1px;
+                                                font-weight: 700;
+                                            }
+                                            StatusPill {
+                                                text: Theme.active-backend;
+                                                dot-color: Theme.accent;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Outer window translucency exposes shoji_wm backdrop blur; this inner panel exercises Slint 1.19 backdrop-blur over live vector orbs.";
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.base-font-size - 0.5px;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: root.theme-metrics-text;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.base-font-size - 1.5px;
+                                            font-family: "monospace";
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Live vpnd.sock RPC Card
+                            GlassCard {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Live Backend Readout (/run/vpnd/vpnd.sock)";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.base-font-size + 0.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    KeyValueRow {
+                                        label: "Daemon Status";
+                                        value: root.daemon-status-text;
+                                        value-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
+                                    }
+                                    KeyValueRow {
+                                        label: "Effective Global";
+                                        value: root.global-route-text;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Firewall Integrity";
+                                        value: root.firewall-text;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Loaded Profiles";
+                                        value: root.profiles-count-text;
+                                        monospace: true;
+                                    }
+                                }
+                            }
+
+                            // Appearance Controls (STRICTLY Import / Export Theme Config only — no editor)
+                            GlassCard {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "Appearance (theme.toml Import / Export)";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.base-font-size + 0.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        StatusPill {
+                                            text: Theme.theme-name;
+                                            dot-color: root.theme-status-ok ? Theme.status-ok : Theme.status-warn;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Strict validated theme.toml schema (clamped opacity/blur/radii, zero executable code, no built-in text/JSON editor). Switches immediately at runtime.";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+
+                                        MacButton {
+                                            label: "Import Theme Config";
+                                            primary: true;
+                                            clicked => { root.import-theme-portal(); }
+                                        }
+                                        MacButton {
+                                            label: "Export Theme Config";
+                                            clicked => { root.export-theme-portal(); }
+                                        }
+                                        MacButton {
+                                            label: "Import (Fallback Picker)";
+                                            clicked => { root.import-theme-fallback(); }
+                                        }
+                                        MacButton {
+                                            label: "Export (Fallback Picker)";
+                                            clicked => { root.export-theme-fallback(); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.theme-status-text;
+                                        color: root.theme-status-ok ? Theme.status-ok : Theme.status-err;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // TAB 1: Safe .conf Preview (Check c)
+                        if root.active-tab == 1 : VerticalLayout {
+                            spacing: 14px;
+
+                            GlassCard {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "WireGuard .conf Selection & Validation Preview";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.base-font-size + 0.5px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "Selects a .conf file via XDG portal (rfd) or minimal-WM fallback, then passes --file directly to /usr/local/bin/vpn-admin validate-profile. PrivateKey and PresharedKey never enter GUI memory.";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+
+                                        MacButton {
+                                            label: "Choose .conf via Portal (rfd)";
+                                            primary: true;
+                                            clicked => { root.pick-conf-portal(); }
+                                        }
+                                        MacButton {
+                                            label: "Use Fallback Picker";
+                                            clicked => { root.pick-conf-fallback(); }
+                                        }
+                                    }
+
+                                    if root.preview-file-path != "" : KeyValueRow {
+                                        label: "Selected Path";
+                                        value: root.preview-file-path;
+                                        monospace: true;
+                                    }
+
+                                    if root.preview-error != "" : Text {
+                                        text: "Validation rejected: " + root.preview-error;
+                                        color: Theme.status-err;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if root.preview-loaded : GlassCard {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "Sanitized Profile Metadata";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.base-font-size + 0.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            StatusPill {
+                                                text: root.preview-private-key-badge;
+                                                dot-color: Theme.status-ok;
+                                            }
+                                            StatusPill {
+                                                text: root.preview-psk-badge;
+                                                dot-color: Theme.accent;
+                                            }
+                                        }
+                                    }
+
+                                    KeyValueRow {
+                                        label: "Suggested Name";
+                                        value: root.preview-suggested-name + (root.preview-collision-note != "" ? " (" + root.preview-collision-note + ")" : "");
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Interface PublicKey";
+                                        value: root.preview-pubkey;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Tunnel Addresses";
+                                        value: root.preview-addresses;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Tunnel DNS";
+                                        value: root.preview-dns;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "MTU / ListenPort";
+                                        value: root.preview-mtu + " / " + root.preview-listen-port;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Numeric Endpoints";
+                                        value: root.preview-endpoints;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Peers";
+                                        value: root.preview-peers-summary;
+                                        monospace: true;
+                                    }
+                                    KeyValueRow {
+                                        label: "Stripped Directives";
+                                        value: root.preview-stripped;
+                                        value-color: root.preview-stripped == "None" ? Theme.text-secondary : Theme.status-warn;
+                                    }
+                                    KeyValueRow {
+                                        label: "Warnings";
+                                        value: root.preview-warnings;
+                                        value-color: root.preview-warnings == "None" ? Theme.text-secondary : Theme.status-warn;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pure-Slint Fallback File Picker Modal (works on minimal WMs without portal/zenity)
+        if root.fallback-visible : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000077;
+            backdrop-blur: Theme.backdrop-blur-px;
+
+            TouchArea { }
+
+            GlassCard {
+                width: min(640px, parent.width - 48px);
+                height: min(460px, parent.height - 48px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                use-blur: true;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.fallback-title + " (Minimal-WM Fallback)";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size + 1px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        MacButton {
+                            label: "Up (..)";
+                            clicked => { root.fallback-up(); }
+                        }
+                    }
+
+                    Text {
+                        text: "Dir: " + root.fallback-current-dir;
+                        color: Theme.text-muted;
+                        font-size: Theme.base-font-size - 1.5px;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 8px;
+                        background: Theme.window-bg.with-alpha(0.75);
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 3px;
+
+                                for entry in root.fallback-entries : Rectangle {
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    background: entry-ta.has-hover ? Theme.card-hover-bg : transparent;
+
+                                    entry-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.fallback-entry-clicked(entry.path, entry.is-dir);
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: entry.is-dir ? "[DIR]" : "FILE";
+                                            color: entry.is-dir ? Theme.accent-hover : Theme.text-muted;
+                                            font-size: 10.5px;
+                                            font-family: "monospace";
+                                            width: 42px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: entry.name;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.base-font-size - 0.5px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LineEdit {
+                        text <=> root.fallback-path-input;
+                        placeholder-text: root.fallback-save-mode ? "Enter output file path…" : "Enter or select a file path…";
+                        accepted(txt) => { root.fallback-confirm(txt); }
+                    }
+
+                    if root.fallback-error != "" : Text {
+                        text: root.fallback-error;
+                        color: Theme.status-err;
+                        font-size: Theme.base-font-size - 1px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+
+                        MacButton {
+                            label: "Cancel";
+                            clicked => { root.fallback-cancel(); }
+                        }
+                        MacButton {
+                            label: root.fallback-save-mode ? "Save" : "Open";
+                            primary: true;
+                            clicked => { root.fallback-confirm(root.fallback-path-input); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
