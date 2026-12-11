@@ -106,7 +106,7 @@ pacman -S --needed --noconfirm \
 
 echo "[2/5] Installing vpnd daemon and CLI/GUI tools..."
 install -Dm755 "$SCRIPT_DIR/lib/vpnd.py" /usr/local/lib/vpnd/vpnd.py
-for b in vpn-run vpn-ctl vpn-master vpn-tray vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
+for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-tray vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
   install -Dm755 "$SCRIPT_DIR/bin/$b" "/usr/local/bin/$b"
 done
 
@@ -122,6 +122,7 @@ install -Dm644 "$SCRIPT_DIR/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf"
 
 install -Dm644 "$SCRIPT_DIR/etc/systemd/system/vpnd.service" /etc/systemd/system/vpnd.service
 install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-master.rules" /etc/polkit-1/rules.d/50-vpnd-master.rules
+install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-admin.rules" /etc/polkit-1/rules.d/50-vpnd-admin.rules
 systemctl daemon-reload
 
 FOUND_TERM=0

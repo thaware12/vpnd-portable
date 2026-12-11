@@ -22,7 +22,7 @@ def rpc(payload):
 
 
 if len(sys.argv) < 2:
-    print("Usage: vpn-ctl <status|details|reload|panel|global-on|global-off|set-global ROUTE>")
+    print("Usage: vpn-ctl <status|details|profiles|config|diagnostics|external|reload|panel|global-on|global-off|set-global ROUTE>")
     sys.exit(1)
 
 cmd = sys.argv[1]
@@ -32,6 +32,21 @@ elif cmd == "status":
     print(json.dumps(rpc({"action": "status"}), indent=2))
 elif cmd == "details":
     print(json.dumps(rpc({"action": "details"}), indent=2))
+elif cmd == "profiles":
+    print(json.dumps(rpc({"action": "get_profiles"}), indent=2))
+elif cmd == "config":
+    print(json.dumps(rpc({"action": "get_config"}), indent=2))
+elif cmd == "diagnostics":
+    payload = {"action": "get_diagnostics"}
+    if len(sys.argv) >= 3:
+        try:
+            payload["log_lines"] = int(sys.argv[2])
+        except ValueError:
+            print("Usage: vpn-ctl diagnostics [LOG_LINES]", file=sys.stderr)
+            sys.exit(2)
+    print(json.dumps(rpc(payload), indent=2))
+elif cmd == "external":
+    print(json.dumps(rpc({"action": "get_external"}), indent=2))
 elif cmd == "reload":
     print(json.dumps(rpc({"action": "reload"}), indent=2))
 elif cmd == "global-on":

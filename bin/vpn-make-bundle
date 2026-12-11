@@ -27,6 +27,7 @@ for f in \
   /usr/local/bin/vpn-run \
   /usr/local/bin/vpn-ctl \
   /usr/local/bin/vpn-master \
+  /usr/local/bin/vpn-admin \
   /usr/local/bin/vpn-tray \
   /usr/local/bin/vpn-sync-desktop \
   /usr/local/bin/vpn-sync-all-users \
@@ -34,6 +35,7 @@ for f in \
   /usr/local/bin/vpn-make-bundle \
   /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook \
   /etc/polkit-1/rules.d/50-vpnd-master.rules \
+  /etc/polkit-1/rules.d/50-vpnd-admin.rules \
   /etc/systemd/user/vpn-tray.service \
   "$HOME/.config/systemd/user/vpn-tray.service"
 do

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import grp
 import hashlib
 import ipaddress
@@ -6,8 +7,10 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -20,19 +23,45 @@ from pyroute2 import IPRoute
 CFG_DIR = Path("/etc/vpnd")
 PROFILES_DIR = CFG_DIR / "profiles"
 CFG_FILE = CFG_DIR / "config.json"
+AUTOSTART_FILE = CFG_DIR / "autostart.json"
 STATE_FILE = Path("/var/lib/vpnd/state.json")
 RUN_DIR = Path("/run/vpnd")
 SOCK_PATH = RUN_DIR / "vpnd.sock"
+ADMIN_LOCK_FILE = RUN_DIR / "admin.lock"
+MASTER_STATE_FILE = RUN_DIR / "master-state"
+BYPASS_FILE = RUN_DIR / "bypass"
+NIC_STATE_FILE = RUN_DIR / "disabled-nics.json"
 DNS_BASE = RUN_DIR / "dns"
 MIRROR_BASE = RUN_DIR / "dir-mirror"
 NETNS_META_FILE = RUN_DIR / "netns-meta.json"
 NETNS_ETC = Path("/etc/netns")
+NM_CONN_FILE = Path("/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf")
 FWMARK = "0xca6c"
+
+MAX_WG_CONF_BYTES = 65536
+SEPARATED_LABEL = "Separated · Not routed by vpnd"
+RESERVED_ROUTE_NAMES = frozenset({"global", "direct", "offline"})
+WG_QUICK_STRIPPED_KEYS = frozenset({
+    "fwmark", "table", "preup", "postup", "predown", "postdown", "saveconfig",
+})
+WG_ALLOWED_INTERFACE_KEYS = frozenset({"privatekey", "address", "dns", "mtu", "listenport"})
+WG_ALLOWED_PEER_KEYS = frozenset({"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"})
+SKIP_AUTOSTART_APP_IDS = frozenset({"vpn-picker", "vpn-tray"})
 
 DEFAULT_MULTI_INSTANCE = [
     "kitty", "alacritty", "foot", "wezterm", "konsole", "gnome-terminal",
     "bash", "zsh", "sh", "python3", "sleep", "yazi", "thunar",
 ]
+
+CONFIG_DEFAULTS = {
+    "direct_dns": ["1.1.1.1", "9.9.9.9"],
+    "single_instance_policy": "block",
+    "multi_instance_apps": list(DEFAULT_MULTI_INSTANCE),
+    "allowed_loopback_tcp_ports": [],
+    "allowed_loopback_udp_ports": [],
+    "terminal": "",
+    "emergency_nic_scope": "all_non_loopback",
+}
 
 DEFAULT_STATE = {
     "global_enabled": False,
@@ -124,14 +153,629 @@ def sd_notify(msg: str) -> None:
             pass
 
 
-def run_cmd(cmd, check=True, input_text=None):
+def run_cmd(cmd, check=True, input_text=None, timeout=None):
     return subprocess.run(
         cmd,
         input=input_text,
         text=True,
         capture_output=True,
         check=check,
+        timeout=timeout,
     )
+
+
+def _run_probe(cmd, timeout: float = 2.0):
+    try:
+        return subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+
+
+_SECRET_KV_RE = re.compile(r"(?im)^([ \t]*(?:Private|Preshared)Key[ \t]*=[ \t]*).*$")
+_SECRET_INLINE_RE = re.compile(r"(?i)\b((?:Private|Preshared)Key\s*=\s*)([^\s,;]+)")
+_SHELL_META_RE = re.compile(r"[;&|`$()<>\n\r\0]")
+
+
+def redact_secrets(text: str) -> str:
+    """Redact WireGuard PrivateKey/PresharedKey values from strings and logs."""
+    if not text:
+        return ""
+    out = _SECRET_KV_RE.sub(r"\1[REDACTED]", str(text))
+    return _SECRET_INLINE_RE.sub(r"\1[REDACTED]", out)
+
+
+def validate_profile_name(name: str) -> str:
+    """Validate a WireGuard profile name (1-12 safe chars, non-reserved)."""
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,12}", name):
+        raise ValueError("Profile name must be 1-12 chars [a-zA-Z0-9_-]")
+    if name.lower() in RESERVED_ROUTE_NAMES:
+        raise ValueError(f"Profile name '{name}' is reserved")
+    return name
+
+
+def _is_valid_wg_key(val: str) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if len(s) != 44 or not s.endswith("="):
+        return False
+    try:
+        raw = base64.b64decode(s.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    return len(raw) == 32 and any(b != 0 for b in raw)
+
+
+def _derive_wg_pubkey(private_key: str) -> str | None:
+    if not _is_valid_wg_key(private_key):
+        return None
+    try:
+        res = subprocess.run(
+            ["wg", "pubkey"],
+            input=private_key.strip() + "\n",
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=2.0,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    pub = res.stdout.strip()
+    return pub if _is_valid_wg_key(pub) else None
+
+
+def _parse_wg_endpoint(raw: str) -> tuple[str, int, int, str]:
+    val = (raw or "").strip()
+    if val.startswith("["):
+        if "]:" not in val:
+            raise ValueError(f"Invalid IPv6 Endpoint '{val}' (expected [ipv6]:port)")
+        host, port = val[1:].split("]:", 1)
+    else:
+        if ":" not in val:
+            raise ValueError(f"Invalid Endpoint '{val}' (expected ip:port)")
+        host, port = val.rsplit(":", 1)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(
+            f"Endpoint host must be a numeric IPv4 or [IPv6]:port address, got '{host}'"
+        ) from exc
+    try:
+        port_i = int(port)
+    except ValueError as exc:
+        raise ValueError(f"Invalid Endpoint port '{port}'") from exc
+    if port_i < 1 or port_i > 65535:
+        raise ValueError(f"Endpoint port out of range (1-65535): {port_i}")
+    norm = f"[{ip}]:{port_i}" if ip.version == 6 else f"{ip}:{port_i}"
+    return str(ip), port_i, ip.version, norm
+
+
+def parse_wg_conf_text(
+    name: str,
+    text: str,
+    *,
+    strict: bool = True,
+    derive_pubkey: bool = True,
+    path_label: str = "<input>",
+) -> dict:
+    """Parse and validate a WireGuard .conf payload without exposing PrivateKey/PresharedKey."""
+    validate_profile_name(name)
+    if not isinstance(text, str):
+        raise ValueError("WireGuard config must be text")
+    raw_bytes = text.encode("utf-8")
+    if len(raw_bytes) > MAX_WG_CONF_BYTES:
+        raise ValueError(f"{path_label}: WireGuard config exceeds {MAX_WG_CONF_BYTES} bytes")
+    if "\x00" in text:
+        raise ValueError(f"{path_label}: NUL byte is not allowed in WireGuard config")
+
+    addresses, dns, mtu = [], [], 1280
+    mtu_explicit = False
+    listen_port = None
+    has_private_key = False
+    private_key_val = None
+    any_psk = False
+    endpoints_v4, endpoints_v6 = [], []
+    peers = []
+    sanitized_peers = []
+    cur_peer = {}
+    cur_san_peer = {}
+    wg_lines = []
+    section = None
+    interface_count = 0
+    has_keepalive = False
+    stripped_directives = []
+    seen_iface_keys = set()
+    seen_peer_keys = set()
+    SINGLE_IFACE_KEYS = frozenset({"privatekey", "mtu", "listenport"})
+    SINGLE_PEER_KEYS = frozenset({"publickey", "presharedkey", "endpoint", "persistentkeepalive"})
+
+    def _finalize_peer():
+        if section != "peer":
+            return
+        if not has_keepalive:
+            wg_lines.append("PersistentKeepalive = 25")
+        if strict:
+            if not cur_peer.get("pubkey"):
+                raise ValueError(f"{path_label}: [Peer] missing PublicKey")
+            if not cur_san_peer.get("allowed_ips"):
+                raise ValueError(f"{path_label}: [Peer] missing AllowedIPs")
+            if not cur_peer.get("endpoint"):
+                raise ValueError(f"{path_label}: [Peer] missing numeric Endpoint IP:port")
+        if cur_peer.get("pubkey") and cur_peer.get("endpoint"):
+            peers.append({
+                "pubkey": cur_peer["pubkey"],
+                "endpoint": cur_peer["endpoint"],
+                "allowed_ips": list(cur_san_peer.get("allowed_ips", [])),
+                "persistent_keepalive": cur_san_peer.get("persistent_keepalive"),
+                "has_preshared_key": bool(cur_san_peer.get("has_preshared_key", False)),
+            })
+        sanitized_peers.append(dict(cur_san_peer))
+
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            _finalize_peer()
+            cur_peer = {}
+            cur_san_peer = {}
+            seen_peer_keys = set()
+            sec_raw = line[1:-1].strip()
+            sec_l = sec_raw.lower()
+            if sec_l == "interface":
+                interface_count += 1
+                if strict and interface_count > 1:
+                    raise ValueError(f"{path_label}:{lineno}: duplicate [Interface] section")
+                section = "interface"
+                wg_lines.append("[Interface]")
+                wg_lines.append(f"FwMark = {FWMARK}")
+            elif sec_l == "peer":
+                section = "peer"
+                has_keepalive = False
+                wg_lines.append("[Peer]")
+            else:
+                if strict:
+                    raise ValueError(f"{path_label}:{lineno}: unsupported section '[{sec_raw}]'")
+                section = sec_l
+                wg_lines.append(line)
+            continue
+
+        if section is None:
+            raise ValueError(f"{path_label}:{lineno}: directive outside [Interface] or [Peer]")
+        if "=" not in line:
+            if strict:
+                raise ValueError(f"{path_label}:{lineno}: malformed line (missing '=')")
+            continue
+
+        k, v = [x.strip() for x in line.split("=", 1)]
+        kl = k.lower()
+
+        if kl in WG_QUICK_STRIPPED_KEYS:
+            if k not in stripped_directives:
+                stripped_directives.append(k)
+            continue
+
+        if section == "interface":
+            if strict and kl not in WG_ALLOWED_INTERFACE_KEYS:
+                raise ValueError(f"{path_label}:{lineno}: unsupported [Interface] directive '{k}'")
+            if strict and kl in SINGLE_IFACE_KEYS:
+                if kl in seen_iface_keys:
+                    raise ValueError(f"{path_label}:{lineno}: duplicate [Interface] directive '{k}'")
+                seen_iface_keys.add(kl)
+            if kl == "address":
+                items = [x.strip() for x in v.split(",") if x.strip()]
+                if not items:
+                    raise ValueError(f"{path_label}:{lineno}: empty Interface Address")
+                for item in items:
+                    ipaddress.ip_interface(item)
+                addresses.extend(items)
+                continue
+            if kl == "dns":
+                items = [x.strip() for x in v.split(",") if x.strip()]
+                for item in items:
+                    if strict:
+                        ipaddress.ip_address(item)
+                    else:
+                        try:
+                            ipaddress.ip_address(item)
+                        except ValueError as exc:
+                            raise ValueError(f"{path_label}:{lineno}: invalid DNS IP '{item}'") from exc
+                dns.extend(items)
+                continue
+            if kl == "mtu":
+                try:
+                    mtu = int(v)
+                except ValueError as exc:
+                    raise ValueError(f"{path_label}:{lineno}: invalid MTU '{v}'") from exc
+                if strict and (mtu < 576 or mtu > 9000):
+                    raise ValueError(f"{path_label}:{lineno}: MTU must be 576-9000, got {mtu}")
+                mtu_explicit = True
+                continue
+            if kl == "listenport":
+                try:
+                    lp = int(v)
+                except ValueError as exc:
+                    raise ValueError(f"{path_label}:{lineno}: invalid ListenPort '{v}'") from exc
+                if lp < 1 or lp > 65535:
+                    raise ValueError(f"{path_label}:{lineno}: ListenPort out of range (1-65535): {lp}")
+                listen_port = lp
+                wg_lines.append(f"ListenPort = {lp}")
+                continue
+            if kl == "privatekey":
+                if strict and not _is_valid_wg_key(v):
+                    raise ValueError(f"{path_label}:{lineno}: invalid Interface PrivateKey format")
+                has_private_key = bool(v)
+                private_key_val = v
+                wg_lines.append(f"PrivateKey = {v}")
+                continue
+            wg_lines.append(f"{k} = {v}")
+
+        elif section == "peer":
+            if strict and kl not in WG_ALLOWED_PEER_KEYS:
+                raise ValueError(f"{path_label}:{lineno}: unsupported [Peer] directive '{k}'")
+            if strict and kl in SINGLE_PEER_KEYS:
+                if kl in seen_peer_keys:
+                    raise ValueError(f"{path_label}:{lineno}: duplicate [Peer] directive '{k}'")
+                seen_peer_keys.add(kl)
+            if kl == "publickey":
+                if strict and not _is_valid_wg_key(v):
+                    raise ValueError(f"{path_label}:{lineno}: invalid [Peer] PublicKey format")
+                cur_peer["pubkey"] = v
+                cur_san_peer["public_key"] = v
+                wg_lines.append(f"PublicKey = {v}")
+                continue
+            if kl == "presharedkey":
+                if strict and not _is_valid_wg_key(v):
+                    raise ValueError(f"{path_label}:{lineno}: invalid [Peer] PresharedKey format")
+                any_psk = True
+                cur_san_peer["has_preshared_key"] = True
+                cur_san_peer["_psk"] = v
+                wg_lines.append(f"PresharedKey = {v}")
+                continue
+            if kl == "allowedips":
+                cidrs = [x.strip() for x in v.split(",") if x.strip()]
+                if strict and not cidrs:
+                    raise ValueError(f"{path_label}:{lineno}: empty [Peer] AllowedIPs")
+                for cidr in cidrs:
+                    ipaddress.ip_network(cidr, strict=False)
+                cur_san_peer.setdefault("allowed_ips", []).extend(cidrs)
+                wg_lines.append(f"AllowedIPs = {', '.join(cidrs)}")
+                continue
+            if kl == "endpoint":
+                ip_s, port_i, ver, norm = _parse_wg_endpoint(v)
+                cur_peer["endpoint"] = norm if strict else v
+                cur_san_peer["endpoint"] = norm
+                if ver == 4:
+                    endpoints_v4.append((ip_s, port_i))
+                else:
+                    endpoints_v6.append((ip_s, port_i))
+                wg_lines.append(f"Endpoint = {cur_peer['endpoint']}")
+                continue
+            if kl == "persistentkeepalive":
+                try:
+                    ka = int(v)
+                except ValueError as exc:
+                    raise ValueError(f"{path_label}:{lineno}: invalid PersistentKeepalive '{v}'") from exc
+                if ka < 0 or ka > 65535:
+                    raise ValueError(f"{path_label}:{lineno}: PersistentKeepalive out of range (0-65535)")
+                has_keepalive = True
+                cur_san_peer["persistent_keepalive"] = ka
+                wg_lines.append(f"PersistentKeepalive = {ka}")
+                continue
+            wg_lines.append(f"{k} = {v}")
+
+    _finalize_peer()
+
+    if interface_count != 1:
+        raise ValueError(f"{path_label}: expected exactly one [Interface] section")
+    if strict and not has_private_key:
+        raise ValueError(f"{path_label}: missing Interface PrivateKey")
+    if not addresses:
+        raise ValueError(f"{path_label}: missing Interface Address")
+    if strict and not sanitized_peers:
+        raise ValueError(f"{path_label}: missing [Peer] section")
+    if not endpoints_v4 and not endpoints_v6:
+        raise ValueError(f"{path_label}: missing numeric Endpoint IP:port")
+
+    iface_pubkey = _derive_wg_pubkey(private_key_val) if (private_key_val and derive_pubkey) else None
+    if strict and iface_pubkey is None:
+        raise ValueError(f"{path_label}: PrivateKey failed WireGuard key validation")
+
+    san_lines = [
+        "[Interface]",
+        f"PrivateKey = {private_key_val or ''}",
+        f"Address = {', '.join(addresses)}",
+    ]
+    if dns:
+        san_lines.append(f"DNS = {', '.join(dns)}")
+    if mtu_explicit:
+        san_lines.append(f"MTU = {mtu}")
+    if listen_port is not None:
+        san_lines.append(f"ListenPort = {listen_port}")
+    for sp in sanitized_peers:
+        san_lines.append("")
+        san_lines.append("[Peer]")
+        if sp.get("public_key"):
+            san_lines.append(f"PublicKey = {sp['public_key']}")
+        if sp.get("_psk"):
+            san_lines.append(f"PresharedKey = {sp['_psk']}")
+        if sp.get("allowed_ips"):
+            san_lines.append(f"AllowedIPs = {', '.join(sp['allowed_ips'])}")
+        if sp.get("endpoint"):
+            san_lines.append(f"Endpoint = {sp['endpoint']}")
+        if sp.get("persistent_keepalive") is not None:
+            san_lines.append(f"PersistentKeepalive = {sp['persistent_keepalive']}")
+        sp.pop("_psk", None)
+
+    stripped = "\n".join(wg_lines) + "\n"
+    sanitized_import_text = "\n".join(san_lines) + "\n"
+    eff_dns = dns or ["1.1.1.1"]
+    canonical = json.dumps({
+        "addresses": addresses,
+        "dns": eff_dns,
+        "mtu": mtu,
+        "stripped": stripped,
+    }, sort_keys=True)
+    cfg_hash = hashlib.sha256(canonical.encode()).hexdigest()[:12]
+
+    warnings = []
+    if stripped_directives:
+        warnings.append(
+            f"Stripped unsupported wg-quick directive(s): {', '.join(stripped_directives)}"
+        )
+    if not dns:
+        warnings.append("No DNS specified in [Interface]; vpnd defaults to 1.1.1.1")
+
+    return {
+        "name": name,
+        "path": path_label,
+        "addresses": addresses,
+        "dns": eff_dns,
+        "mtu": mtu,
+        "listen_port": listen_port,
+        "has_private_key": has_private_key,
+        "has_preshared_key": any_psk,
+        "interface_public_key": iface_pubkey,
+        "endpoints_v4": endpoints_v4,
+        "endpoints_v6": endpoints_v6,
+        "peers": peers,
+        "sanitized_peers": sanitized_peers,
+        "stripped": stripped,
+        "sanitized_import_text": sanitized_import_text,
+        "stripped_directives": stripped_directives,
+        "warnings": warnings,
+        "hash": cfg_hash,
+    }
+
+
+def sanitize_profile_meta(
+    prof: dict,
+    *,
+    active_ns: str | None = None,
+    is_global_route: bool = False,
+    tunnel: dict | None = None,
+    file_mode: str | None = None,
+    file_uid_ok: bool | None = None,
+) -> dict:
+    """Return strictly allowlisted profile metadata with PrivateKey/PresharedKey omitted."""
+    peers_source = prof.get("sanitized_peers") or [
+        {
+            "public_key": p.get("pubkey"),
+            "endpoint": p.get("endpoint"),
+            "allowed_ips": p.get("allowed_ips", []),
+            "persistent_keepalive": p.get("persistent_keepalive"),
+            "has_preshared_key": bool(p.get("has_preshared_key", False)),
+        }
+        for p in prof.get("peers", [])
+    ]
+    safe_peers = [
+        {
+            "public_key": p.get("public_key"),
+            "endpoint": p.get("endpoint"),
+            "allowed_ips": list(p.get("allowed_ips", [])),
+            "persistent_keepalive": p.get("persistent_keepalive"),
+            "has_preshared_key": bool(p.get("has_preshared_key", False)),
+        }
+        for p in peers_source
+    ]
+    return {
+        "name": prof["name"],
+        "hash": prof["hash"],
+        "addresses": list(prof.get("addresses", [])),
+        "dns": list(prof.get("dns", [])),
+        "mtu": int(prof.get("mtu", 1280)),
+        "listen_port": prof.get("listen_port"),
+        "has_private_key": bool(prof.get("has_private_key", False)),
+        "interface_public_key": prof.get("interface_public_key"),
+        "has_preshared_key": bool(prof.get("has_preshared_key", False)),
+        "endpoints_v4": [{"ip": ip, "port": int(port)} for ip, port in prof.get("endpoints_v4", [])],
+        "endpoints_v6": [{"ip": ip, "port": int(port)} for ip, port in prof.get("endpoints_v6", [])],
+        "peers": safe_peers,
+        "active_namespace": active_ns,
+        "is_global_route": bool(is_global_route),
+        "tunnel": tunnel,
+        "file_mode": file_mode,
+        "file_uid_ok": file_uid_ok,
+    }
+
+
+def _validate_port_list(raw, field_name: str) -> list[int]:
+    if not isinstance(raw, list):
+        raise ValueError(f"'{field_name}' must be a list of TCP/UDP port integers")
+    if len(raw) > 256:
+        raise ValueError(f"'{field_name}' exceeds maximum of 256 ports")
+    out = set()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"'{field_name}' entries must be integers (1-65535)")
+        if item < 1 or item > 65535:
+            raise ValueError(f"'{field_name}' port out of range (1-65535): {item}")
+        out.add(item)
+    return sorted(out)
+
+
+def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
+    """Validate and normalize structured /etc/vpnd/config.json payload."""
+    if not isinstance(data, dict):
+        raise ValueError("Config payload must be a JSON object")
+    if not allow_unknown:
+        unknown = sorted(set(data.keys()) - set(CONFIG_DEFAULTS.keys()))
+        if unknown:
+            raise ValueError(f"Unknown config key(s): {', '.join(unknown)}")
+
+    merged = {
+        **CONFIG_DEFAULTS,
+        **{k: data[k] for k in CONFIG_DEFAULTS if k in data},
+    }
+
+    raw_dns = merged["direct_dns"]
+    if not isinstance(raw_dns, list) or not raw_dns:
+        raise ValueError("'direct_dns' must be a non-empty list of IP addresses")
+    if len(raw_dns) > 8:
+        raise ValueError("'direct_dns' cannot exceed 8 servers")
+    dns_out = []
+    seen_dns = set()
+    for entry in raw_dns:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("'direct_dns' entries must be non-empty IP strings")
+        s = entry.strip()
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid direct_dns IP '{s}'") from exc
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"Forbidden direct_dns IP '{s}'")
+        norm_ip = str(ip)
+        if norm_ip not in seen_dns:
+            seen_dns.add(norm_ip)
+            dns_out.append(norm_ip)
+
+    policy = merged["single_instance_policy"]
+    if policy not in ("block", "allow"):
+        raise ValueError("'single_instance_policy' must be 'block' or 'allow'")
+
+    raw_multi = merged["multi_instance_apps"]
+    if not isinstance(raw_multi, list):
+        raise ValueError("'multi_instance_apps' must be a list of app names")
+    if len(raw_multi) > 256:
+        raise ValueError("'multi_instance_apps' exceeds maximum of 256 entries")
+    multi_out = []
+    seen_multi = set()
+    for item in raw_multi:
+        if not isinstance(item, str) or not re.fullmatch(r"[a-zA-Z0-9._+-]{1,64}", item):
+            raise ValueError(f"Invalid multi_instance_apps entry: {item!r}")
+        if item not in seen_multi:
+            seen_multi.add(item)
+            multi_out.append(item)
+
+    lo_tcp = _validate_port_list(merged["allowed_loopback_tcp_ports"], "allowed_loopback_tcp_ports")
+    lo_udp = _validate_port_list(merged["allowed_loopback_udp_ports"], "allowed_loopback_udp_ports")
+
+    raw_term = merged["terminal"]
+    if raw_term is None:
+        term_out = ""
+    elif isinstance(raw_term, str):
+        term_out = raw_term.strip()
+        if len(term_out) > 128:
+            raise ValueError("'terminal' exceeds maximum length of 128 characters")
+        if term_out:
+            if _SHELL_META_RE.search(term_out):
+                raise ValueError("'terminal' contains forbidden shell metacharacters")
+            try:
+                parts = shlex.split(term_out)
+            except ValueError as exc:
+                raise ValueError(f"Invalid 'terminal' command syntax: {exc}") from exc
+            if not parts or ".." in Path(parts[0]).parts:
+                raise ValueError("Invalid 'terminal' executable")
+    else:
+        raise ValueError("'terminal' must be a string or null")
+
+    nic_scope = merged["emergency_nic_scope"]
+    if nic_scope not in ("all_non_loopback", "physical_only"):
+        raise ValueError("'emergency_nic_scope' must be 'all_non_loopback' or 'physical_only'")
+
+    return {
+        "direct_dns": dns_out,
+        "single_instance_policy": policy,
+        "multi_instance_apps": multi_out,
+        "allowed_loopback_tcp_ports": lo_tcp,
+        "allowed_loopback_udp_ports": lo_udp,
+        "terminal": term_out,
+        "emergency_nic_scope": nic_scope,
+    }
+
+
+def validate_autostart_payload(data: dict, available_profiles) -> dict:
+    """Validate structured /etc/vpnd/autostart.json mapping (app_id -> route)."""
+    if not isinstance(data, dict):
+        raise ValueError("Autostart payload must be a JSON object")
+    if len(data) > 256:
+        raise ValueError("Autostart payload exceeds maximum of 256 entries")
+    allowed_routes = {"global", "direct", "offline", *set(available_profiles)}
+    out = {}
+    for app_id, route in sorted(data.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(app_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", app_id):
+            raise ValueError(f"Invalid autostart app_id: {app_id!r}")
+        if app_id in SKIP_AUTOSTART_APP_IDS:
+            raise ValueError(f"Autostart app_id '{app_id}' is managed by vpnd and cannot be set")
+        if not isinstance(route, str) or route not in allowed_routes:
+            raise ValueError(f"Invalid autostart route '{route}' for '{app_id}'")
+        out[app_id] = route
+    return out
+
+
+def _read_root_json_file(path: Path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+        raise RuntimeError(f"Untrusted or non-regular file: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_master_state_snapshot() -> dict:
+    """Read /run/vpnd/master-state, bypass marker, and disabled NICs safely."""
+    bypass_exists = False
+    try:
+        st_b = os.lstat(BYPASS_FILE)
+        bypass_exists = stat.S_ISREG(st_b.st_mode) and st_b.st_uid == 0
+    except OSError:
+        bypass_exists = False
+
+    master = {"state": "on", "reason": "boot-default"}
+    try:
+        data = _read_root_json_file(MASTER_STATE_FILE)
+        if isinstance(data, dict) and data.get("state") in ("on", "off", "transitioning", "degraded"):
+            master = data
+        else:
+            master = {"state": "degraded", "reason": "malformed master-state"}
+    except FileNotFoundError:
+        if BYPASS_FILE.exists():
+            master = {"state": "degraded", "reason": "bypass marker present without master-state"}
+    except Exception as exc:
+        master = {"state": "degraded", "reason": f"unreadable master-state: {exc}"}
+
+    pending_nics = []
+    try:
+        nic_data = _read_root_json_file(NIC_STATE_FILE)
+        if isinstance(nic_data, dict) and isinstance(nic_data.get("interfaces"), list):
+            pending_nics = sorted(set(str(x) for x in nic_data["interfaces"] if isinstance(x, str) and x))
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+    return {
+        "master_state": master,
+        "bypass_exists": bypass_exists,
+        "pending_disabled_nics": pending_nics,
+    }
 
 
 def check_systemd_version() -> int:
@@ -181,9 +825,12 @@ def _parse_nft_port_set(s_obj: dict):
 class VPNDaemon:
     def __init__(self):
         self.lock = threading.RLock()
+        self.started_monotonic = time.monotonic()
+        self.systemd_version = None
         self.config = self._load_config()
         self.state = self._load_state()
         self.profiles = {}
+        self.profile_errors = []
         self.netns_meta = self._load_netns_meta()
         self.current_profile_ns = {}
         self.active_units = {}
@@ -198,9 +845,9 @@ class VPNDaemon:
 
     def _load_config(self):
         defaults = {
-            "direct_dns": ["1.1.1.1", "9.9.9.9"],
-            "single_instance_policy": "block",
+            **CONFIG_DEFAULTS,
             "multi_instance_apps": list(DEFAULT_MULTI_INSTANCE),
+            "direct_dns": list(CONFIG_DEFAULTS["direct_dns"]),
             "allowed_loopback_tcp_ports": [],
             "allowed_loopback_udp_ports": [],
         }
@@ -612,102 +1259,11 @@ class VPNDaemon:
         return gen_name, gen_dir, dns_binds, nss_bind
 
     def _parse_wg_conf(self, path: Path):
-        name = path.stem
-        if not re.match(r"^[a-zA-Z0-9_-]{1,12}$", name):
-            raise ValueError(f"Profile name '{name}' must be 1-12 chars [a-zA-Z0-9_-]")
-        addresses, dns, mtu = [], [], 1280
-        endpoints_v4, endpoints_v6 = [], []
-        peers = []
-        cur_peer = {}
-        wg_lines = []
-        section = None
-        has_keepalive = False
-
-        for raw in path.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or line.startswith(";"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                if section == "peer":
-                    if not has_keepalive:
-                        wg_lines.append("PersistentKeepalive = 25")
-                    if cur_peer.get("pubkey") and cur_peer.get("endpoint"):
-                        peers.append(cur_peer)
-                    cur_peer = {}
-                section = line[1:-1].strip().lower()
-                if section == "peer":
-                    has_keepalive = False
-                wg_lines.append(line)
-                if section == "interface":
-                    wg_lines.append(f"FwMark = {FWMARK}")
-                continue
-            if "=" not in line:
-                continue
-            k, v = [x.strip() for x in line.split("=", 1)]
-            kl = k.lower()
-            if section == "interface":
-                if kl == "address":
-                    addresses.extend([x.strip() for x in v.split(",") if x.strip()])
-                    continue
-                if kl == "dns":
-                    dns.extend([x.strip() for x in v.split(",") if x.strip()])
-                    continue
-                if kl == "mtu":
-                    mtu = int(v)
-                    continue
-                if kl in ("fwmark", "table", "preup", "postup", "predown", "postdown", "saveconfig"):
-                    continue
-            elif section == "peer":
-                if kl == "publickey":
-                    cur_peer["pubkey"] = v
-                elif kl == "endpoint":
-                    if v.startswith("["):
-                        host, port = v[1:].split("]:", 1)
-                    else:
-                        host, port = v.rsplit(":", 1)
-                    ip = ipaddress.ip_address(host)
-                    port_i = int(port)
-                    cur_peer["endpoint"] = v
-                    if ip.version == 4:
-                        endpoints_v4.append((str(ip), port_i))
-                    else:
-                        endpoints_v6.append((str(ip), port_i))
-                elif kl == "persistentkeepalive":
-                    has_keepalive = True
-            wg_lines.append(f"{k} = {v}")
-
-        if section == "peer":
-            if not has_keepalive:
-                wg_lines.append("PersistentKeepalive = 25")
-            if cur_peer.get("pubkey") and cur_peer.get("endpoint"):
-                peers.append(cur_peer)
-
-        if not addresses:
-            raise ValueError(f"{path}: missing Interface Address")
-        if not endpoints_v4 and not endpoints_v6:
-            raise ValueError(f"{path}: missing numeric Endpoint IP:port")
-
-        stripped = "\n".join(wg_lines) + "\n"
-        canonical = json.dumps({
-            "addresses": addresses,
-            "dns": dns or ["1.1.1.1"],
-            "mtu": mtu,
-            "stripped": stripped,
-        }, sort_keys=True)
-        cfg_hash = hashlib.sha256(canonical.encode()).hexdigest()[:12]
-
-        return {
-            "name": name,
-            "path": str(path),
-            "addresses": addresses,
-            "dns": dns or ["1.1.1.1"],
-            "mtu": mtu,
-            "endpoints_v4": endpoints_v4,
-            "endpoints_v6": endpoints_v6,
-            "peers": peers,
-            "stripped": stripped,
-            "hash": cfg_hash,
-        }
+        try:
+            text = path.read_text(encoding="utf-8")
+        except Exception as exc:
+            raise ValueError(redact_secrets(f"{path}: cannot read profile: {exc}")) from exc
+        return parse_wg_conf_text(path.stem, text, strict=False, path_label=str(path))
 
     def _list_netns(self):
         out = run_cmd(["ip", "netns", "list"], check=False).stdout
@@ -1254,8 +1810,9 @@ class VPNDaemon:
                     try:
                         loaded[f.stem] = self._parse_wg_conf(f)
                     except Exception as e:
-                        errors.append(f"{f.name}: {e}")
+                        errors.append(redact_secrets(f"{f.name}: {e}"))
             self.profiles = loaded
+            self.profile_errors = list(errors)
 
             if self.state["global_route"] not in ("direct", "offline", *self.profiles.keys()):
                 self.state["global_route"] = (
@@ -1451,6 +2008,25 @@ class VPNDaemon:
                 })
         return missing
 
+    def _read_wg_stats(self, ns: str) -> dict:
+        dump = _run_probe(["ip", "netns", "exec", ns, "wg", "show", "wg0", "dump"], timeout=2.0)
+        handshake, rx, tx = 0, 0, 0
+        if dump is not None and dump.returncode == 0:
+            for line in dump.stdout.splitlines()[1:]:
+                cols = line.split("\t")
+                if len(cols) >= 7:
+                    try:
+                        handshake = max(handshake, int(cols[4]))
+                        rx += int(cols[5])
+                        tx += int(cols[6])
+                    except ValueError:
+                        pass
+        return {
+            "handshake_age_s": (int(time.time()) - handshake) if handshake else None,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+        }
+
     def get_details(self):
         self.reconstruct_active_units()
         try:
@@ -1462,20 +2038,10 @@ class VPNDaemon:
 
         tunnels = {}
         for name, ns in self.current_profile_ns.items():
-            dump = run_cmd(["ip", "netns", "exec", ns, "wg", "show", "wg0", "dump"], check=False)
-            handshake, rx, tx = 0, 0, 0
-            if dump.returncode == 0:
-                for line in dump.stdout.splitlines()[1:]:
-                    cols = line.split("\t")
-                    if len(cols) >= 7:
-                        handshake = max(handshake, int(cols[4]))
-                        rx += int(cols[5])
-                        tx += int(cols[6])
+            stats = self._read_wg_stats(ns)
             tunnels[name] = {
                 "namespace": ns,
-                "handshake_age_s": (int(time.time()) - handshake) if handshake else None,
-                "rx_bytes": rx,
-                "tx_bytes": tx,
+                **stats,
                 "addresses": self.profiles[name]["addresses"],
                 "dns": self.profiles[name]["dns"],
             }
@@ -1491,8 +2057,639 @@ class VPNDaemon:
             "tunnels": tunnels,
         }
 
+    def _profile_file_stat(self, name: str) -> tuple[str | None, bool | None]:
+        p = PROFILES_DIR / f"{name}.conf"
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return None, None
+        return f"{stat.S_IMODE(st.st_mode):04o}", (st.st_uid == 0 and stat.S_ISREG(st.st_mode))
+
+    def _compute_pending_profile_reload(self, loaded_hashes: dict) -> bool:
+        if not PROFILES_DIR.exists():
+            return bool(loaded_hashes)
+        disk_hashes = {}
+        for f in sorted(PROFILES_DIR.glob("*.conf")):
+            try:
+                text = f.read_text(encoding="utf-8")
+                parsed = parse_wg_conf_text(
+                    f.stem,
+                    text,
+                    strict=False,
+                    derive_pubkey=False,
+                    path_label=str(f),
+                )
+                disk_hashes[f.stem] = parsed["hash"]
+            except Exception:
+                return True
+        return disk_hashes != loaded_hashes
+
+    def get_profiles_snapshot(self) -> dict:
+        with self.lock:
+            profs = dict(self.profiles)
+            cur_ns = dict(self.current_profile_ns)
+            prof_errors = list(self.profile_errors)
+            global_route = self.state.get("global_route")
+            eff_global = self.resolve_effective_route("global")
+        loaded_hashes = {name: prof["hash"] for name, prof in profs.items()}
+        pending_reload = self._compute_pending_profile_reload(loaded_hashes)
+        items = []
+        for name in sorted(profs.keys()):
+            prof = profs[name]
+            ns = cur_ns.get(name)
+            tun = self._read_wg_stats(ns) if ns else None
+            fmode, fuid_ok = self._profile_file_stat(name)
+            items.append(
+                sanitize_profile_meta(
+                    prof,
+                    active_ns=ns,
+                    is_global_route=(global_route == name),
+                    tunnel=tun,
+                    file_mode=fmode,
+                    file_uid_ok=fuid_ok,
+                )
+            )
+        return {
+            "ok": True,
+            "profiles": items,
+            "profile_errors": [redact_secrets(e) for e in prof_errors],
+            "pending_reload": pending_reload,
+            "global_route": global_route,
+            "effective_global": eff_global,
+        }
+
+    def get_config_snapshot(self) -> dict:
+        with self.lock:
+            running_cfg_raw = dict(self.config)
+            state_copy = json.loads(json.dumps(self.state))
+
+        config_err = None
+        if CFG_FILE.exists():
+            try:
+                disk_raw = json.loads(CFG_FILE.read_text(encoding="utf-8"))
+                disk_cfg = validate_config_payload(disk_raw, allow_unknown=True)
+            except Exception as exc:
+                config_err = redact_secrets(str(exc))
+                disk_cfg = {**CONFIG_DEFAULTS, **running_cfg_raw}
+        else:
+            disk_cfg = dict(CONFIG_DEFAULTS)
+
+        try:
+            running_norm = validate_config_payload(running_cfg_raw, allow_unknown=True)
+        except Exception:
+            running_norm = {**CONFIG_DEFAULTS, **running_cfg_raw}
+
+        autostart_err = None
+        autostart_data = {}
+        if AUTOSTART_FILE.exists():
+            try:
+                raw_auto = json.loads(AUTOSTART_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw_auto, dict):
+                    autostart_data = {str(k): str(v) for k, v in sorted(raw_auto.items())}
+                else:
+                    autostart_err = "autostart.json is not a JSON object"
+            except Exception as exc:
+                autostart_err = redact_secrets(str(exc))
+
+        return {
+            "ok": True,
+            "config": disk_cfg,
+            "autostart": autostart_data,
+            "state": state_copy,
+            "config_matches_running": (disk_cfg == running_norm) and config_err is None,
+            "config_path": str(CFG_FILE),
+            "autostart_path": str(AUTOSTART_FILE),
+            "config_error": config_err,
+            "autostart_error": autostart_err,
+        }
+
+    def get_diagnostics_snapshot(self, log_lines: int = 50) -> dict:
+        if isinstance(log_lines, bool) or not isinstance(log_lines, int):
+            raise ValueError("log_lines must be an integer (0-200)")
+        clamped_lines = max(0, min(200, log_lines))
+
+        with self.lock:
+            self.reconstruct_active_units()
+            try:
+                lvl = self.verify_firewall_integrity()
+                fw_ok, fw_err = True, None
+            except Exception as exc:
+                lvl, fw_ok, fw_err = None, False, str(exc)
+            missing_direct = self._find_missing_direct_cgroups()
+            try:
+                exp_v4, exp_v6, exp_lo_tcp, exp_lo_udp = self._compute_expected_sets()
+            except Exception:
+                exp_v4, exp_v6, exp_lo_tcp, exp_lo_udp = set(), set(), set(), set()
+            try:
+                direct_elems = sorted(self._get_nft_direct_elems())
+            except Exception:
+                direct_elems = []
+            all_netns = self._list_netns()
+            cur_ns = dict(self.current_profile_ns)
+            profs = dict(self.profiles)
+            active_units = json.loads(json.dumps(self.active_units))
+            prof_errors = [redact_secrets(e) for e in self.profile_errors]
+            last_tamper = json.loads(json.dumps(self.last_tamper_event)) if self.last_tamper_event else None
+            resolv_mode = self.resolv_mode
+            resolv_target = self.resolv_target
+            direct_dns = list(self.config.get("direct_dns", []))
+            emergency_scope = self.config.get("emergency_nic_scope", "all_non_loopback")
+            dns_cached_ok = time.time() < self.dns_probe_cache[1]
+            sets_init = self.sets_initialized
+            uptime_s = int(max(0.0, time.monotonic() - self.started_monotonic))
+            sd_ver = self.systemd_version
+
+        if sd_ver is None:
+            try:
+                sd_ver = check_systemd_version()
+                with self.lock:
+                    self.systemd_version = sd_ver
+            except Exception:
+                sd_ver = None
+
+        tunnels = {}
+        for name, ns in sorted(cur_ns.items()):
+            stats = self._read_wg_stats(ns)
+            prof = profs.get(name, {})
+            tunnels[name] = {
+                "namespace": ns,
+                **stats,
+                "addresses": list(prof.get("addresses", [])),
+                "dns": list(prof.get("dns", [])),
+            }
+
+        expected_ns = {"ns-offline", *cur_ns.values()}
+        orphan_netns = []
+        for ns in sorted(all_netns):
+            if ns.startswith("ns-") and ns not in expected_ns:
+                orphan_netns.append({
+                    "namespace": ns,
+                    "has_pids": self._netns_has_pids(ns),
+                })
+
+        active_dns_gens = (
+            sorted(d.name for d in DNS_BASE.glob("gen-*") if d.is_dir())
+            if DNS_BASE.exists()
+            else []
+        )
+
+        nm_managed = False
+        try:
+            if NM_CONN_FILE.is_file():
+                nm_managed = "Managed by vpnd-portable" in NM_CONN_FILE.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            nm_managed = False
+
+        recent_logs = []
+        if clamped_lines > 0:
+            jres = _run_probe([
+                "journalctl",
+                "-u", "vpnd.service",
+                "-u", "nftables.service",
+                "-n", str(clamped_lines),
+                "--no-pager",
+                "-o", "short-iso",
+            ], timeout=2.0)
+            if jres is not None and jres.returncode == 0:
+                recent_logs = [redact_secrets(ln) for ln in jres.stdout.splitlines() if ln.strip()]
+
+        master_snap = read_master_state_snapshot()
+        return {
+            "ok": True,
+            "diagnostics": {
+                "daemon": {
+                    "pid": os.getpid(),
+                    "uptime_s": uptime_s,
+                    "systemd_version": sd_ver,
+                    "cgroup_v2_ok": Path("/sys/fs/cgroup/cgroup.controllers").is_file(),
+                    "socket_path": str(SOCK_PATH),
+                    "sets_initialized": sets_init,
+                },
+                "master": {
+                    **master_snap,
+                    "emergency_nic_scope": emergency_scope,
+                },
+                "firewall": {
+                    "active": fw_ok,
+                    "error": fw_err,
+                    "direct_cgroup_level": lvl,
+                    "direct_cgroups_ok": len(missing_direct) == 0,
+                    "missing_direct_cgroups": missing_direct,
+                    "sets": {
+                        "wg_endpoints_v4_count": len(exp_v4),
+                        "wg_endpoints_v6_count": len(exp_v6),
+                        "lo_tcp_ports": sorted(exp_lo_tcp),
+                        "lo_udp_ports": sorted(exp_lo_udp),
+                        "direct_cgroups_count": len(direct_elems),
+                        "direct_cgroups": direct_elems,
+                    },
+                    "last_tamper_event": last_tamper,
+                },
+                "dns": {
+                    "resolv_mode": resolv_mode,
+                    "resolv_target": resolv_target,
+                    "direct_dns": direct_dns,
+                    "dns_probe_cached_ok": dns_cached_ok,
+                    "active_dns_generations": active_dns_gens,
+                    "nm_connectivity_managed": nm_managed,
+                },
+                "runtime": {
+                    "active_units_count": len(active_units),
+                    "active_units": active_units,
+                    "tunnels": tunnels,
+                    "orphan_netns": orphan_netns,
+                    "profile_errors": prof_errors,
+                },
+                "recent_logs": recent_logs,
+            },
+        }
+
+    def _is_external_vpn_iface(self, ifname: str, info_kind: str | None) -> bool:
+        if not ifname or ifname == "lo":
+            return False
+        if info_kind in ("wireguard", "tun", "tap"):
+            return True
+        prefixes = ("wg", "tun", "tap", "tailscale", "wt", "nb-", "proton", "mullvad", "nordlynx", "ppp")
+        return ifname.startswith(prefixes)
+
+    def _is_container_bridge_iface(self, ifname: str, info_kind: str | None) -> bool:
+        if not ifname:
+            return False
+        if ifname == "docker0" or ifname.startswith(("br-", "podman", "cni-", "virbr")):
+            return True
+        return info_kind == "bridge" and ifname.startswith(("docker", "podman", "cni", "virbr", "br-"))
+
+    def _inspect_host_routes_and_links(self) -> dict:
+        links_res = _run_probe(["ip", "-d", "-j", "link", "show"], timeout=2.0)
+        links = []
+        if links_res is not None and links_res.returncode == 0:
+            try:
+                links = json.loads(links_res.stdout)
+            except Exception:
+                links = []
+
+        iface_kinds = {}
+        iface_states = {}
+        host_vpn_ifaces = []
+        bridges = []
+        veth_count = 0
+
+        for item in links:
+            ifname = item.get("ifname")
+            if not ifname:
+                continue
+            linkinfo = item.get("linkinfo") or {}
+            kind = linkinfo.get("info_kind")
+            oper = item.get("operstate", "UNKNOWN")
+            flags = item.get("flags", [])
+            iface_kinds[ifname] = kind
+            iface_states[ifname] = {"kind": kind, "operstate": oper, "up": "UP" in flags}
+            if kind == "veth" or ifname.startswith("veth"):
+                veth_count += 1
+            if self._is_external_vpn_iface(ifname, kind):
+                host_vpn_ifaces.append({
+                    "ifname": ifname,
+                    "kind": kind or "tunnel",
+                    "operstate": oper,
+                    "up": "UP" in flags,
+                    "label": SEPARATED_LABEL,
+                })
+            elif self._is_container_bridge_iface(ifname, kind):
+                bridges.append({
+                    "ifname": ifname,
+                    "kind": kind or "bridge",
+                    "operstate": oper,
+                    "up": "UP" in flags,
+                    "label": SEPARATED_LABEL,
+                })
+
+        default_routes = []
+        vpn_default_routes = []
+        vpn_iface_names = {x["ifname"] for x in host_vpn_ifaces}
+
+        for family_flag, fam in (("-4", "ipv4"), ("-6", "ipv6")):
+            r_res = _run_probe(["ip", "-j", family_flag, "route", "show"], timeout=2.0)
+            if r_res is None or r_res.returncode != 0:
+                continue
+            try:
+                routes = json.loads(r_res.stdout)
+            except Exception:
+                continue
+            for rt in routes:
+                dst = rt.get("dst")
+                dev = rt.get("dev")
+                if dst in ("default", "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1") and dev:
+                    entry = {
+                        "family": fam,
+                        "dst": dst,
+                        "dev": dev,
+                        "table": "main",
+                        "metric": rt.get("metric"),
+                        "gateway": rt.get("gateway"),
+                    }
+                    if dst == "default":
+                        default_routes.append(entry)
+                    if dev in vpn_iface_names:
+                        vpn_default_routes.append(entry)
+
+        # Inspect non-main policy tables (e.g. Tailscale table 52, wg-quick fwmark tables)
+        seen_tables = set()
+        for family_flag, fam in (("-4", "ipv4"), ("-6", "ipv6")):
+            rule_res = _run_probe(["ip", "-j", family_flag, "rule", "show"], timeout=2.0)
+            if rule_res is None or rule_res.returncode != 0:
+                continue
+            try:
+                rules = json.loads(rule_res.stdout)
+            except Exception:
+                continue
+            for rl in rules:
+                tbl = rl.get("table")
+                if not tbl or tbl in ("local", "main", "default", "unspec"):
+                    continue
+                if (fam, str(tbl)) in seen_tables:
+                    continue
+                seen_tables.add((fam, str(tbl)))
+                t_res = _run_probe(["ip", "-j", family_flag, "route", "show", "table", str(tbl)], timeout=2.0)
+                if t_res is None or t_res.returncode != 0:
+                    continue
+                try:
+                    t_routes = json.loads(t_res.stdout)
+                except Exception:
+                    continue
+                for tr in t_routes:
+                    dev = tr.get("dev")
+                    if tr.get("dst") == "default" and dev and dev in vpn_iface_names:
+                        vpn_default_routes.append({
+                            "family": fam,
+                            "dst": "default",
+                            "dev": dev,
+                            "table": str(tbl),
+                            "metric": tr.get("metric"),
+                            "gateway": tr.get("gateway"),
+                        })
+
+        return {
+            "host_vpn_ifaces": host_vpn_ifaces,
+            "bridges": bridges,
+            "veth_count": veth_count,
+            "default_routes": default_routes,
+            "vpn_default_routes": vpn_default_routes,
+        }
+
+    def _service_unit_active(self, unit: str) -> tuple[bool, str]:
+        res = _run_probe(["systemctl", "is-active", unit], timeout=2.0)
+        if res is None:
+            return False, "unknown"
+        st = res.stdout.strip() or "unknown"
+        return (res.returncode == 0 and st == "active"), st
+
+    def _detect_external_vpns(self, host_vpn_ifaces: list) -> list:
+        items = []
+
+        # Tailscale
+        ts_bin = shutil.which("tailscale") is not None
+        ts_active, ts_state = self._service_unit_active("tailscaled.service")
+        ts_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"].startswith("tailscale")]
+        if ts_bin or ts_active or ts_ifaces:
+            backend_state = None
+            exit_node_active = False
+            if ts_bin and ts_active:
+                res = _run_probe(["tailscale", "status", "--json"], timeout=2.0)
+                if res is not None and res.returncode == 0:
+                    try:
+                        j = json.loads(res.stdout)
+                        backend_state = j.get("BackendState")
+                        exit_node_active = bool(j.get("ExitNodeStatus"))
+                    except Exception:
+                        pass
+            items.append({
+                "tool": "tailscale",
+                "name": "Tailscale",
+                "installed": ts_bin,
+                "active": ts_active,
+                "service_state": ts_state,
+                "backend_state": backend_state,
+                "exit_node_active": exit_node_active,
+                "interfaces": ts_ifaces,
+                "label": SEPARATED_LABEL,
+            })
+
+        # NetBird
+        nb_bin = shutil.which("netbird") is not None
+        nb_active, nb_state = self._service_unit_active("netbird.service")
+        nb_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"].startswith(("wt", "nb-"))]
+        if nb_bin or nb_active or nb_ifaces:
+            nb_status = None
+            if nb_bin and nb_active:
+                res = _run_probe(["netbird", "status", "--json"], timeout=2.0)
+                if res is not None and res.returncode == 0:
+                    try:
+                        j = json.loads(res.stdout)
+                        nb_status = (j.get("management") or {}).get("connected")
+                    except Exception:
+                        pass
+            items.append({
+                "tool": "netbird",
+                "name": "NetBird",
+                "installed": nb_bin,
+                "active": nb_active,
+                "service_state": nb_state,
+                "management_connected": nb_status,
+                "interfaces": nb_ifaces,
+                "label": SEPARATED_LABEL,
+            })
+
+        # Host-level WireGuard (outside vpnd namespaces)
+        host_wg_ifaces = [x["ifname"] for x in host_vpn_ifaces if x.get("kind") == "wireguard"]
+        wg_units = []
+        u_res = _run_probe([
+            "systemctl", "list-units", "--type=service", "--state=active,activating",
+            "--no-legend", "--plain", "wg-quick@*.service",
+        ], timeout=2.0)
+        if u_res is not None and u_res.returncode == 0:
+            wg_units = [ln.split()[0] for ln in u_res.stdout.splitlines() if ln.strip()]
+        if host_wg_ifaces or wg_units:
+            items.append({
+                "tool": "wireguard-host",
+                "name": "Host WireGuard",
+                "installed": True,
+                "active": bool(host_wg_ifaces or wg_units),
+                "units": wg_units,
+                "interfaces": host_wg_ifaces,
+                "label": SEPARATED_LABEL,
+            })
+
+        # Other external VPN daemons / host TUN/TAP links
+        other_units = []
+        for pat in (
+            "openvpn*.service",
+            "mullvad-daemon.service",
+            "nordvpnd.service",
+            "protonvpn*.service",
+            "cloudflare-warp.service",
+        ):
+            ores = _run_probe([
+                "systemctl", "list-units", "--type=service", "--state=active,activating",
+                "--no-legend", "--plain", pat,
+            ], timeout=2.0)
+            if ores is not None and ores.returncode == 0:
+                for ln in ores.stdout.splitlines():
+                    if ln.strip():
+                        other_units.append(ln.split()[0])
+        claimed = set(ts_ifaces + nb_ifaces + host_wg_ifaces)
+        other_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"] not in claimed]
+        if other_units or other_ifaces:
+            items.append({
+                "tool": "external-vpn-other",
+                "name": "Other External VPN / Tunnel",
+                "installed": True,
+                "active": bool(other_units or other_ifaces),
+                "units": sorted(set(other_units)),
+                "interfaces": other_ifaces,
+                "label": SEPARATED_LABEL,
+            })
+
+        return items
+
+    def _detect_containers(self) -> dict:
+        runtimes = {}
+        containers = []
+
+        docker_bin = shutil.which("docker") is not None
+        docker_active, docker_state = self._service_unit_active("docker.service")
+        docker_err = None
+        if docker_bin and (docker_active or Path("/run/docker.sock").exists()):
+            d_res = _run_probe(["docker", "ps", "-a", "--format", "{{json .}}"], timeout=2.0)
+            if d_res is None:
+                docker_err = "docker ps timed out"
+            elif d_res.returncode != 0:
+                docker_err = (d_res.stderr or d_res.stdout or f"rc={d_res.returncode}").strip()
+            else:
+                for ln in d_res.stdout.splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        c = json.loads(ln)
+                    except Exception:
+                        continue
+                    name = str(c.get("Names") or "")
+                    image = str(c.get("Image") or "")
+                    is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
+                    containers.append({
+                        "runtime": "docker",
+                        "id": str(c.get("ID") or "")[:12],
+                        "name": name,
+                        "image": image,
+                        "state": str(c.get("State") or ""),
+                        "status": str(c.get("Status") or ""),
+                        "networks": str(c.get("Networks") or ""),
+                        "ports": str(c.get("Ports") or ""),
+                        "is_gluetun": is_gluetun,
+                        "label": SEPARATED_LABEL,
+                    })
+        runtimes["docker"] = {
+            "installed": docker_bin,
+            "active": docker_active,
+            "service_state": docker_state,
+            "error": docker_err,
+        }
+
+        podman_bin = shutil.which("podman") is not None
+        podman_active, podman_state = self._service_unit_active("podman.service")
+        if not podman_active:
+            podman_sock_active, _ = self._service_unit_active("podman.socket")
+            podman_active = podman_sock_active
+        podman_err = None
+        if podman_bin and (podman_active or Path("/run/podman/podman.sock").exists()):
+            p_res = _run_probe(["podman", "ps", "-a", "--format", "json"], timeout=2.0)
+            if p_res is None:
+                podman_err = "podman ps timed out"
+            elif p_res.returncode != 0:
+                podman_err = (p_res.stderr or p_res.stdout or f"rc={p_res.returncode}").strip()
+            else:
+                try:
+                    plist = json.loads(p_res.stdout or "[]")
+                except Exception:
+                    plist = []
+                for c in plist if isinstance(plist, list) else []:
+                    names = c.get("Names") or []
+                    name = str(names[0] if isinstance(names, list) and names else names)
+                    image = str(c.get("Image") or "")
+                    is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
+                    containers.append({
+                        "runtime": "podman",
+                        "id": str(c.get("Id") or c.get("ID") or "")[:12],
+                        "name": name,
+                        "image": image,
+                        "state": str(c.get("State") or ""),
+                        "status": str(c.get("Status") or ""),
+                        "networks": ", ".join(c.get("Networks") or []) if isinstance(c.get("Networks"), list) else str(c.get("Networks") or ""),
+                        "ports": "",
+                        "is_gluetun": is_gluetun,
+                        "label": SEPARATED_LABEL,
+                    })
+        runtimes["podman"] = {
+            "installed": podman_bin,
+            "active": podman_active,
+            "service_state": podman_state,
+            "error": podman_err,
+        }
+
+        return {"runtimes": runtimes, "containers": containers}
+
+    def get_external_snapshot(self) -> dict:
+        net_info = self._inspect_host_routes_and_links()
+        external_vpns = self._detect_external_vpns(net_info["host_vpn_ifaces"])
+        container_info = self._detect_containers()
+
+        vpn_routes = net_info["vpn_default_routes"]
+        owns_default = len(vpn_routes) > 0
+        if owns_default:
+            devs = sorted({r["dev"] for r in vpn_routes})
+            warning = {
+                "active": True,
+                "severity": "warning",
+                "message": (
+                    f"External host VPN interface ({', '.join(devs)}) owns the main/policy default route; "
+                    "Direct routes and WireGuard endpoints are subject to the host's external routing."
+                ),
+                "interfaces": devs,
+                "routes": vpn_routes,
+            }
+        else:
+            warning = {
+                "active": False,
+                "severity": "none",
+                "message": None,
+                "interfaces": [],
+                "routes": [],
+            }
+
+        return {
+            "ok": True,
+            "label": SEPARATED_LABEL,
+            "external_vpn_owns_default_route": owns_default,
+            "warning": warning,
+            "default_routes": net_info["default_routes"],
+            "host_vpn_interfaces": net_info["host_vpn_ifaces"],
+            "external_vpns": external_vpns,
+            "runtimes": container_info["runtimes"],
+            "containers": container_info["containers"],
+            "bridges": net_info["bridges"],
+            "veth_count": net_info["veth_count"],
+        }
+
     def handle_request(self, uid: int, req: dict):
         act = req.get("action")
+        if act == "get_profiles":
+            return self.get_profiles_snapshot()
+        if act == "get_config":
+            return self.get_config_snapshot()
+        if act == "get_diagnostics":
+            return self.get_diagnostics_snapshot(log_lines=req.get("log_lines", 50))
+        if act == "get_external":
+            return self.get_external_snapshot()
+
         with self.lock:
             if act == "status":
                 self.reconstruct_active_units()
@@ -1632,7 +2829,7 @@ class VPNDaemon:
             time.sleep(3)
 
     def serve(self):
-        check_systemd_version()
+        self.systemd_version = check_systemd_version()
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(RUN_DIR, 0o755)
         self.inspect_resolv_target()
@@ -1682,7 +2879,7 @@ class VPNDaemon:
             req = json.loads(data.decode())
             resp = self.handle_request(uid, req)
         except Exception as e:
-            resp = {"ok": False, "error": str(e)}
+            resp = {"ok": False, "error": redact_secrets(str(e))}
         try:
             conn.sendall((json.dumps(resp) + "\n").encode())
         except OSError:

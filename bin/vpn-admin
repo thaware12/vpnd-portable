@@ -1,0 +1,541 @@
+#!/usr/bin/python3 -I
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import pwd
+import re
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib/vpnd")
+import vpnd  # noqa: E402
+
+PRE_INSTALL_STATE = Path("/var/lib/vpnd/pre-install-state")
+SYNC_ALL_USERS_BIN = "/usr/local/bin/vpn-sync-all-users"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_LOCKED = 4
+
+
+def _emit(payload: dict, code: int = EXIT_OK) -> int:
+    print(json.dumps(payload, indent=2))
+    return code
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, content: bytes, mode: int, *, dir_mode: int | None = None) -> None:
+    if dir_mode is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chown(path.parent, 0, 0)
+        os.chmod(path.parent, dir_mode)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chown(tmp, 0, 0)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def admin_lock():
+    vpnd.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(vpnd.RUN_DIR, 0o755)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(vpnd.ADMIN_LOCK_FILE), flags, 0o600)
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _caller_uid_for_file_open() -> int | None:
+    if os.geteuid() != 0:
+        return None
+    for env_key in ("PKEXEC_UID", "SUDO_UID"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                uid = int(raw)
+                if uid >= 0:
+                    return uid
+            except ValueError as exc:
+                raise ValueError(f"Invalid {env_key} value") from exc
+    return None
+
+
+def _read_input_text(*, use_stdin: bool, file_path: str | None) -> str:
+    max_bytes = vpnd.MAX_WG_CONF_BYTES
+    if use_stdin:
+        raw = sys.stdin.buffer.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"Input exceeds maximum size of {max_bytes} bytes")
+        if b"\x00" in raw:
+            raise ValueError("NUL byte is not allowed in input")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Input must be valid UTF-8 text") from exc
+
+    if not file_path:
+        raise ValueError("Either --stdin or --file PATH is required")
+
+    caller_uid = _caller_uid_for_file_open()
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+
+    def _open_and_read() -> bytes:
+        fd = os.open(file_path, open_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Input path is not a regular file: {file_path}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"Input file exceeds maximum size of {max_bytes} bytes")
+            data = os.read(fd, max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"Input file exceeds maximum size of {max_bytes} bytes")
+            return data
+        finally:
+            os.close(fd)
+
+    if caller_uid is not None and caller_uid != 0:
+        pw = pwd.getpwuid(caller_uid)
+        caller_groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+        orig_groups = os.getgroups()
+        dropped = False
+        try:
+            os.setgroups(caller_groups)
+            os.setegid(pw.pw_gid)
+            os.seteuid(caller_uid)
+            dropped = True
+            raw = _open_and_read()
+        finally:
+            if dropped:
+                os.seteuid(0)
+                os.setegid(0)
+                os.setgroups(orig_groups)
+    else:
+        raw = _open_and_read()
+
+    if b"\x00" in raw:
+        raise ValueError("NUL byte is not allowed in input file")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Input file must be valid UTF-8 text") from exc
+
+
+def _try_reload_daemon() -> tuple[bool, bool, dict | None, str | None]:
+    if not vpnd.SOCK_PATH.exists():
+        return False, False, None, None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(10.0)
+            s.connect(str(vpnd.SOCK_PATH))
+            s.sendall((json.dumps({"action": "reload"}) + "\n").encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        resp = json.loads(buf.decode("utf-8"))
+    except (FileNotFoundError, ConnectionRefusedError):
+        return False, False, None, None
+    except Exception as exc:
+        return True, False, None, vpnd.redact_secrets(f"Daemon reload RPC failed: {exc}")
+
+    if not isinstance(resp, dict) or resp.get("ok") is not True:
+        err = (resp.get("error") if isinstance(resp, dict) else None) or "Daemon reload failed"
+        return True, False, resp if isinstance(resp, dict) else None, vpnd.redact_secrets(str(err))
+    return True, True, resp, None
+
+
+def _run_desktop_sync() -> tuple[bool, str | None]:
+    res = subprocess.run(
+        [SYNC_ALL_USERS_BIN],
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30.0,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+        return False, vpnd.redact_secrets(detail)
+    return True, None
+
+
+def _require_root(action_label: str) -> None:
+    if os.geteuid() != 0:
+        raise PermissionError(
+            f"'{action_label}' must run as root (use pkexec /usr/local/bin/vpn-admin ...)"
+        )
+
+
+def _existing_profile_names() -> list[str]:
+    if not vpnd.PROFILES_DIR.is_dir():
+        return []
+    return sorted(f.stem for f in vpnd.PROFILES_DIR.glob("*.conf") if f.is_file())
+
+
+def _safe_profile_target(name: str) -> Path:
+    vpnd.validate_profile_name(name)
+    target = vpnd.PROFILES_DIR / f"{name}.conf"
+    if target.parent != vpnd.PROFILES_DIR:
+        raise ValueError("Invalid profile target path")
+    return target
+
+
+def _suggest_profile_name(file_path: str | None) -> str | None:
+    if not file_path:
+        return None
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", Path(file_path).stem).strip("-_")[:12]
+    if not cleaned or cleaned.lower() in vpnd.RESERVED_ROUTE_NAMES:
+        return None
+    return cleaned
+
+
+def cmd_validate_profile(args) -> int:
+    text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
+    if args.name:
+        name = vpnd.validate_profile_name(args.name)
+        name_validated = True
+    else:
+        name = "preview"
+        name_validated = False
+
+    parsed = vpnd.parse_wg_conf_text(name, text, strict=True, path_label=args.file or "<stdin>")
+    safe_meta = vpnd.sanitize_profile_meta(parsed)
+    if not name_validated:
+        safe_meta["name"] = None
+
+    already_exists = None
+    if name_validated and os.geteuid() == 0:
+        already_exists = _safe_profile_target(name).exists()
+
+    return _emit({
+        "ok": True,
+        "action": "validate-profile",
+        "valid": True,
+        "profile": safe_meta,
+        "suggested_name": _suggest_profile_name(args.file) if not name_validated else name,
+        "stripped_directives": parsed["stripped_directives"],
+        "warnings": parsed["warnings"],
+        "already_exists": already_exists,
+    })
+
+
+def cmd_import_profile(args) -> int:
+    _require_root("import-profile")
+    name = vpnd.validate_profile_name(args.name)
+    text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
+    parsed = vpnd.parse_wg_conf_text(name, text, strict=True, path_label=args.file or "<stdin>")
+    target = _safe_profile_target(name)
+
+    with admin_lock():
+        if target.is_symlink():
+            raise ValueError(f"Refusing symlink profile path: {target}")
+        existed = target.exists()
+        if existed and not args.overwrite:
+            raise FileExistsError(f"Profile '{name}' already exists (pass --overwrite to replace)")
+        prior_bytes = target.read_bytes() if existed else None
+        prior_mode = stat.S_IMODE(os.lstat(target).st_mode) if existed else None
+
+        _atomic_write_bytes(
+            target,
+            parsed["sanitized_import_text"].encode("utf-8"),
+            0o600,
+            dir_mode=0o700,
+        )
+
+        daemon_active = False
+        reloaded = False
+        if not args.no_reload:
+            daemon_active, reloaded, reload_resp, reload_err = _try_reload_daemon()
+            if daemon_active and not reloaded:
+                # Roll back atomically so active daemon and disk stay consistent
+                if prior_bytes is not None:
+                    _atomic_write_bytes(target, prior_bytes, prior_mode or 0o600, dir_mode=0o700)
+                else:
+                    target.unlink(missing_ok=True)
+                    _fsync_dir(target.parent)
+                raise RuntimeError(f"Profile imported but daemon reload failed (rolled back): {reload_err}")
+            if reloaded and reload_resp and reload_resp.get("errors"):
+                errs = [e for e in reload_resp["errors"] if str(e).startswith(f"{name}.conf:")]
+                if errs:
+                    if prior_bytes is not None:
+                        _atomic_write_bytes(target, prior_bytes, prior_mode or 0o600, dir_mode=0o700)
+                    else:
+                        target.unlink(missing_ok=True)
+                        _fsync_dir(target.parent)
+                    _try_reload_daemon()
+                    raise RuntimeError(f"Profile rejected during daemon reload (rolled back): {errs[0]}")
+
+    safe_meta = vpnd.sanitize_profile_meta(parsed, file_mode="0600", file_uid_ok=True)
+    return _emit({
+        "ok": True,
+        "action": "import-profile",
+        "profile": safe_meta,
+        "overwritten": existed,
+        "stripped_directives": parsed["stripped_directives"],
+        "warnings": parsed["warnings"],
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_remove_profile(args) -> int:
+    _require_root("remove-profile")
+    name = vpnd.validate_profile_name(args.name)
+    target = _safe_profile_target(name)
+
+    with admin_lock():
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Profile '{name}' does not exist") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Profile path is not a regular file: {target}")
+
+        prior_bytes = target.read_bytes()
+        prior_mode = stat.S_IMODE(st.st_mode)
+        target.unlink()
+        _fsync_dir(target.parent)
+
+        daemon_active = False
+        reloaded = False
+        if not args.no_reload:
+            daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
+            if daemon_active and not reloaded:
+                _atomic_write_bytes(target, prior_bytes, prior_mode, dir_mode=0o700)
+                raise RuntimeError(f"Profile removal reload failed (rolled back): {reload_err}")
+
+    warnings = []
+    if vpnd.AUTOSTART_FILE.is_file():
+        try:
+            auto_data = json.loads(vpnd.AUTOSTART_FILE.read_text(encoding="utf-8"))
+            if isinstance(auto_data, dict):
+                refs = sorted(app_id for app_id, route in auto_data.items() if route == name)
+                if refs:
+                    warnings.append(
+                        f"Autostart policy still references removed profile '{name}' for: {', '.join(refs)}"
+                    )
+        except Exception:
+            pass
+
+    return _emit({
+        "ok": True,
+        "action": "remove-profile",
+        "name": name,
+        "removed": True,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+        "warnings": warnings,
+    })
+
+
+def cmd_write_config(args) -> int:
+    _require_root("write-config")
+    text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
+    try:
+        raw_obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON config payload: {exc}") from exc
+
+    validated = vpnd.validate_config_payload(raw_obj, allow_unknown=False)
+    serialized = (json.dumps(validated, indent=2) + "\n").encode("utf-8")
+
+    with admin_lock():
+        if vpnd.CFG_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink config path: {vpnd.CFG_FILE}")
+        existed = vpnd.CFG_FILE.exists()
+        prior_bytes = vpnd.CFG_FILE.read_bytes() if existed else None
+
+        _atomic_write_bytes(vpnd.CFG_FILE, serialized, 0o644, dir_mode=0o755)
+
+        daemon_active = False
+        reloaded = False
+        if not args.no_reload:
+            daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
+            if daemon_active and not reloaded:
+                if prior_bytes is not None:
+                    _atomic_write_bytes(vpnd.CFG_FILE, prior_bytes, 0o644, dir_mode=0o755)
+                else:
+                    vpnd.CFG_FILE.unlink(missing_ok=True)
+                    _fsync_dir(vpnd.CFG_FILE.parent)
+                raise RuntimeError(f"Config written but daemon reload failed (rolled back): {reload_err}")
+
+    return _emit({
+        "ok": True,
+        "action": "write-config",
+        "config": validated,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_write_autostart(args) -> int:
+    _require_root("write-autostart")
+    text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
+    try:
+        raw_obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON autostart payload: {exc}") from exc
+
+    with admin_lock():
+        if vpnd.AUTOSTART_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink autostart path: {vpnd.AUTOSTART_FILE}")
+        validated = vpnd.validate_autostart_payload(raw_obj, _existing_profile_names())
+        serialized = (json.dumps(validated, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(vpnd.AUTOSTART_FILE, serialized, 0o644, dir_mode=0o755)
+
+        desktop_synced = False
+        sync_skipped_reason = None
+        if args.no_sync:
+            sync_skipped_reason = "skipped by --no-sync"
+        elif not PRE_INSTALL_STATE.is_file():
+            sync_skipped_reason = "desktop wrappers not activated (install-only mode)"
+        else:
+            ok_sync, sync_err = _run_desktop_sync()
+            if not ok_sync:
+                raise RuntimeError(f"Autostart saved but desktop sync failed: {sync_err}")
+            desktop_synced = True
+
+    return _emit({
+        "ok": True,
+        "action": "write-autostart",
+        "autostart": validated,
+        "desktop_synced": desktop_synced,
+        "sync_skipped_reason": sync_skipped_reason,
+    })
+
+
+def cmd_resync_desktop(_args) -> int:
+    _require_root("resync-desktop")
+    with admin_lock():
+        ok_sync, sync_err = _run_desktop_sync()
+        if not ok_sync:
+            raise RuntimeError(f"Desktop resync failed: {sync_err}")
+    return _emit({
+        "ok": True,
+        "action": "resync-desktop",
+        "desktop_synced": True,
+    })
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vpn-admin",
+        description="Narrow privileged admin helper for vpnd profile and structured config writes",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def _add_input_flags(sp):
+        grp = sp.add_mutually_exclusive_group(required=True)
+        grp.add_argument("--stdin", action="store_true", help="Read payload from stdin")
+        grp.add_argument("--file", metavar="PATH", help="Read payload from file path")
+
+    p_val = sub.add_parser("validate-profile", help="Validate a WireGuard .conf without writing")
+    p_val.add_argument("--name", help="Target profile name (1-12 chars [a-zA-Z0-9_-])")
+    _add_input_flags(p_val)
+
+    p_imp = sub.add_parser("import-profile", help="Validate and atomically install a WireGuard .conf (0600)")
+    p_imp.add_argument("--name", required=True, help="Target profile name (1-12 chars [a-zA-Z0-9_-])")
+    _add_input_flags(p_imp)
+    p_imp.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing profile")
+    p_imp.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_rm = sub.add_parser("remove-profile", help="Remove a WireGuard .conf profile")
+    p_rm.add_argument("--name", required=True, help="Target profile name")
+    p_rm.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_cfg = sub.add_parser("write-config", help="Validate and atomically write /etc/vpnd/config.json")
+    _add_input_flags(p_cfg)
+    p_cfg.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_auto = sub.add_parser("write-autostart", help="Validate and atomically write /etc/vpnd/autostart.json")
+    _add_input_flags(p_auto)
+    p_auto.add_argument("--no-sync", action="store_true", help="Skip vpn-sync-all-users after writing")
+
+    sub.add_parser("resync-desktop", help="Run vpn-sync-all-users to update wrapped desktop launchers")
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
+
+    dispatch = {
+        "validate-profile": cmd_validate_profile,
+        "import-profile": cmd_import_profile,
+        "remove-profile": cmd_remove_profile,
+        "write-config": cmd_write_config,
+        "write-autostart": cmd_write_autostart,
+        "resync-desktop": cmd_resync_desktop,
+    }
+    try:
+        return dispatch[args.command](args)
+    except BlockingIOError:
+        return _emit({"ok": False, "error": "vpn-admin busy: another admin operation is in progress"}, EXIT_LOCKED)
+    except Exception as exc:
+        return _emit({"ok": False, "error": vpnd.redact_secrets(str(exc))}, EXIT_FAIL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
