@@ -1,0 +1,227 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { LogLineItem } from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    GlassInput,
+    KeyValueRow,
+    MacButton,
+    StatusPill,
+} from "../components.slint";
+
+export component DiagnosticsView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <string> daemon-pid-uptime: "-";
+    in property <string> systemd-cgroup-text: "-";
+    in property <string> master-summary: "-";
+    in property <string> emergency-scope: "-";
+
+    in property <bool> firewall-active: false;
+    in property <string> firewall-summary: "-";
+    in property <string> firewall-sets-summary: "-";
+    in property <string> direct-cgroups-list: "None";
+    in property <string> missing-direct-summary: "";
+    in property <string> tamper-summary: "";
+
+    in property <string> resolv-summary: "-";
+    in property <string> dns-probe-summary: "-";
+    in property <string> dns-gens-summary: "-";
+    in property <string> nm-conn-summary: "-";
+    in property <string> orphan-netns-summary: "None";
+    in property <string> profile-errors-summary: "None";
+
+    in-out property <int> log-lines-limit: 100;
+    in-out property <string> log-filter: "";
+    in property <[LogLineItem]> log-lines: [];
+
+    callback refresh-diagnostics(int);
+    callback log-filter-changed(string);
+
+    spacing: 14px;
+
+    if root.tamper-summary != "" : AlertBanner {
+        severity: "warn";
+        title: "Last Firewall Tamper / Recovery Event";
+        body: root.tamper-summary;
+    }
+
+    if root.missing-direct-summary != "" : AlertBanner {
+        severity: "err";
+        title: "Direct Cgroup Discrepancy Detected";
+        body: root.missing-direct-summary;
+    }
+
+    // Daemon & Firewall Health
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Daemon & Firewall Health";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 6px;
+
+                    StatusPill {
+                        text: root.daemon-online ? "Daemon Online" : "Daemon Offline";
+                        dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
+                    }
+                    StatusPill {
+                        text: root.firewall-active ? "app_gate Active" : "Firewall Unavailable";
+                        dot-color: root.firewall-active ? Theme.status-ok : Theme.status-err;
+                    }
+                }
+            }
+
+            KeyValueRow { label: "Daemon PID / Uptime"; value: root.daemon-pid-uptime; monospace: true; }
+            KeyValueRow { label: "systemd / cgroup v2"; value: root.systemd-cgroup-text; monospace: true; }
+            KeyValueRow { label: "Master / NIC Scope"; value: root.master-summary + " (" + root.emergency-scope + ")"; monospace: true; }
+            KeyValueRow { label: "Firewall State"; value: root.firewall-summary; monospace: true; }
+            KeyValueRow { label: "Firewall Sets"; value: root.firewall-sets-summary; monospace: true; }
+            KeyValueRow { label: "Authorized @direct_cgroups"; value: root.direct-cgroups-list; monospace: true; }
+        }
+    }
+
+    // DNS & Runtime Diagnostics
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            Text {
+                text: "DNS Isolation & Runtime State";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+            }
+
+            KeyValueRow { label: "Host /etc/resolv.conf"; value: root.resolv-summary; monospace: true; }
+            KeyValueRow { label: "Direct DNS Probe"; value: root.dns-probe-summary; monospace: true; }
+            KeyValueRow { label: "Active DNS Generations"; value: root.dns-gens-summary; monospace: true; }
+            KeyValueRow { label: "NM Connectivity Override"; value: root.nm-conn-summary; monospace: true; }
+            KeyValueRow { label: "Orphan Namespaces"; value: root.orphan-netns-summary; monospace: true; }
+            KeyValueRow {
+                label: "Profile Parse Errors";
+                value: root.profile-errors-summary;
+                value-color: root.profile-errors-summary == "None" ? Theme.text-secondary : Theme.status-err;
+                monospace: true;
+            }
+        }
+    }
+
+    // Recent Journal Logs
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Recent Daemon & Firewall Logs (" + root.log-lines.length + ")";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+
+                MacButton {
+                    label: "50 lines";
+                    compact: true;
+                    active-pill: root.log-lines-limit == 50;
+                    clicked => {
+                        root.log-lines-limit = 50;
+                        root.refresh-diagnostics(50);
+                    }
+                }
+                MacButton {
+                    label: "100 lines";
+                    compact: true;
+                    active-pill: root.log-lines-limit == 100;
+                    clicked => {
+                        root.log-lines-limit = 100;
+                        root.refresh-diagnostics(100);
+                    }
+                }
+                MacButton {
+                    label: "200 lines";
+                    compact: true;
+                    active-pill: root.log-lines-limit == 200;
+                    clicked => {
+                        root.log-lines-limit = 200;
+                        root.refresh-diagnostics(200);
+                    }
+                }
+                MacButton {
+                    label: "Reload Logs";
+                    compact: true;
+                    primary: true;
+                    enabled: root.daemon-online;
+                    clicked => { root.refresh-diagnostics(root.log-lines-limit); }
+                }
+            }
+
+            GlassInput {
+                text <=> root.log-filter;
+                placeholder: "Filter recent journalctl lines…";
+                edited(txt) => { root.log-filter-changed(txt); }
+            }
+
+            Rectangle {
+                height: 260px;
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.78);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                log-scroll := ScrollView {
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                    VerticalLayout {
+                        width: log-scroll.visible-width;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        padding-left: 12px;
+                        padding-right: 20px;
+                        spacing: 4px;
+
+                        if root.log-lines.length == 0 : Text {
+                            text: root.daemon-online
+                                ? "No matching journal entries for vpnd.service / nftables.service."
+                                : "Daemon offline — live journalctl snapshot requires vpnd.sock.";
+                            color: Theme.text-muted;
+                            font-size: Theme.base-font-size - 1px;
+                            wrap: word-wrap;
+                        }
+
+                        for line in root.log-lines : Text {
+                            text: line.text;
+                            color: Theme.text-secondary;
+                            font-size: Theme.base-font-size - 2px;
+                            font-family: "monospace";
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -303,6 +303,52 @@ def _dns_query_host(sock):
         return f"ERR:{e.errno}"
 
 
+def _detect_vpnd_runtime_isolation():
+    reasons = []
+    try:
+        cg = Path("/proc/self/cgroup").read_text(errors="ignore")
+    except OSError:
+        cg = ""
+    for marker in ("/vpnddirect.slice/", "/vpndvpn.slice/", "/vpndoffline.slice/"):
+        if marker in cg:
+            reasons.append(marker.strip("/"))
+            break
+    try:
+        self_ns = os.readlink("/proc/self/ns/net")
+        host_ns = os.readlink("/proc/1/ns/net")
+        if self_ns != host_ns:
+            reasons.append(f"non-host-netns({self_ns})")
+    except OSError:
+        pass
+    return ", ".join(reasons) if reasons else None
+
+
+def _reexec_in_host_system_slice(reason: str):
+    unit = f"vpnd-selftest-host-{uuid.uuid4().hex[:8]}.service"
+    cmd = [
+        "systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet",
+        "--slice=system.slice",
+        f"--unit={unit}",
+        "-p", "Type=exec",
+        "-p", f"WorkingDirectory={os.getcwd()}",
+        "--setenv=VPND_SELFTEST_REEXEC=1",
+    ]
+    forward_keys = (
+        "SUDO_USER", "SUDO_UID", "SUDO_GID", "PATH", "LANG", "LC_ALL",
+        "TERM", "HOME", "USER", "LOGNAME", "VPND_UNINSTALL_SH",
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    )
+    for k in forward_keys:
+        v = os.environ.get(k)
+        if v:
+            cmd.append(f"--setenv={k}={v}")
+    cmd += ["--", sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    print(f"[INFO] Running inside vpnd isolation ({reason}); re-executing self-test in clean host system.slice + host netns...", flush=True)
+    res = subprocess.run(cmd)
+    sys.exit(res.returncode)
+
+
 def main():
     if os.geteuid() != 0:
         print("Run via sudo from your desktop user: sudo /usr/local/bin/vpn-selftest")
@@ -311,6 +357,10 @@ def main():
     if not target_user or target_user == "root":
         print("SUDO_USER must be a non-root desktop user")
         sys.exit(2)
+    if os.environ.get("VPND_SELFTEST_REEXEC") != "1":
+        iso_reason = _detect_vpnd_runtime_isolation()
+        if iso_reason:
+            _reexec_in_host_system_slice(iso_reason)
 
     pw = pwd.getpwnam(target_user)
     use_v6 = has_ipv6_default_route()
@@ -1244,7 +1294,15 @@ def main():
              and "UP" in l2.get("vpnd-emg1", [])
          )
          emg_all_ok = all([emg_lockdown_ok, emg_in_verify_ok, restart_broken_ok, startup_recover_ok, nic_full_ok, nic_partial_ok, host_runtime_untouched])
-         emg_detail = f"lockdown={emg_lockdown_ok}, in_verify={emg_in_verify_ok}, restart_broken={restart_broken_ok}, startup_recover={startup_recover_ok}, nic_full={nic_full_ok}, nic_partial={nic_partial_ok}, host_runtime_untouched={host_runtime_untouched}"
+         emg_detail = (
+             f"lockdown={emg_lockdown_ok}, in_verify={emg_in_verify_ok}, restart_broken={restart_broken_ok}, "
+             f"startup_recover={startup_recover_ok}, nic_full={nic_full_ok}, nic_partial={nic_partial_ok}, "
+             f"host_runtime_untouched={host_runtime_untouched}"
+             + (
+                 f"(nft={host_nft_untouched},meta={host_meta_untouched},dns={host_dns_untouched},ns={host_ns_untouched})"
+                 if not host_runtime_untouched else ""
+             )
+         )
         else:
          emg_detail = f"rc={br_res.returncode} err={br_res.stderr.strip()}"
 
@@ -2195,6 +2253,10 @@ if (repo_dir / 'lib' / 'vpnd.py').is_file():
     Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_dir / 'lib' / 'vpnd.py', '/usr/local/lib/vpnd/vpnd.py')
     os.chmod('/usr/local/lib/vpnd/vpnd.py', 0o755)
+if (repo_dir / 'lib' / 'vpnd_dbus_proxy.py').is_file():
+    Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_dir / 'lib' / 'vpnd_dbus_proxy.py', '/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
+    os.chmod('/usr/local/lib/vpnd/vpnd_dbus_proxy.py', 0o755)
 
 sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
 sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
@@ -2392,8 +2454,11 @@ subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
 repo_dir = uninst_path.parent
 src_master = (repo_dir / 'bin' / 'vpn-master') if (repo_dir / 'bin' / 'vpn-master').is_file() else Path('/usr/local/bin/vpn-master')
 src_vpnd = (repo_dir / 'lib' / 'vpnd.py') if (repo_dir / 'lib' / 'vpnd.py').is_file() else Path('/usr/local/lib/vpnd/vpnd.py')
+src_dbus_proxy = (repo_dir / 'lib' / 'vpnd_dbus_proxy.py') if (repo_dir / 'lib' / 'vpnd_dbus_proxy.py').is_file() else Path('/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
 shutil.copy2(src_master, ovl / 'saved' / 'vpn-master')
 shutil.copy2(src_vpnd, ovl / 'saved' / 'vpnd.py')
+if src_dbus_proxy.is_file():
+    shutil.copy2(src_dbus_proxy, ovl / 'saved' / 'vpnd_dbus_proxy.py')
 
 sc_state_file = ovl / 'sc_state.json'
 fake_sc = ovl / 'fake_bin' / 'systemctl'
@@ -2475,6 +2540,9 @@ def reset_sandbox(active_routed, vpnd_active=True, inject_late="", with_state=Tr
     os.chmod(master_bin, 0o755)
     shutil.copy2(ovl / 'saved' / 'vpnd.py', '/usr/local/lib/vpnd/vpnd.py')
     os.chmod('/usr/local/lib/vpnd/vpnd.py', 0o755)
+    if (ovl / 'saved' / 'vpnd_dbus_proxy.py').is_file():
+        shutil.copy2(ovl / 'saved' / 'vpnd_dbus_proxy.py', '/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
+        os.chmod('/usr/local/lib/vpnd/vpnd_dbus_proxy.py', 0o755)
     sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
     sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
     os.chmod(sync_stub, 0o755)
@@ -2702,9 +2770,9 @@ os.chmod('/run/vpnd', 0o755)
 Path('/var/lib/vpnd').mkdir(parents=True, exist_ok=True)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
 
-# Copy repo into tmpfs and stub vpn-sync-all-users + vpn-master so install.sh --activate never touches /home or live vpnd.sock
+# Copy repo into tmpfs (excluding build artifacts) and stub vpn-sync-all-users + vpn-master so install.sh --activate never touches /home or live vpnd.sock
 sandbox_repo = ovl / 'repo'
-shutil.copytree(inst_path.parent, sandbox_repo, ignore=shutil.ignore_patterns('.git'))
+shutil.copytree(inst_path.parent, sandbox_repo, ignore=shutil.ignore_patterns('.git', 'target', 'dist', '__pycache__'))
 for stub_name in ('vpn-sync-all-users', 'vpn-master'):
     sp = sandbox_repo / 'bin' / stub_name
     sp.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
@@ -2894,7 +2962,7 @@ nm_conf.parent.mkdir(parents=True, exist_ok=True)
 nm_conf.write_bytes(custom_nm_bytes)
 set_nm_state(nm_active=True, nmcli_fail=False)
 prep_uninstall_state(include_nm_vars=False)
-r9a = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--keep-nm-connectivity'], text=True, capture_output=True, env=env)
+r9a = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--keep-nm-connectivity', '--skip-manager'], text=True, capture_output=True, env=env)
 st9a = state_file.read_text(encoding='utf-8')
 keep_ok = (
     r9a.returncode == 0
@@ -2904,7 +2972,7 @@ keep_ok = (
     and 'NFT_WAS_ENABLED="disabled"' in st9a
 )
 set_nm_state(nm_active=True, nmcli_fail=False)
-r9b = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles'], text=True, capture_output=True, env=env)
+r9b = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--skip-manager'], text=True, capture_output=True, env=env)
 st9b = state_file.read_text(encoding='utf-8')
 migrate_ok = (
     r9b.returncode == 0

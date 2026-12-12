@@ -1,0 +1,614 @@
+import { Theme } from "../theme.slint";
+import {
+    AutostartItem,
+    DiscoveredAutostartItem,
+    RouteOptionItem,
+} from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    GlassInput,
+    MacButton,
+    MacChip,
+    SectionHeader,
+    StatusPill,
+} from "../components.slint";
+
+export component SettingsView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <bool> config-matches-running: true;
+    in property <string> config-error: "";
+    in property <string> autostart-error: "";
+    in property <bool> admin-busy: false;
+
+    // Structured /etc/vpnd/config.json fields (NO raw JSON editor)
+    in property <bool> config-dirty: false;
+    in property <[string]> direct-dns: [];
+    in-out property <string> new-dns-input: "";
+    in property <string> single-instance-policy: "block"; // "block" | "allow"
+    in property <string> emergency-nic-scope: "all_non_loopback"; // "all_non_loopback" | "physical_only"
+    in-out property <string> terminal-input: "";
+    in property <[string]> multi-instance-apps: [];
+    in-out property <string> new-multi-app-input: "";
+    in property <[string]> lo-tcp-ports: [];
+    in-out property <string> new-tcp-port-input: "";
+    in property <[string]> lo-udp-ports: [];
+    in-out property <string> new-udp-port-input: "";
+    in property <string> config-status-text: "";
+    in property <bool> config-status-ok: true;
+
+    // Structured /etc/vpnd/autostart.json fields
+    in property <bool> autostart-dirty: false;
+    in property <[AutostartItem]> autostart-entries: [];
+    in property <[DiscoveredAutostartItem]> discovered-autostart: [];
+    in property <[RouteOptionItem]> route-options: [];
+    in-out property <string> new-autostart-app: "";
+    in-out property <string> new-autostart-route: "global";
+    in property <string> autostart-status-text: "";
+    in property <bool> autostart-status-ok: true;
+
+    // Appearance (STRICTLY ONLY Import Theme Config and Export Theme Config)
+    in property <string> theme-status-text: "";
+    in property <bool> theme-status-ok: true;
+    in property <string> theme-metrics-text: "";
+
+    callback add-direct-dns(string);
+    callback remove-direct-dns(string);
+    callback set-single-instance-policy(string);
+    callback set-emergency-nic-scope(string);
+    callback terminal-edited(string);
+    callback add-multi-instance-app(string);
+    callback remove-multi-instance-app(string);
+    callback add-tcp-port(string);
+    callback remove-tcp-port(string);
+    callback add-udp-port(string);
+    callback remove-udp-port(string);
+    callback save-config();
+    callback discard-config();
+
+    callback add-or-update-autostart(string, string);
+    callback remove-autostart(string);
+    callback save-autostart();
+    callback discard-autostart();
+
+    callback import-theme();
+    callback export-theme();
+
+    spacing: 14px;
+
+    if !root.config-matches-running && root.daemon-online : AlertBanner {
+        severity: "warn";
+        title: "Config on Disk Differs From Running Daemon";
+        body: "Reload daemon configs from Overview or save updated configuration to apply changes.";
+    }
+
+    if root.config-error != "" || root.autostart-error != "" : AlertBanner {
+        severity: "err";
+        title: "Configuration Load Warning";
+        body: (root.config-error != "" ? root.config-error : root.autostart-error);
+    }
+
+    // 1. Direct DNS & Instance Policy
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Daemon Configuration (/etc/vpnd/config.json)";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 8px;
+
+                    if root.config-dirty : StatusPill {
+                        text: "Unsaved changes";
+                        dot-color: Theme.status-warn;
+                    }
+                    MacButton {
+                        label: "Discard";
+                        compact: true;
+                        enabled: root.config-dirty && !root.admin-busy;
+                        clicked => { root.discard-config(); }
+                    }
+                    MacButton {
+                        label: root.admin-busy ? "Saving…" : "Save Config (pkexec)";
+                        compact: true;
+                        primary: true;
+                        enabled: root.config-dirty && !root.admin-busy;
+                        clicked => { root.save-config(); }
+                    }
+                }
+            }
+
+            if root.config-status-text != "" : Text {
+                text: root.config-status-text;
+                color: root.config-status-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            SectionHeader { text: "DIRECT ROUTE DNS SERVERS (1–8 PUBLIC / NON-LOOPBACK IPS)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                for ip in root.direct-dns : MacChip {
+                    label: ip;
+                    removable: root.direct-dns.length > 1;
+                    remove-clicked => { root.remove-direct-dns(ip); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 220px;
+                    text <=> root.new-dns-input;
+                    placeholder: "e.g. 1.1.1.1 or 2606:4700::1111";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-direct-dns(txt);
+                        root.new-dns-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add DNS";
+                    compact: true;
+                    enabled: root.new-dns-input != "";
+                    clicked => {
+                        root.add-direct-dns(root.new-dns-input);
+                        root.new-dns-input = "";
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            SectionHeader { text: "SINGLE-INSTANCE POLICY"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                MacButton {
+                    label: "Block Unmanaged Duplicates (Recommended)";
+                    compact: true;
+                    active-pill: root.single-instance-policy == "block";
+                    clicked => { root.set-single-instance-policy("block"); }
+                }
+                MacButton {
+                    label: "Allow Unmanaged Duplicates";
+                    compact: true;
+                    active-pill: root.single-instance-policy == "allow";
+                    clicked => { root.set-single-instance-policy("allow"); }
+                }
+            }
+
+            SectionHeader { text: "MULTI-INSTANCE APPLICATIONS (BYPASS SINGLE-INSTANCE CHECK)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                for app in root.multi-instance-apps : MacChip {
+                    label: app;
+                    remove-clicked => { root.remove-multi-instance-app(app); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 220px;
+                    text <=> root.new-multi-app-input;
+                    placeholder: "e.g. ghostty, firefox";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-multi-instance-app(txt);
+                        root.new-multi-app-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add App";
+                    compact: true;
+                    enabled: root.new-multi-app-input != "";
+                    clicked => {
+                        root.add-multi-instance-app(root.new-multi-app-input);
+                        root.new-multi-app-input = "";
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 16px;
+                alignment: start;
+
+                VerticalLayout {
+                    width: 270px;
+                    spacing: 4px;
+                    SectionHeader { text: "TERMINAL OVERRIDE (OPTIONAL)"; }
+                    GlassInput {
+                        text <=> root.terminal-input;
+                        placeholder: "Auto-detect (or e.g. kitty --)";
+                        monospace: true;
+                        edited(txt) => { root.terminal-edited(txt); }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    SectionHeader { text: "EMERGENCY LOCKDOWN NIC SCOPE"; }
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        spacing: 6px;
+
+                        MacButton {
+                            label: "All Non-Loopback";
+                            compact: true;
+                            active-pill: root.emergency-nic-scope == "all_non_loopback";
+                            clicked => { root.set-emergency-nic-scope("all_non_loopback"); }
+                        }
+                        MacButton {
+                            label: "Physical Only";
+                            compact: true;
+                            active-pill: root.emergency-nic-scope == "physical_only";
+                            clicked => { root.set-emergency-nic-scope("physical_only"); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Loopback Ports
+            SectionHeader { text: "ALLOWED HOST LOOPBACK TCP PORTS (1–65535)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                if root.lo-tcp-ports.length == 0 : Text {
+                    text: "None configured";
+                    color: Theme.text-muted;
+                    font-size: Theme.base-font-size - 1px;
+                }
+                for p in root.lo-tcp-ports : MacChip {
+                    label: "TCP " + p;
+                    remove-clicked => { root.remove-tcp-port(p); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 160px;
+                    text <=> root.new-tcp-port-input;
+                    placeholder: "TCP port (1-65535)";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-tcp-port(txt);
+                        root.new-tcp-port-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add TCP Port";
+                    compact: true;
+                    enabled: root.new-tcp-port-input != "";
+                    clicked => {
+                        root.add-tcp-port(root.new-tcp-port-input);
+                        root.new-tcp-port-input = "";
+                    }
+                }
+            }
+
+            SectionHeader { text: "ALLOWED HOST LOOPBACK UDP PORTS (1–65535)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                if root.lo-udp-ports.length == 0 : Text {
+                    text: "None configured";
+                    color: Theme.text-muted;
+                    font-size: Theme.base-font-size - 1px;
+                }
+                for p in root.lo-udp-ports : MacChip {
+                    label: "UDP " + p;
+                    remove-clicked => { root.remove-udp-port(p); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 160px;
+                    text <=> root.new-udp-port-input;
+                    placeholder: "UDP port (1-65535)";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-udp-port(txt);
+                        root.new-udp-port-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add UDP Port";
+                    compact: true;
+                    enabled: root.new-udp-port-input != "";
+                    clicked => {
+                        root.add-udp-port(root.new-udp-port-input);
+                        root.new-udp-port-input = "";
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Autostart Policy (/etc/vpnd/autostart.json)
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Autostart Policy (/etc/vpnd/autostart.json)";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 8px;
+
+                    if root.autostart-dirty : StatusPill {
+                        text: "Unsaved changes";
+                        dot-color: Theme.status-warn;
+                    }
+                    MacButton {
+                        label: "Discard";
+                        compact: true;
+                        enabled: root.autostart-dirty && !root.admin-busy;
+                        clicked => { root.discard-autostart(); }
+                    }
+                    MacButton {
+                        label: root.admin-busy ? "Saving…" : "Save Autostart (pkexec)";
+                        compact: true;
+                        primary: true;
+                        enabled: root.autostart-dirty && !root.admin-busy;
+                        clicked => { root.save-autostart(); }
+                    }
+                }
+            }
+
+            Text {
+                text: "Unlisted XDG autostart entries are automatically hidden by vpn-sync-desktop. Add entries below to launch specific autostart apps under a fixed route.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
+            }
+
+            if root.autostart-status-text != "" : Text {
+                text: root.autostart-status-text;
+                color: root.autostart-status-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            if root.autostart-entries.length == 0 : Text {
+                text: "No autostart entries currently enabled.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+            }
+
+            for item in root.autostart-entries : Rectangle {
+                border-radius: 7px;
+                background: Theme.window-bg.with-alpha(0.5);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                FlexboxLayout {
+                    padding: 10px;
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    alignment: space-between;
+                    spacing: 8px;
+
+                    Text {
+                        text: item.app-id + "  →  " + item.route;
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        font-family: "monospace";
+                        vertical-alignment: center;
+                    }
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        spacing: 6px;
+
+                        for opt in root.route-options : MacButton {
+                            label: opt.label;
+                            compact: true;
+                            active-pill: item.route == opt.key;
+                            clicked => { root.add-or-update-autostart(item.app-id, opt.key); }
+                        }
+
+                        MacButton {
+                            label: "Remove";
+                            compact: true;
+                            danger: true;
+                            clicked => { root.remove-autostart(item.app-id); }
+                        }
+                    }
+                }
+            }
+
+            if root.discovered-autostart.length > 0 : VerticalLayout {
+                spacing: 6px;
+                SectionHeader { text: "DISCOVERED AUTOSTART DESKTOP FILES (CLICK TO PREFILL)"; }
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 6px;
+                    alignment: start;
+
+                    for disc in root.discovered-autostart : MacButton {
+                        label: disc.app-id;
+                        compact: true;
+                        active-pill: root.new-autostart-app == disc.app-id;
+                        clicked => { root.new-autostart-app = disc.app-id; }
+                    }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 220px;
+                    text <=> root.new-autostart-app;
+                    placeholder: "Autostart app_id…";
+                    monospace: true;
+                }
+
+                for opt in root.route-options : MacButton {
+                    label: opt.label;
+                    compact: true;
+                    active-pill: root.new-autostart-route == opt.key;
+                    clicked => { root.new-autostart-route = opt.key; }
+                }
+
+                MacButton {
+                    label: "Add / Update";
+                    compact: true;
+                    primary: true;
+                    enabled: root.new-autostart-app != "";
+                    clicked => {
+                        root.add-or-update-autostart(root.new-autostart-app, root.new-autostart-route);
+                        root.new-autostart-app = "";
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Appearance (STRICTLY ONLY Import Theme Config & Export Theme Config)
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Appearance";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+
+                StatusPill {
+                    text: Theme.theme-name + " (" + Theme.appearance-mode + ")";
+                    dot-color: root.theme-status-ok ? Theme.status-ok : Theme.status-warn;
+                }
+            }
+
+            Text {
+                text: "Validated theme.toml schema (clamped colors/opacity/blur/radii, zero executable code). Strictly separated from WireGuard .conf and vpnd config.json.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            if root.theme-metrics-text != "" : Text {
+                text: root.theme-metrics-text;
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 1.5px;
+                font-family: "monospace";
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 10px;
+                alignment: start;
+
+                MacButton {
+                    label: "Import Theme Config";
+                    primary: true;
+                    clicked => { root.import-theme(); }
+                }
+                MacButton {
+                    label: "Export Theme Config";
+                    clicked => { root.export-theme(); }
+                }
+            }
+
+            if root.theme-status-text != "" : Text {
+                text: root.theme-status-text;
+                color: root.theme-status-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

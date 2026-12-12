@@ -19,7 +19,7 @@ AUTOSTART_CFG = Path("/etc/vpnd/autostart.json")
 USER_APP_DIR = Path.home() / ".local/share/applications"
 USER_AUTO_DIR = Path.home() / ".config/autostart"
 BACKUP_ROOT = Path.home() / ".local/share/vpnd-desktop-backups"
-SKIP_IDS = {"vpn-picker", "vpn-tray"}
+SKIP_IDS = {"vpn-picker", "vpn-tray", "vpnd-manager"}
 
 APP_SRC_DIRS = [
     Path("/usr/share/applications"),

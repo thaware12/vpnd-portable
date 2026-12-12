@@ -164,12 +164,14 @@ impl ksni::Tray for VpndProtoTray {
             .collect();
 
         let active_children: Vec<MenuItem<Self>> = if self.snapshot.active_apps.is_empty() {
-            vec![StandardItem {
-                label: "No active routed apps".to_owned(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into()]
+            vec![
+                StandardItem {
+                    label: "No active routed apps".to_owned(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            ]
         } else {
             self.snapshot
                 .active_apps
@@ -186,12 +188,14 @@ impl ksni::Tray for VpndProtoTray {
         };
 
         let tunnel_children: Vec<MenuItem<Self>> = if self.snapshot.tunnels.is_empty() {
-            vec![StandardItem {
-                label: "No active WireGuard namespaces".to_owned(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into()]
+            vec![
+                StandardItem {
+                    label: "No active WireGuard namespaces".to_owned(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            ]
         } else {
             self.snapshot
                 .tunnels
@@ -226,14 +230,16 @@ impl ksni::Tray for VpndProtoTray {
             .into(),
             SubMenu {
                 label: "Route Radio Preview".to_owned(),
-                submenu: vec![RadioGroup {
-                    selected: self.selected_route_idx,
-                    select: Box::new(|this: &mut Self, idx| {
-                        this.selected_route_idx = idx;
-                    }),
-                    options: radio_options,
-                }
-                .into()],
+                submenu: vec![
+                    RadioGroup {
+                        selected: self.selected_route_idx,
+                        select: Box::new(|this: &mut Self, idx| {
+                            this.selected_route_idx = idx;
+                        }),
+                        options: radio_options,
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             }
             .into(),
@@ -317,7 +323,7 @@ fn main() {
     while !quit_flag.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
-        if ticks % 12 == 0 {
+        if ticks.is_multiple_of(12) {
             let next = TraySnapshot::fetch(&client);
             let _ = handle.update(|state| {
                 state.snapshot = next;

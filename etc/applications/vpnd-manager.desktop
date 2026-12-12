@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=vpnd Manager
+GenericName=Per-App VPN Manager
+Comment=Manage WireGuard routes, desktop app defaults, settings, and diagnostics
+Exec=/usr/local/bin/vpnd-manager
+Icon=preferences-system-network-symbolic
+Terminal=false
+Categories=System;Network;Settings;
+StartupNotify=false

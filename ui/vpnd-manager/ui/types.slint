@@ -1,0 +1,105 @@
+export struct RouteOptionItem {
+    key: string,
+    label: string,
+}
+
+export struct TunnelItem {
+    name: string,
+    namespace: string,
+    handshake: string,
+    rx: string,
+    tx: string,
+    addresses: string,
+    dns: string,
+}
+
+export struct ActiveAppItem {
+    unit: string,
+    app-id: string,
+    route: string,
+    namespace: string,
+}
+
+export struct DesktopAppItem {
+    app-id: string,
+    name: string,
+    comment: string,
+    source: string,
+    is-terminal: bool,
+    is-flatpak: bool,
+    is-appimage: bool,
+    is-wrapped: bool,
+    saved-default: string,
+    active-route: string,
+    active-mismatch: bool,
+}
+
+export struct ProfileItem {
+    name: string,
+    hash: string,
+    pubkey: string,
+    addresses: string,
+    dns: string,
+    mtu: string,
+    listen-port: string,
+    endpoints: string,
+    peers-summary: string,
+    has-private-key: bool,
+    has-psk: bool,
+    is-global-route: bool,
+    active-namespace: string,
+    tunnel-summary: string,
+    file-status: string,
+    file-ok: bool,
+}
+
+export struct AutostartItem {
+    app-id: string,
+    route: string,
+}
+
+export struct DiscoveredAutostartItem {
+    app-id: string,
+    name: string,
+    source: string,
+}
+
+export struct ExternalVpnItem {
+    name: string,
+    tool: string,
+    state: string,
+    detail: string,
+    interfaces: string,
+    label: string,
+}
+
+export struct ContainerItem {
+    name: string,
+    runtime: string,
+    id: string,
+    image: string,
+    state: string,
+    status: string,
+    networks: string,
+    ports: string,
+    is-gluetun: bool,
+    label: string,
+}
+
+export struct RuntimeStatusItem {
+    name: string,
+    installed: bool,
+    active: bool,
+    state: string,
+    error: string,
+}
+
+export struct FallbackEntry {
+    name: string,
+    is-dir: bool,
+    path: string,
+}
+
+export struct LogLineItem {
+    text: string,
+}

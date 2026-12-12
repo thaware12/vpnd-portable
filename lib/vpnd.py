@@ -13,6 +13,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,8 @@ BYPASS_FILE = RUN_DIR / "bypass"
 NIC_STATE_FILE = RUN_DIR / "disabled-nics.json"
 DNS_BASE = RUN_DIR / "dns"
 MIRROR_BASE = RUN_DIR / "dir-mirror"
+DBUS_PROXY_BASE = RUN_DIR / "dbus"
+DBUS_PROXY_SCRIPT = Path(__file__).resolve().parent / "vpnd_dbus_proxy.py"
 NETNS_META_FILE = RUN_DIR / "netns-meta.json"
 NETNS_ETC = Path("/etc/netns")
 NM_CONN_FILE = Path("/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf")
@@ -46,7 +49,7 @@ WG_QUICK_STRIPPED_KEYS = frozenset({
 })
 WG_ALLOWED_INTERFACE_KEYS = frozenset({"privatekey", "address", "dns", "mtu", "listenport"})
 WG_ALLOWED_PEER_KEYS = frozenset({"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"})
-SKIP_AUTOSTART_APP_IDS = frozenset({"vpn-picker", "vpn-tray"})
+SKIP_AUTOSTART_APP_IDS = frozenset({"vpn-picker", "vpn-tray", "vpnd-manager"})
 
 DEFAULT_MULTI_INSTANCE = [
     "kitty", "alacritty", "foot", "wezterm", "konsole", "gnome-terminal",
@@ -123,20 +126,30 @@ table inet app_gate {
 """
 
 DNS_PROBE_SCRIPT = (
-    "import socket, sys\n"
+    "import socket, sys, threading\n"
     "q = b'\\xab\\xcd\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01'\n"
-    "for ip in sys.argv[1:]:\n"
+    "servers = sys.argv[1:]\n"
+    "ok = [False] * len(servers)\n"
+    "def probe(idx, ip):\n"
     "    fam = socket.AF_INET6 if ':' in ip else socket.AF_INET\n"
     "    try:\n"
     "        with socket.socket(fam, socket.SOCK_DGRAM) as s:\n"
-    "            s.settimeout(2.0)\n"
+    "            s.settimeout(1.5)\n"
     "            s.sendto(q, (ip, 53))\n"
     "            data, _ = s.recvfrom(512)\n"
     "            if len(data) >= 2 and data[:2] == b'\\xab\\xcd':\n"
-    "                sys.exit(0)\n"
+    "                ok[idx] = True\n"
     "    except OSError:\n"
     "        pass\n"
-    "sys.exit(1)\n"
+    "threads = [threading.Thread(target=probe, args=(i, ip)) for i, ip in enumerate(servers)]\n"
+    "for t in threads:\n"
+    "    t.start()\n"
+    "for t in threads:\n"
+    "    t.join()\n"
+    "alive = [ip for flag, ip in zip(ok, servers) if flag]\n"
+    "for ip in alive:\n"
+    "    print(ip, flush=True)\n"
+    "sys.exit(0 if alive else 1)\n"
 )
 
 
@@ -839,6 +852,8 @@ class VPNDaemon:
         self.resolv_mode = None
         self.resolv_target = None
         self.dns_probe_cache = (None, 0.0)
+        self.dns_probe_order_cache = (None, [])
+        self.dbus_proxies = {}
         self.sets_initialized = False
         self.last_tamper_event = None
         self.running = True
@@ -883,8 +898,15 @@ class VPNDaemon:
 
     def _save_netns_meta(self):
         RUN_DIR.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.netns_meta, indent=2)
+        if NETNS_META_FILE.exists():
+            try:
+                if NETNS_META_FILE.read_text(encoding="utf-8") == payload:
+                    return
+            except OSError:
+                pass
         tmp = NETNS_META_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.netns_meta, indent=2))
+        tmp.write_text(payload)
         os.chmod(tmp, 0o600)
         tmp.replace(NETNS_META_FILE)
 
@@ -1142,6 +1164,14 @@ class VPNDaemon:
 
     def _check_direct_dns_reachability(self, servers):
         key = tuple(servers)
+        now = time.time()
+        cached_key, ok_until = self.dns_probe_cache
+        if cached_key == key and now < ok_until:
+            ord_key, cached_ordered = self.dns_probe_order_cache
+            if ord_key == key and cached_ordered:
+                return list(cached_ordered)
+            return list(servers)
+
         routable = []
         for s in servers:
             r = run_cmd(["ip", "route", "get", s], check=False)
@@ -1149,11 +1179,6 @@ class VPNDaemon:
                 routable.append(s)
         if not routable:
             raise RuntimeError(f"No kernel route to any configured direct_dns server: {servers}")
-
-        now = time.time()
-        cached_key, ok_until = self.dns_probe_cache
-        if cached_key == key and now < ok_until:
-            return
 
         tag = uuid.uuid4().hex[:8]
         probe = run_cmd([
@@ -1166,8 +1191,16 @@ class VPNDaemon:
         ], check=False)
         if probe.returncode != 0:
             self.dns_probe_cache = (None, 0.0)
+            self.dns_probe_order_cache = (None, [])
             raise RuntimeError(f"Direct DNS reachability check failed for {routable}")
+        responsive = {ln.strip() for ln in (probe.stdout or "").splitlines() if ln.strip()}
+        if responsive:
+            ordered = [s for s in servers if s in responsive] + [s for s in servers if s not in responsive]
+        else:
+            ordered = list(servers)
         self.dns_probe_cache = (key, now + 60.0)
+        self.dns_probe_order_cache = (key, ordered)
+        return ordered
 
     def prepare_direct_dns_generation(self):
         self.inspect_resolv_target()
@@ -1183,7 +1216,7 @@ class VPNDaemon:
             if ip.is_loopback:
                 raise RuntimeError(f"Loopback DNS {s} forbidden for Direct units")
 
-        self._check_direct_dns_reachability(servers)
+        ordered_servers = self._check_direct_dns_reachability(servers) or servers
 
         DNS_BASE.mkdir(parents=True, exist_ok=True)
         os.chmod(DNS_BASE, 0o755)
@@ -1192,7 +1225,7 @@ class VPNDaemon:
         gen_dir = DNS_BASE / gen_name
         tmp_dir = Path(tempfile.mkdtemp(prefix="gen-tmp-", dir=DNS_BASE))
 
-        resolv_body = "".join(f"nameserver {s}\n" for s in servers)
+        resolv_body = "".join(f"nameserver {s}\n" for s in ordered_servers)
         orig_nss = Path("/etc/nsswitch.conf")
         if orig_nss.exists():
             nss_lines = []
@@ -1383,10 +1416,13 @@ class VPNDaemon:
             self.netns_meta.pop(ns, None)
             deleted_any = True
 
+        removed_meta = False
         for ns in list(self.netns_meta.keys()):
             if ns not in self._list_netns():
                 self.netns_meta.pop(ns, None)
-        self._save_netns_meta()
+                removed_meta = True
+        if deleted_any or removed_meta:
+            self._save_netns_meta()
         return deleted_any
 
     def reconstruct_active_units(self):
@@ -1560,12 +1596,18 @@ class VPNDaemon:
             except OSError:
                 continue
 
+    @staticmethod
+    def _is_managed_direct_service_cgroup(val_str: str) -> bool:
+        return bool(
+            re.fullmatch(r"vpnddirect\.slice/(?:vpnd-direct-|vpnd-dnsprobe-).+\.service", val_str)
+        )
+
     def _get_authorized_direct_cgroups(self):
         authorized_paths = set()
         authorized_inos = set()
         res = run_cmd([
             "systemctl", "list-units", "--type=service",
-            "--state=active,activating", "--no-legend", "--plain",
+            "--state=active,activating,deactivating", "--no-legend", "--plain",
             "vpnd-direct-*.service", "vpnd-dnsprobe-*.service",
         ], check=False)
         if res.returncode != 0:
@@ -1588,7 +1630,7 @@ class VPNDaemon:
                     pass
         return authorized_paths, authorized_inos
 
-    def _purge_stale_direct_cgroups(self):
+    def _purge_stale_direct_cgroups(self, managed_service_only: bool = False):
         authorized_paths, authorized_inos = self._get_authorized_direct_cgroups()
 
         nft_res = run_cmd(["nft", "-j", "list", "set", "inet", "app_gate", "direct_cgroups"], check=False)
@@ -1610,12 +1652,22 @@ class VPNDaemon:
                 val_str = str(val).lstrip("/")
                 if val_str in authorized_paths or val_str in authorized_inos:
                     continue
-                elem_expr = f'{{ "{val}" }}' if isinstance(val, str) else f"{{ {val} }}"
+                if managed_service_only:
+                    if isinstance(val, str) and not self._is_managed_direct_service_cgroup(val_str):
+                        continue
+                    if not isinstance(val, str) and not isinstance(val, int):
+                        continue
+                elem_expr = f"{{ {val} }}" if (isinstance(val, int) or val_str.isdigit()) else f'{{ "{val}" }}'
                 del_res = run_cmd(
                     ["nft", "delete", "element", "inet", "app_gate", "direct_cgroups", elem_expr],
                     check=False,
                 )
                 if del_res.returncode != 0:
+                    # Systemd may have finished removing the element or its cgroup dir concurrently
+                    remaining_now = self._get_nft_direct_elems()
+                    if val_str not in remaining_now:
+                        purged.append(f"cleared concurrently removed @direct_cgroups entry: {val}")
+                        continue
                     raise RuntimeError(
                         f"Failed to evict stale @direct_cgroups entry '{val}': {del_res.stderr.strip()}"
                     )
@@ -1791,8 +1843,81 @@ class VPNDaemon:
         self._cleanup_unused_dns_gens()
         if self._cleanup_unused_vpn_netns():
             self._ensure_nft_endpoints()
+        # Sweep any legitimate vpnd-direct/dnsprobe unit entries that exited during reconcile
+        issues.extend(self._purge_stale_direct_cgroups(managed_service_only=True))
         self.verify_firewall_integrity(check_sets=True)
         return issues
+
+    def _ensure_direct_dbus_proxy(self, uid: int, gid: int, upstream_bus: str) -> str:
+        if not DBUS_PROXY_SCRIPT.exists():
+            raise RuntimeError(f"Missing Direct D-Bus filter proxy script: {DBUS_PROXY_SCRIPT}")
+        DBUS_PROXY_BASE.mkdir(parents=True, exist_ok=True)
+        os.chmod(DBUS_PROXY_BASE, 0o755)
+        uid_dir = DBUS_PROXY_BASE / str(uid)
+        uid_dir.mkdir(parents=True, exist_ok=True)
+        os.chown(uid_dir, uid, gid)
+        os.chmod(uid_dir, 0o700)
+
+        listen_path = str(uid_dir / "bus")
+        existing = self.dbus_proxies.get(uid)
+        if existing:
+            proc = existing["proc"]
+            if (
+                proc.poll() is None
+                and existing.get("upstream") == upstream_bus
+                and existing.get("listen") == listen_path
+                and os.path.exists(listen_path)
+            ):
+                return listen_path
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+            except Exception:
+                pass
+            self.dbus_proxies.pop(uid, None)
+
+        proc = subprocess.Popen(
+            [sys.executable, str(DBUS_PROXY_SCRIPT), "--listen", listen_path, "--upstream", upstream_bus],
+            user=uid,
+            group=gid,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Direct D-Bus filter proxy exited prematurely (rc={proc.returncode})")
+            if os.path.exists(listen_path):
+                self.dbus_proxies[uid] = {
+                    "proc": proc,
+                    "listen": listen_path,
+                    "upstream": upstream_bus,
+                }
+                return listen_path
+            time.sleep(0.02)
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+        raise RuntimeError(f"Timed out waiting for Direct D-Bus filter proxy socket: {listen_path}")
+
+    def _stop_dbus_proxies(self) -> None:
+        for uid, entry in list(self.dbus_proxies.items()):
+            proc = entry.get("proc")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            self.dbus_proxies.pop(uid, None)
 
     def reload_profiles(self):
         with self.lock:
@@ -1905,6 +2030,20 @@ class VPNDaemon:
             self._check_unmanaged_instance(uid, app_id, argv)
 
         uid_tag = uuid.uuid4().hex[:8]
+        proxy_sock = None
+        upstream_bus = None
+        if route == "direct" and uid != 0 and (env_in.get("DBUS_SESSION_BUS_ADDRESS") or env_in.get("XDG_RUNTIME_DIR")):
+            lib_dir = str(Path(__file__).resolve().parent)
+            if lib_dir not in sys.path:
+                sys.path.insert(0, lib_dir)
+            import vpnd_dbus_proxy
+            candidate_bus = vpnd_dbus_proxy.resolve_unix_bus_path(
+                env_in.get("DBUS_SESSION_BUS_ADDRESS"), uid=uid
+            )
+            if candidate_bus and os.path.exists(candidate_bus):
+                upstream_bus = candidate_bus
+                proxy_sock = self._ensure_direct_dbus_proxy(uid, pw.pw_gid, upstream_bus)
+
         base_cmd = [
             "systemd-run", "--system", "--collect",
             "-p", "Type=exec",
@@ -1916,6 +2055,8 @@ class VPNDaemon:
             "-p", f"Environment=USER={user}",
         ]
         for k in allowed_env:
+            if k == "DBUS_SESSION_BUS_ADDRESS" and proxy_sock:
+                continue
             if k in env_in and env_in[k]:
                 base_cmd += ["-p", f"Environment={k}={env_in[k]}"]
 
@@ -1930,6 +2071,17 @@ class VPNDaemon:
                 "-p", "NFTSet=cgroup:inet:app_gate:direct_cgroups",
                 "-p", f"BindReadOnlyPaths={nss_bind}",
             ]
+            if proxy_sock and upstream_bus:
+                cmd += ["-p", f"Environment=DBUS_SESSION_BUS_ADDRESS=unix:path={proxy_sock}"]
+                if proxy_sock != upstream_bus:
+                    cmd += ["-p", f"BindPaths={proxy_sock}:{upstream_bus}"]
+            if uid != 0 and (env_in.get("DBUS_SESSION_BUS_ADDRESS") or env_in.get("XDG_RUNTIME_DIR")):
+                systemd_dirs = [f"/run/user/{uid}/systemd", "/run/systemd/io.systemd.Manager"]
+                xdg_rt = (env_in.get("XDG_RUNTIME_DIR") or "").rstrip("/")
+                if xdg_rt and f"{xdg_rt}/systemd" not in systemd_dirs:
+                    systemd_dirs.append(f"{xdg_rt}/systemd")
+                for sd_path in systemd_dirs:
+                    cmd += ["-p", f"InaccessiblePaths=-{sd_path}"]
             for b in dns_binds:
                 cmd += ["-p", f"BindReadOnlyPaths={b}"]
             cmd += ["--"] + argv
@@ -2741,6 +2893,16 @@ class VPNDaemon:
                 return {"ok": True, "state": self.state}
             if act == "set_app_default":
                 app_id = req["app_id"]
+                if (
+                    not isinstance(app_id, str)
+                    or not app_id
+                    or len(app_id) > 128
+                    or "/" in app_id
+                    or any(c.isspace() or ord(c) < 32 for c in app_id)
+                ):
+                    return {"ok": False, "error": "Invalid app_id"}
+                if app_id in SKIP_AUTOSTART_APP_IDS:
+                    return {"ok": False, "error": f"App '{app_id}' is managed by vpnd"}
                 r = req["route"]
                 if r is None:
                     self.state["app_defaults"].pop(app_id, None)
@@ -2794,12 +2956,25 @@ class VPNDaemon:
             with self.lock:
                 try:
                     try:
-                        self.verify_firewall_integrity()
+                        try:
+                            self.verify_firewall_integrity()
+                        except Exception as fw_err:
+                            # If only exited vpnd-direct/dnsprobe unit handles remain in @direct_cgroups,
+                            # sweep those first before escalating to a full ruleset restore.
+                            if "Unauthorized @direct_cgroups entry detected:" in str(fw_err):
+                                self._purge_stale_direct_cgroups(managed_service_only=True)
+                                self.verify_firewall_integrity()
+                            else:
+                                raise
                     except Exception as fw_err:
                         print(f"[vpnd] Firewall tamper detected ({fw_err}); restoring trusted ruleset...", flush=True)
                         self.restore_trusted_firewall(str(fw_err))
                     if tick % 3 == 0:
-                        self.reconcile_runtime(resync_direct=False)
+                        try:
+                            self.reconcile_runtime(resync_direct=False)
+                        except Exception as rec_err:
+                            print(f"[vpnd] Runtime reconcile integrity failure ({rec_err}); restoring trusted ruleset...", flush=True)
+                            self.restore_trusted_firewall(str(rec_err))
                     if any(m.get("route") == "direct" for m in self.active_units.values()):
                         self.reconstruct_active_units()
                         now = time.monotonic()
@@ -2862,9 +3037,12 @@ class VPNDaemon:
         threading.Thread(target=self.watchdog_loop, daemon=True).start()
         sd_notify("READY=1")
 
-        while self.running:
-            conn, _ = srv.accept()
-            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+        try:
+            while self.running:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+        finally:
+            self._stop_dbus_proxies()
 
     def _handle_conn(self, conn):
         try:

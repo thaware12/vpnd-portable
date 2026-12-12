@@ -1,0 +1,372 @@
+import { Theme } from "../theme.slint";
+import { ProfileItem } from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    GlassInput,
+    KeyValueRow,
+    MacButton,
+    MacSwitch,
+    SectionHeader,
+    StatusPill,
+} from "../components.slint";
+
+export component ProfilesView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <bool> pending-reload: false;
+    in property <[string]> profile-errors: [];
+    in property <[ProfileItem]> profiles: [];
+    in property <bool> admin-busy: false;
+    in property <string> profile-action-status: "";
+    in property <bool> profile-action-ok: true;
+
+    // Safe .conf preview & import state (never holds PrivateKey)
+    in property <bool> preview-loaded: false;
+    in property <string> preview-error: "";
+    in property <string> preview-file-path: "";
+    in-out property <string> import-name-input: "";
+    in-out property <bool> import-overwrite: false;
+    in property <bool> import-name-collision: false;
+    in property <string> preview-pubkey: "-";
+    in property <string> preview-addresses: "-";
+    in property <string> preview-dns: "-";
+    in property <string> preview-mtu: "-";
+    in property <string> preview-listen-port: "-";
+    in property <string> preview-endpoints: "-";
+    in property <string> preview-peers-summary: "-";
+    in property <string> preview-stripped: "None";
+    in property <string> preview-warnings: "None";
+    in property <string> preview-private-key-badge: "Pending";
+    in property <string> preview-psk-badge: "None";
+
+    callback pick-conf-portal();
+    callback pick-conf-fallback();
+    callback install-previewed-profile(string, bool);
+    callback clear-preview();
+    callback set-global-profile(string);
+    callback request-remove-profile(string);
+    callback reload-profiles();
+    callback import-name-edited(string);
+
+    spacing: 14px;
+
+    if root.pending-reload : AlertBanner {
+        severity: "warn";
+        title: "Profiles on Disk Differ From Running Daemon";
+        body: "Click Reload Daemon to synchronize WireGuard namespaces and firewall endpoint sets with /etc/vpnd/profiles/.";
+        action-label: "Reload Daemon";
+        action-clicked => { root.reload-profiles(); }
+    }
+
+    if root.profile-errors.length > 0 : AlertBanner {
+        severity: "err";
+        title: "Profile Load Warnings";
+        body: "One or more .conf files in /etc/vpnd/profiles/ failed validation (secrets redacted). Check Diagnostics for details.";
+    }
+
+    if root.profile-action-status != "" : AlertBanner {
+        severity: root.profile-action-ok ? "ok" : "err";
+        title: root.profile-action-ok ? "Profile Action Complete" : "Profile Action Failed";
+        body: root.profile-action-status;
+    }
+
+    // Import & Safe Validation Card
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Import WireGuard Profile (.conf)";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: "Validates .conf safely via /usr/local/bin/vpn-admin --file (PrivateKey never enters GUI memory), strips wg-quick scripts, then installs at 0600 root:root via pkexec.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                MacButton {
+                    label: "Choose .conf File";
+                    primary: true;
+                    enabled: !root.admin-busy;
+                    clicked => { root.pick-conf-portal(); }
+                }
+                MacButton {
+                    label: "Built-in File Picker";
+                    enabled: !root.admin-busy;
+                    clicked => { root.pick-conf-fallback(); }
+                }
+                if root.preview-loaded : MacButton {
+                    label: "Clear Preview";
+                    enabled: !root.admin-busy;
+                    clicked => { root.clear-preview(); }
+                }
+            }
+
+            if root.preview-file-path != "" : KeyValueRow {
+                label: "Selected File";
+                value: root.preview-file-path;
+                monospace: true;
+            }
+
+            if root.preview-error != "" : Text {
+                text: "Validation rejected: " + root.preview-error;
+                color: Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Sanitized Preview & Install Confirmation Card
+    if root.preview-loaded : GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Sanitized Profile Preview";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 6px;
+
+                    StatusPill {
+                        text: root.preview-private-key-badge;
+                        dot-color: Theme.status-ok;
+                    }
+                    StatusPill {
+                        text: root.preview-psk-badge;
+                        dot-color: Theme.accent;
+                    }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 10px;
+                alignment: start;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    width: 240px;
+                    SectionHeader { text: "TARGET PROFILE NAME (1-12 CHARS)"; }
+                    GlassInput {
+                        text <=> root.import-name-input;
+                        placeholder: "e.g. mullvad1";
+                        monospace: true;
+                        edited(txt) => { root.import-name-edited(txt); }
+                    }
+                }
+
+                if root.import-name-collision : HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked <=> root.import-overwrite;
+                    }
+                    Text {
+                        text: "Overwrite existing '" + root.import-name-input + ".conf'";
+                        color: Theme.status-warn;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                MacButton {
+                    label: root.admin-busy ? "Installing…" : "Install Profile (pkexec)";
+                    primary: true;
+                    enabled: !root.admin-busy && root.import-name-input != "" && (!root.import-name-collision || root.import-overwrite);
+                    clicked => {
+                        root.install-previewed-profile(root.import-name-input, root.import-overwrite);
+                    }
+                }
+            }
+
+            KeyValueRow {
+                label: "Interface PublicKey";
+                value: root.preview-pubkey;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Tunnel Addresses";
+                value: root.preview-addresses;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Tunnel DNS";
+                value: root.preview-dns;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "MTU / ListenPort";
+                value: root.preview-mtu + " / " + root.preview-listen-port;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Numeric Endpoints";
+                value: root.preview-endpoints;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Peers";
+                value: root.preview-peers-summary;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Stripped Directives";
+                value: root.preview-stripped;
+                value-color: root.preview-stripped == "None" ? Theme.text-secondary : Theme.status-warn;
+            }
+            KeyValueRow {
+                label: "Warnings";
+                value: root.preview-warnings;
+                value-color: root.preview-warnings == "None" ? Theme.text-secondary : Theme.status-warn;
+            }
+        }
+    }
+
+    // Installed Profiles List
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Installed Profiles (" + root.profiles.length + ")";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                MacButton {
+                    label: "Reload Profiles";
+                    compact: true;
+                    enabled: root.daemon-online && !root.admin-busy;
+                    clicked => { root.reload-profiles(); }
+                }
+            }
+
+            if root.profiles.length == 0 : Text {
+                text: root.daemon-online
+                    ? "No WireGuard profiles installed in /etc/vpnd/profiles/."
+                    : "Daemon is offline; installed profile list unavailable over vpnd.sock.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for prof in root.profiles : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: prof.is-global-route ? Theme.accent.with-alpha(0.5) : Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 13px;
+                    spacing: 8px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: prof.name + ".conf";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size + 0.5px;
+                            font-weight: 700;
+                            font-family: "monospace";
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            if prof.is-global-route : StatusPill {
+                                text: "Global Route";
+                                dot-color: Theme.accent;
+                            }
+                            StatusPill {
+                                text: prof.has-private-key ? "PrivateKey: Hidden" : "PrivateKey: Missing";
+                                dot-color: prof.has-private-key ? Theme.status-ok : Theme.status-err;
+                            }
+                            StatusPill {
+                                text: prof.file-status;
+                                dot-color: prof.file-ok ? Theme.status-ok : Theme.status-warn;
+                            }
+                            if !prof.is-global-route : MacButton {
+                                label: "Set Global";
+                                compact: true;
+                                enabled: root.daemon-online && !root.admin-busy;
+                                clicked => { root.set-global-profile(prof.name); }
+                            }
+                            MacButton {
+                                label: "Remove";
+                                compact: true;
+                                danger: true;
+                                enabled: !root.admin-busy;
+                                clicked => { root.request-remove-profile(prof.name); }
+                            }
+                        }
+                    }
+
+                    KeyValueRow {
+                        label: "PublicKey";
+                        value: prof.pubkey;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Addresses / DNS";
+                        value: prof.addresses + "  |  DNS: " + prof.dns;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Endpoints";
+                        value: prof.endpoints;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Peers";
+                        value: prof.peers-summary;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Tunnel / Namespace";
+                        value: (prof.active-namespace != "" ? prof.active-namespace : "-") + " · " + prof.tunnel-summary;
+                        monospace: true;
+                    }
+                }
+            }
+        }
+    }
+}

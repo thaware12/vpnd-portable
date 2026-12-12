@@ -1,0 +1,975 @@
+use slint::{ModelRc, SharedString, VecModel};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use vpnd_core::{
+    AutostartDesktopEntry, ConfigSnapshot, DesktopAppEntry, DetailsBody, DiagnosticsSnapshot,
+    ExternalSnapshot, MasterSnapshot, MasterStateKind, ProfileMeta, ProfilesSnapshot,
+    StatusResponse, VpndClient, VpndConfig, discover_autostart_apps, discover_desktop_apps,
+    read_master_snapshot,
+};
+
+use crate::{
+    ActiveAppItem, AppWindow, AutostartItem, ContainerItem, DesktopAppItem,
+    DiscoveredAutostartItem, ExternalVpnItem, LogLineItem, ProfileItem, RouteOptionItem,
+    RuntimeStatusItem, TunnelItem,
+};
+
+#[derive(Debug, Default)]
+pub struct ControllerState {
+    pub master: MasterSnapshot,
+    pub daemon_online: bool,
+    pub daemon_error: Option<String>,
+    pub status: Option<StatusResponse>,
+    pub details: Option<DetailsBody>,
+    pub profiles: Option<ProfilesSnapshot>,
+    pub config_snap: Option<ConfigSnapshot>,
+    pub diagnostics: Option<DiagnosticsSnapshot>,
+    pub external: Option<ExternalSnapshot>,
+    pub discovered_apps: Vec<DesktopAppEntry>,
+    pub discovered_autostart: Vec<AutostartDesktopEntry>,
+
+    pub saved_config: VpndConfig,
+    pub draft_config: VpndConfig,
+    pub config_dirty: bool,
+
+    pub saved_autostart: BTreeMap<String, String>,
+    pub draft_autostart: BTreeMap<String, String>,
+    pub autostart_dirty: bool,
+
+    pub preview_file_path: Option<PathBuf>,
+    pub existing_profile_names: Vec<String>,
+
+    pub apps_search: String,
+    pub apps_filter: i32,
+    pub diag_log_limit: u16,
+    pub diag_log_filter: String,
+}
+
+#[derive(Debug)]
+pub struct FetchedBundle {
+    pub master: MasterSnapshot,
+    pub status: Result<StatusResponse, String>,
+    pub details: Option<DetailsBody>,
+    pub profiles: Option<ProfilesSnapshot>,
+    pub config_snap: Option<ConfigSnapshot>,
+    pub diagnostics: Option<DiagnosticsSnapshot>,
+    pub external: Option<ExternalSnapshot>,
+    pub discovered_apps: Vec<DesktopAppEntry>,
+    pub discovered_autostart: Vec<AutostartDesktopEntry>,
+}
+
+pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool) -> FetchedBundle {
+    let master = read_master_snapshot();
+    let discovered_apps = discover_desktop_apps();
+    let discovered_autostart = discover_autostart_apps();
+
+    let status_res = client.status().map_err(|e| e.to_string());
+    if status_res.is_err() {
+        return FetchedBundle {
+            master,
+            status: status_res,
+            details: None,
+            profiles: None,
+            config_snap: None,
+            diagnostics: None,
+            external: None,
+            discovered_apps,
+            discovered_autostart,
+        };
+    }
+
+    let details = client.details().ok().and_then(|d| d.details);
+    let profiles = client.get_profiles().ok();
+    let config_snap = client.get_config().ok();
+    let (diagnostics, external) = if include_heavy {
+        (
+            client.get_diagnostics(log_lines).ok(),
+            client.get_external().ok(),
+        )
+    } else {
+        (None, None)
+    };
+
+    FetchedBundle {
+        master,
+        status: status_res,
+        details,
+        profiles,
+        config_snap,
+        diagnostics,
+        external,
+        discovered_apps,
+        discovered_autostart,
+    }
+}
+
+pub fn default_theme_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("vpnd-manager").join("theme.toml"));
+    }
+    std::env::var_os("HOME").filter(|s| !s.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("vpnd-manager")
+            .join("theme.toml")
+    })
+}
+
+pub fn fmt_bytes(n: u64) -> String {
+    let mut v = n as f64;
+    for unit in ["B", "KiB", "MiB", "GiB"] {
+        if v < 1024.0 {
+            return format!("{v:.1} {unit}");
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1} TiB")
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
+    st.master = bundle.master;
+    st.discovered_apps = bundle.discovered_apps;
+    st.discovered_autostart = bundle.discovered_autostart;
+
+    match bundle.status {
+        Ok(s) => {
+            st.daemon_online = true;
+            st.daemon_error = None;
+            st.existing_profile_names = s.profiles.clone();
+            st.status = Some(s);
+        }
+        Err(err) => {
+            st.daemon_online = false;
+            st.daemon_error = Some(err);
+            st.status = None;
+        }
+    }
+    if bundle.details.is_some() {
+        st.details = bundle.details;
+    } else if !st.daemon_online {
+        st.details = None;
+    }
+    if let Some(p) = bundle.profiles {
+        st.existing_profile_names = p.profiles.iter().filter_map(|m| m.name.clone()).collect();
+        st.profiles = Some(p);
+    } else if !st.daemon_online {
+        st.profiles = None;
+    }
+    if let Some(c) = bundle.config_snap {
+        st.saved_config = c.config.clone();
+        if !st.config_dirty {
+            st.draft_config = c.config.clone();
+        }
+        st.saved_autostart = c.autostart.clone();
+        if !st.autostart_dirty {
+            st.draft_autostart = c.autostart.clone();
+        }
+        st.config_snap = Some(c);
+    }
+    if bundle.diagnostics.is_some() {
+        st.diagnostics = bundle.diagnostics;
+    } else if !st.daemon_online {
+        st.diagnostics = None;
+    }
+    if bundle.external.is_some() {
+        st.external = bundle.external;
+    } else if !st.daemon_online {
+        st.external = None;
+    }
+}
+
+pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
+    ui.set_master_state_raw(SharedString::from(st.master.raw_state.as_str()));
+    ui.set_master_state_label(SharedString::from(st.master.kind.label()));
+    ui.set_master_reason(SharedString::from(st.master.reason.as_str()));
+    let nics_model: Vec<SharedString> = st
+        .master
+        .pending_disabled_nics
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    ui.set_pending_disabled_nics(ModelRc::from(Rc::new(VecModel::from(nics_model))));
+
+    ui.set_daemon_online(st.daemon_online);
+
+    if let Some(ref status) = st.status {
+        ui.set_daemon_status_text(SharedString::from(format!(
+            "Connected to /run/vpnd/vpnd.sock · {} profile(s) · {} active unit(s)",
+            status.profiles.len(),
+            status.active_units.len()
+        )));
+        ui.set_firewall_ok(status.firewall_ok);
+        ui.set_firewall_text(SharedString::from(if status.firewall_ok {
+            format!(
+                "ACTIVE (inet app_gate · cgroup lvl {})",
+                status.direct_cgroup_level.unwrap_or(0)
+            )
+        } else {
+            status
+                .firewall_error
+                .clone()
+                .unwrap_or_else(|| "ERROR".to_owned())
+        }));
+        ui.set_direct_cgroups_ok(status.direct_cgroups_ok);
+        ui.set_direct_cgroups_text(SharedString::from(if status.direct_cgroups_ok {
+            "OK".to_owned()
+        } else {
+            format!("DEGRADED ({} missing)", status.missing_direct_cgroups.len())
+        }));
+
+        ui.set_global_enabled(status.state.global_enabled);
+        ui.set_global_route(SharedString::from(status.state.global_route.as_str()));
+        ui.set_effective_global(SharedString::from(status.effective_global.as_str()));
+        ui.set_follow_global(status.state.follow_global);
+        ui.set_always_open_picker(status.state.always_open_picker);
+
+        let mut g_opts = Vec::new();
+        for prof in &status.profiles {
+            g_opts.push(RouteOptionItem {
+                key: SharedString::from(prof.as_str()),
+                label: SharedString::from(format!("{prof}.conf")),
+            });
+        }
+        g_opts.push(RouteOptionItem {
+            key: SharedString::from("direct"),
+            label: SharedString::from("Direct Internet"),
+        });
+        g_opts.push(RouteOptionItem {
+            key: SharedString::from("offline"),
+            label: SharedString::from("No Internet"),
+        });
+        ui.set_global_route_options(ModelRc::from(Rc::new(VecModel::from(g_opts.clone()))));
+
+        let mut app_opts = Vec::with_capacity(g_opts.len() + 1);
+        app_opts.push(RouteOptionItem {
+            key: SharedString::from("global"),
+            label: SharedString::from("Global"),
+        });
+        app_opts.extend(g_opts);
+        ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(app_opts))));
+
+        let active_items: Vec<ActiveAppItem> = status
+            .active_units
+            .iter()
+            .map(|(unit, u)| ActiveAppItem {
+                unit: SharedString::from(unit.as_str()),
+                app_id: SharedString::from(u.app_id.as_str()),
+                route: SharedString::from(u.route.as_str()),
+                namespace: SharedString::from(u.ns.as_deref().unwrap_or("")),
+            })
+            .collect();
+        ui.set_active_apps(ModelRc::from(Rc::new(VecModel::from(active_items))));
+    } else {
+        let offline_msg = match st.master.kind {
+            MasterStateKind::OffBypass => {
+                "Master OFF — vpnd.service stopped (bypass active for new launches)".to_owned()
+            }
+            MasterStateKind::Degraded
+            | MasterStateKind::Transitioning
+            | MasterStateKind::Untrusted => {
+                format!(
+                    "Master {} — Fail-Closed ({})",
+                    st.master.kind.label(),
+                    st.master.reason
+                )
+            }
+            MasterStateKind::On => format!(
+                "Daemon offline (Fail-Closed): {}",
+                st.daemon_error.as_deref().unwrap_or("unreachable")
+            ),
+        };
+        ui.set_daemon_status_text(SharedString::from(offline_msg));
+        ui.set_firewall_ok(false);
+        ui.set_firewall_text(SharedString::from(
+            if st.master.kind == MasterStateKind::OffBypass {
+                "Stopped (Master OFF)"
+            } else {
+                "Unavailable"
+            },
+        ));
+        ui.set_direct_cgroups_ok(false);
+        ui.set_direct_cgroups_text(SharedString::from("-"));
+        ui.set_effective_global(SharedString::from(
+            if st.master.kind == MasterStateKind::OffBypass {
+                "bypass"
+            } else {
+                "offline"
+            },
+        ));
+        ui.set_active_apps(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+
+        let fallback_opts = vec![
+            RouteOptionItem {
+                key: SharedString::from("global"),
+                label: SharedString::from("Global"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("offline"),
+                label: SharedString::from("No Internet"),
+            },
+        ];
+        ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(fallback_opts))));
+    }
+
+    // Tunnels
+    let tunnel_items: Vec<TunnelItem> = st
+        .details
+        .as_ref()
+        .map(|d| {
+            d.tunnels
+                .iter()
+                .map(|(name, t)| TunnelItem {
+                    name: SharedString::from(name.as_str()),
+                    namespace: SharedString::from(t.namespace.as_deref().unwrap_or("-")),
+                    handshake: SharedString::from(
+                        t.handshake_age_s
+                            .map(|s| format!("{s}s ago"))
+                            .unwrap_or_else(|| "no handshake".to_owned()),
+                    ),
+                    rx: SharedString::from(fmt_bytes(t.rx_bytes)),
+                    tx: SharedString::from(fmt_bytes(t.tx_bytes)),
+                    addresses: SharedString::from(if t.addresses.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        t.addresses.join(", ")
+                    }),
+                    dns: SharedString::from(if t.dns.is_empty() {
+                        "None".to_owned()
+                    } else {
+                        t.dns.join(", ")
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ui.set_tunnels(ModelRc::from(Rc::new(VecModel::from(tunnel_items))));
+
+    // Profiles
+    if let Some(ref prof_snap) = st.profiles {
+        ui.set_pending_reload(prof_snap.pending_reload);
+        let errs: Vec<SharedString> = prof_snap
+            .profile_errors
+            .iter()
+            .map(|e| SharedString::from(e.as_str()))
+            .collect();
+        ui.set_profile_errors(ModelRc::from(Rc::new(VecModel::from(errs))));
+        let p_items: Vec<ProfileItem> = prof_snap
+            .profiles
+            .iter()
+            .map(profile_meta_to_item)
+            .collect();
+        ui.set_profiles(ModelRc::from(Rc::new(VecModel::from(p_items))));
+    } else {
+        ui.set_pending_reload(false);
+        ui.set_profile_errors(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_profiles(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+    }
+
+    sync_apps_list_to_ui(ui, st);
+    sync_config_draft_to_ui(ui, st);
+    sync_autostart_draft_to_ui(ui, st);
+    sync_external_to_ui(ui, st);
+    sync_diagnostics_to_ui(ui, st);
+}
+
+fn profile_meta_to_item(m: &ProfileMeta) -> ProfileItem {
+    let mut eps: Vec<String> = m
+        .endpoints_v4
+        .iter()
+        .map(|e| format!("{}:{}", e.ip, e.port))
+        .collect();
+    eps.extend(
+        m.endpoints_v6
+            .iter()
+            .map(|e| format!("[{}]:{}", e.ip, e.port)),
+    );
+    let peers_summary = if m.peers.is_empty() {
+        "-".to_owned()
+    } else {
+        m.peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "#{} key={} allowed={}",
+                    i + 1,
+                    p.public_key.as_deref().unwrap_or("-"),
+                    p.allowed_ips.join(",")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let tun_summary = match &m.tunnel {
+        Some(t) => {
+            let age = t
+                .handshake_age_s
+                .map(|s| format!("{s}s ago"))
+                .unwrap_or_else(|| "no handshake".to_owned());
+            format!(
+                "handshake {age}, ↓{} ↑{}",
+                fmt_bytes(t.rx_bytes),
+                fmt_bytes(t.tx_bytes)
+            )
+        }
+        None => "no tunnel".to_owned(),
+    };
+    let mode_txt = m.file_mode.as_deref().unwrap_or("?");
+    let uid_ok = m.file_uid_ok == Some(true);
+    let file_ok = mode_txt == "0600" && uid_ok;
+    let file_status = format!(
+        "mode {mode_txt} ({})",
+        if uid_ok { "root:root" } else { "check owner" }
+    );
+
+    ProfileItem {
+        name: SharedString::from(m.name.as_deref().unwrap_or("-")),
+        hash: SharedString::from(m.hash.as_str()),
+        pubkey: SharedString::from(m.interface_public_key.as_deref().unwrap_or("-")),
+        addresses: SharedString::from(if m.addresses.is_empty() {
+            "-".to_owned()
+        } else {
+            m.addresses.join(", ")
+        }),
+        dns: SharedString::from(if m.dns.is_empty() {
+            "None".to_owned()
+        } else {
+            m.dns.join(", ")
+        }),
+        mtu: SharedString::from(m.mtu.to_string()),
+        listen_port: SharedString::from(
+            m.listen_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "Auto".to_owned()),
+        ),
+        endpoints: SharedString::from(if eps.is_empty() {
+            "-".to_owned()
+        } else {
+            eps.join(", ")
+        }),
+        peers_summary: SharedString::from(peers_summary),
+        has_private_key: m.has_private_key,
+        has_psk: m.has_preshared_key,
+        is_global_route: m.is_global_route,
+        active_namespace: SharedString::from(m.active_namespace.as_deref().unwrap_or("")),
+        tunnel_summary: SharedString::from(tun_summary),
+        file_status: SharedString::from(file_status),
+        file_ok,
+    }
+}
+
+pub fn build_desktop_app_items(st: &ControllerState) -> (Vec<DesktopAppItem>, usize) {
+    let app_defaults = st
+        .status
+        .as_ref()
+        .map(|s| &s.state.app_defaults)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut active_by_app: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref status) = st.status {
+        for u in status.active_units.values() {
+            active_by_app
+                .entry(u.app_id.clone())
+                .or_insert_with(|| u.route.clone());
+        }
+    }
+
+    let mut known_ids: BTreeSet<String> = BTreeSet::new();
+    let mut combined: Vec<DesktopAppEntry> = Vec::with_capacity(st.discovered_apps.len());
+    for entry in &st.discovered_apps {
+        known_ids.insert(entry.app_id.clone());
+        combined.push(entry.clone());
+    }
+    for app_id in app_defaults.keys().chain(active_by_app.keys()) {
+        if !known_ids.contains(app_id) {
+            known_ids.insert(app_id.clone());
+            combined.push(DesktopAppEntry {
+                app_id: app_id.clone(),
+                name: app_id.clone(),
+                comment: "Configured or running outside standard .desktop directories".to_owned(),
+                exec: String::new(),
+                is_terminal: false,
+                is_flatpak: false,
+                is_appimage: false,
+                is_wrapped: false,
+                source: "Custom".to_owned(),
+            });
+        }
+    }
+
+    let total = combined.len();
+    let query = st.apps_search.trim().to_ascii_lowercase();
+    let eff_global = st
+        .status
+        .as_ref()
+        .map(|s| s.effective_global.as_str())
+        .unwrap_or("direct");
+    let follow_global = st
+        .status
+        .as_ref()
+        .map(|s| s.state.follow_global)
+        .unwrap_or(false);
+
+    let mut items = Vec::new();
+    for entry in combined {
+        let saved_default = app_defaults.get(&entry.app_id).cloned().unwrap_or_default();
+        let active_route = active_by_app
+            .get(&entry.app_id)
+            .cloned()
+            .unwrap_or_default();
+
+        if !query.is_empty()
+            && !entry.name.to_ascii_lowercase().contains(&query)
+            && !entry.app_id.to_ascii_lowercase().contains(&query)
+        {
+            continue;
+        }
+        match st.apps_filter {
+            1 if saved_default.is_empty() => continue,
+            2 if active_route.is_empty() => continue,
+            3 if entry.is_wrapped || entry.source == "Custom" => continue,
+            _ => {}
+        }
+
+        let target_effective = if follow_global || saved_default == "global" {
+            eff_global
+        } else {
+            saved_default.as_str()
+        };
+        let active_mismatch = !active_route.is_empty()
+            && !target_effective.is_empty()
+            && active_route != target_effective;
+
+        items.push(DesktopAppItem {
+            app_id: SharedString::from(entry.app_id.as_str()),
+            name: SharedString::from(entry.name.as_str()),
+            comment: SharedString::from(entry.comment.as_str()),
+            source: SharedString::from(entry.source.as_str()),
+            is_terminal: entry.is_terminal,
+            is_flatpak: entry.is_flatpak,
+            is_appimage: entry.is_appimage,
+            is_wrapped: entry.is_wrapped,
+            saved_default: SharedString::from(saved_default),
+            active_route: SharedString::from(active_route),
+            active_mismatch,
+        });
+    }
+
+    (items, total)
+}
+
+pub fn sync_apps_list_to_ui(ui: &AppWindow, st: &ControllerState) {
+    let (items, total) = build_desktop_app_items(st);
+    ui.set_total_apps_count(total as i32);
+    ui.set_desktop_apps(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+pub fn sync_config_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
+    if let Some(ref snap) = st.config_snap {
+        ui.set_config_matches_running(snap.config_matches_running);
+        ui.set_config_error(SharedString::from(
+            snap.config_error.as_deref().unwrap_or(""),
+        ));
+        ui.set_autostart_error(SharedString::from(
+            snap.autostart_error.as_deref().unwrap_or(""),
+        ));
+    }
+    ui.set_config_dirty(st.config_dirty);
+    let dns: Vec<SharedString> = st
+        .draft_config
+        .direct_dns
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    ui.set_direct_dns(ModelRc::from(Rc::new(VecModel::from(dns))));
+    ui.set_single_instance_policy(SharedString::from(
+        st.draft_config.single_instance_policy.as_str(),
+    ));
+    ui.set_emergency_nic_scope(SharedString::from(
+        st.draft_config.emergency_nic_scope.as_str(),
+    ));
+    ui.set_terminal_input(SharedString::from(st.draft_config.terminal.as_str()));
+    let multi: Vec<SharedString> = st
+        .draft_config
+        .multi_instance_apps
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
+    ui.set_multi_instance_apps(ModelRc::from(Rc::new(VecModel::from(multi))));
+    let tcp: Vec<SharedString> = st
+        .draft_config
+        .allowed_loopback_tcp_ports
+        .iter()
+        .map(|p| SharedString::from(p.to_string()))
+        .collect();
+    ui.set_lo_tcp_ports(ModelRc::from(Rc::new(VecModel::from(tcp))));
+    let udp: Vec<SharedString> = st
+        .draft_config
+        .allowed_loopback_udp_ports
+        .iter()
+        .map(|p| SharedString::from(p.to_string()))
+        .collect();
+    ui.set_lo_udp_ports(ModelRc::from(Rc::new(VecModel::from(udp))));
+}
+
+pub fn sync_autostart_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
+    ui.set_autostart_dirty(st.autostart_dirty);
+    let entries: Vec<AutostartItem> = st
+        .draft_autostart
+        .iter()
+        .map(|(app_id, route)| AutostartItem {
+            app_id: SharedString::from(app_id.as_str()),
+            route: SharedString::from(route.as_str()),
+        })
+        .collect();
+    ui.set_autostart_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+
+    let disc: Vec<DiscoveredAutostartItem> = st
+        .discovered_autostart
+        .iter()
+        .map(|d| DiscoveredAutostartItem {
+            app_id: SharedString::from(d.app_id.as_str()),
+            name: SharedString::from(d.name.as_str()),
+            source: SharedString::from(d.source.as_str()),
+        })
+        .collect();
+    ui.set_discovered_autostart(ModelRc::from(Rc::new(VecModel::from(disc))));
+}
+
+fn sync_external_to_ui(ui: &AppWindow, st: &ControllerState) {
+    if let Some(ref ext) = st.external {
+        ui.set_separated_label(SharedString::from(if ext.label.is_empty() {
+            "Separated · Not routed by vpnd"
+        } else {
+            ext.label.as_str()
+        }));
+        ui.set_external_warning_active(ext.external_vpn_owns_default_route || ext.warning.active);
+        ui.set_external_warning_message(SharedString::from(
+            ext.warning.message.as_deref().unwrap_or(""),
+        ));
+        ui.set_external_warning_interfaces(SharedString::from(ext.warning.interfaces.join(", ")));
+
+        let vpns: Vec<ExternalVpnItem> = ext
+            .external_vpns
+            .iter()
+            .map(|v| {
+                let mut details = Vec::new();
+                if let Some(ref s) = v.service_state {
+                    details.push(format!("service={s}"));
+                }
+                if let Some(ref bs) = v.backend_state {
+                    details.push(format!("backend={bs}"));
+                }
+                if let Some(ex) = v.exit_node_active {
+                    details.push(format!("exit_node={ex}"));
+                }
+                if let Some(mg) = v.management_connected {
+                    details.push(format!("management={mg}"));
+                }
+                if !v.units.is_empty() {
+                    details.push(format!("units={}", v.units.join(",")));
+                }
+                ExternalVpnItem {
+                    name: SharedString::from(v.name.as_str()),
+                    tool: SharedString::from(v.tool.as_str()),
+                    state: SharedString::from(if v.active { "active" } else { "inactive" }),
+                    detail: SharedString::from(details.join(" · ")),
+                    interfaces: SharedString::from(v.interfaces.join(", ")),
+                    label: SharedString::from(if v.label.is_empty() {
+                        "Separated · Not routed by vpnd"
+                    } else {
+                        v.label.as_str()
+                    }),
+                }
+            })
+            .collect();
+        ui.set_external_vpns(ModelRc::from(Rc::new(VecModel::from(vpns))));
+
+        let runtimes: Vec<RuntimeStatusItem> = ext
+            .runtimes
+            .iter()
+            .map(|(name, rt)| RuntimeStatusItem {
+                name: SharedString::from(name.as_str()),
+                installed: rt.installed,
+                active: rt.active,
+                state: SharedString::from(rt.service_state.as_str()),
+                error: SharedString::from(rt.error.as_deref().unwrap_or("")),
+            })
+            .collect();
+        ui.set_container_runtimes(ModelRc::from(Rc::new(VecModel::from(runtimes))));
+
+        let containers: Vec<ContainerItem> = ext
+            .containers
+            .iter()
+            .map(|c| ContainerItem {
+                name: SharedString::from(c.name.as_str()),
+                runtime: SharedString::from(c.runtime.as_str()),
+                id: SharedString::from(c.id.as_str()),
+                image: SharedString::from(c.image.as_str()),
+                state: SharedString::from(c.state.as_str()),
+                status: SharedString::from(c.status.as_str()),
+                networks: SharedString::from(c.networks.as_str()),
+                ports: SharedString::from(c.ports.as_str()),
+                is_gluetun: c.is_gluetun,
+                label: SharedString::from(if c.label.is_empty() {
+                    "Separated · Not routed by vpnd"
+                } else {
+                    c.label.as_str()
+                }),
+            })
+            .collect();
+        ui.set_containers(ModelRc::from(Rc::new(VecModel::from(containers))));
+
+        let bridges: Vec<SharedString> = ext
+            .bridges
+            .iter()
+            .map(|b| SharedString::from(format!("{} ({}, {})", b.ifname, b.kind, b.operstate)))
+            .collect();
+        ui.set_bridges(ModelRc::from(Rc::new(VecModel::from(bridges))));
+
+        let routes: Vec<SharedString> = ext
+            .default_routes
+            .iter()
+            .map(|r| {
+                let gw = r
+                    .gateway
+                    .as_deref()
+                    .map(|g| format!(" via {g}"))
+                    .unwrap_or_default();
+                let met = r.metric.map(|m| format!(" metric {m}")).unwrap_or_default();
+                SharedString::from(format!("{} dev {}{gw}{met}", r.family, r.dev))
+            })
+            .collect();
+        ui.set_default_routes(ModelRc::from(Rc::new(VecModel::from(routes))));
+        ui.set_veth_count(ext.veth_count as i32);
+    } else {
+        ui.set_external_warning_active(false);
+        ui.set_external_vpns(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_container_runtimes(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_containers(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_bridges(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_default_routes(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_veth_count(0);
+    }
+}
+
+pub fn sync_logs_to_ui(ui: &AppWindow, st: &ControllerState) {
+    let filter = st.diag_log_filter.trim().to_ascii_lowercase();
+    let lines: Vec<LogLineItem> = st
+        .diagnostics
+        .as_ref()
+        .map(|d| {
+            d.diagnostics
+                .recent_logs
+                .iter()
+                .filter(|ln| filter.is_empty() || ln.to_ascii_lowercase().contains(&filter))
+                .map(|ln| LogLineItem {
+                    text: SharedString::from(ln.as_str()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ui.set_diag_logs(ModelRc::from(Rc::new(VecModel::from(lines))));
+}
+
+fn sync_diagnostics_to_ui(ui: &AppWindow, st: &ControllerState) {
+    if let Some(ref diag) = st.diagnostics {
+        let b = &diag.diagnostics;
+        ui.set_daemon_pid_uptime(SharedString::from(format!(
+            "PID {} · uptime {} · sets_initialized={}",
+            b.daemon.pid,
+            fmt_uptime(b.daemon.uptime_s),
+            b.daemon.sets_initialized
+        )));
+        ui.set_systemd_cgroup_text(SharedString::from(format!(
+            "systemd {} · cgroup_v2={}",
+            b.daemon
+                .systemd_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".to_owned()),
+            b.daemon.cgroup_v2_ok
+        )));
+        ui.set_master_summary(SharedString::from(format!(
+            "{} ({})",
+            b.master.master_state.state,
+            if b.master.master_state.reason.is_empty() {
+                "ok"
+            } else {
+                b.master.master_state.reason.as_str()
+            }
+        )));
+        ui.set_emergency_scope(SharedString::from(b.master.emergency_nic_scope.as_str()));
+
+        ui.set_firewall_summary(SharedString::from(if b.firewall.active {
+            format!(
+                "ACTIVE (cgroup level {}, direct_cgroups_ok={})",
+                b.firewall.direct_cgroup_level.unwrap_or(0),
+                b.firewall.direct_cgroups_ok
+            )
+        } else {
+            b.firewall
+                .error
+                .clone()
+                .unwrap_or_else(|| "ERROR".to_owned())
+        }));
+        ui.set_firewall_sets_summary(SharedString::from(format!(
+            "wg_v4={} · wg_v6={} · lo_tcp={:?} · lo_udp={:?} · direct_cgroups={}",
+            b.firewall.sets.wg_endpoints_v4_count,
+            b.firewall.sets.wg_endpoints_v6_count,
+            b.firewall.sets.lo_tcp_ports,
+            b.firewall.sets.lo_udp_ports,
+            b.firewall.sets.direct_cgroups_count
+        )));
+        ui.set_direct_cgroups_list(SharedString::from(
+            if b.firewall.sets.direct_cgroups.is_empty() {
+                "None".to_owned()
+            } else {
+                b.firewall.sets.direct_cgroups.join(", ")
+            },
+        ));
+        let miss_txt = b
+            .firewall
+            .missing_direct_cgroups
+            .iter()
+            .filter_map(|m| {
+                m.unit
+                    .as_deref()
+                    .map(|u| format!("{u}: {}", m.reason.as_deref().unwrap_or("missing")))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        ui.set_missing_direct_summary(SharedString::from(miss_txt));
+        ui.set_tamper_summary(SharedString::from(
+            b.firewall
+                .last_tamper_event
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ));
+
+        ui.set_resolv_summary(SharedString::from(format!(
+            "mode={} · target={}",
+            b.dns.resolv_mode.as_deref().unwrap_or("-"),
+            b.dns.resolv_target.as_deref().unwrap_or("-")
+        )));
+        ui.set_dns_probe_summary(SharedString::from(format!(
+            "servers={} · probe_cached_ok={}",
+            b.dns.direct_dns.join(", "),
+            b.dns.dns_probe_cached_ok
+        )));
+        ui.set_dns_gens_summary(SharedString::from(
+            if b.dns.active_dns_generations.is_empty() {
+                "None".to_owned()
+            } else {
+                b.dns.active_dns_generations.join(", ")
+            },
+        ));
+        ui.set_nm_conn_summary(SharedString::from(if b.dns.nm_connectivity_managed {
+            "Managed (99-vpnd-connectivity.conf active)"
+        } else {
+            "Not managed by vpnd"
+        }));
+
+        let orphans: Vec<String> = b
+            .runtime
+            .orphan_netns
+            .iter()
+            .map(|o| format!("{} (pids={})", o.namespace, o.has_pids))
+            .collect();
+        ui.set_orphan_netns_summary(SharedString::from(if orphans.is_empty() {
+            "None".to_owned()
+        } else {
+            orphans.join(", ")
+        }));
+        ui.set_profile_errors_summary(SharedString::from(if b.runtime.profile_errors.is_empty() {
+            "None".to_owned()
+        } else {
+            b.runtime.profile_errors.join("; ")
+        }));
+    } else {
+        ui.set_daemon_pid_uptime(SharedString::from("-"));
+        ui.set_systemd_cgroup_text(SharedString::from("-"));
+        ui.set_master_summary(SharedString::from(st.master.kind.label()));
+        ui.set_firewall_summary(SharedString::from("Unavailable (daemon offline)"));
+        ui.set_firewall_sets_summary(SharedString::from("-"));
+        ui.set_direct_cgroups_list(SharedString::from("None"));
+        ui.set_missing_direct_summary(SharedString::from(""));
+        ui.set_tamper_summary(SharedString::from(""));
+        ui.set_resolv_summary(SharedString::from("-"));
+        ui.set_dns_probe_summary(SharedString::from("-"));
+        ui.set_dns_gens_summary(SharedString::from("-"));
+        ui.set_nm_conn_summary(SharedString::from("-"));
+        ui.set_orphan_netns_summary(SharedString::from("None"));
+        ui.set_profile_errors_summary(SharedString::from("None"));
+    }
+    sync_logs_to_ui(ui, st);
+}
+
+pub fn check_profile_collision(name: &str, existing: &[String]) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && existing.iter().any(|p| p == trimmed)
+}
+
+pub fn populate_fallback_dir(ui: &AppWindow, dir: &Path, kind: crate::picker::PickerKind) {
+    ui.set_fallback_current_dir(SharedString::from(dir.display().to_string()));
+    ui.set_fallback_error(SharedString::from(""));
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        let mut items: Vec<(bool, String, PathBuf)> = read_dir
+            .filter_map(|res| res.ok())
+            .filter_map(|ent| {
+                let path = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if !is_dir {
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    match kind {
+                        crate::picker::PickerKind::OpenConf if ext != "conf" => return None,
+                        crate::picker::PickerKind::OpenTheme
+                        | crate::picker::PickerKind::SaveTheme
+                            if ext != "toml" =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                Some((!is_dir, name, path))
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        for (not_dir, name, path) in items {
+            entries.push(crate::FallbackEntry {
+                name: SharedString::from(name),
+                is_dir: !not_dir,
+                path: SharedString::from(path.display().to_string()),
+            });
+        }
+    }
+    ui.set_fallback_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+}

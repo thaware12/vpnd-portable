@@ -1,33 +1,64 @@
 mod picker;
+mod state;
 
 use picker::{PickOutcome, PickerKind};
-use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, SharedString};
+use state::{
+    ControllerState, apply_state_to_ui, check_profile_collision, default_theme_config_path,
+    fetch_all_bundle, merge_bundle, populate_fallback_dir, sync_apps_list_to_ui,
+    sync_autostart_draft_to_ui, sync_config_draft_to_ui, sync_logs_to_ui,
+};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vpnd_core::{RgbaColor, ThemeConfig, VpndAdmin, VpndClient};
+use vpnd_core::{
+    EmergencyNicScope, RgbaColor, SingleInstancePolicy, ThemeConfig, VpndAdmin, VpndClient,
+    validate_app_id, validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
+    validate_profile_name, validate_terminal_spec,
+};
 
 slint::include_modules!();
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
     import_path: Option<PathBuf>,
     theme_path: Option<PathBuf>,
     renderer: Option<String>,
+    initial_tab: Option<i32>,
     fallback_picker: bool,
     ssd_mode: bool,
     measure_startup: bool,
+    show_help: bool,
+    show_version: bool,
 }
 
-fn parse_cli() -> CliOpts {
+fn parse_tab_arg(val: &str) -> Option<i32> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "overview" => Some(0),
+        "apps" | "applications" => Some(1),
+        "profiles" | "vpn" => Some(2),
+        "settings" => Some(3),
+        "external" | "separated" => Some(4),
+        "diagnostics" | "diag" | "logs" => Some(5),
+        "services" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_cli_from<I>(args: I) -> CliOpts
+where
+    I: IntoIterator<Item = String>,
+{
     let mut opts = CliOpts::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--import" => opts.import_path = args.next().map(PathBuf::from),
-            "--theme" => opts.theme_path = args.next().map(PathBuf::from),
-            "--renderer" => opts.renderer = args.next(),
+            "-h" | "--help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_version = true,
+            "--import" => opts.import_path = it.next().map(PathBuf::from),
+            "--theme" => opts.theme_path = it.next().map(PathBuf::from),
+            "--renderer" => opts.renderer = it.next(),
+            "--tab" => opts.initial_tab = it.next().and_then(|v| parse_tab_arg(&v)),
             "--fallback-picker" => opts.fallback_picker = true,
             "--ssd" => opts.ssd_mode = true,
             "--measure-startup" => opts.measure_startup = true,
@@ -37,8 +68,81 @@ fn parse_cli() -> CliOpts {
     opts
 }
 
+fn print_help() {
+    println!(
+        "vpnd-manager {}\n\
+         Stage-2 Desktop Manager for vpnd-portable\n\n\
+         USAGE:\n\
+           vpnd-manager [OPTIONS]\n\n\
+         OPTIONS:\n\
+           --tab <TAB>          Initial tab (overview|apps|profiles|settings|external|diagnostics|services)\n\
+           --import <PATH>      Open Profiles tab and preview a WireGuard .conf file\n\
+           --theme <PATH>       Load a validated theme.toml override\n\
+           --renderer <NAME>    Override Slint renderer (skia|femtovg; default: winit-skia)\n\
+           --fallback-picker    Force zenity / built-in Slint file picker instead of XDG portal\n\
+           --ssd                Use server-side WM decorations instead of frameless macOS CSD\n\
+           --measure-startup    Measure startup latency and exit\n\
+           -h, --help           Print help\n\
+           -V, --version        Print version",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn to_slint_color(c: RgbaColor) -> Color {
     Color::from_argb_u8(c.a, c.r, c.g, c.b)
+}
+
+fn detect_backend_label(cli_renderer: Option<&str>) -> String {
+    if let Some(r) = cli_renderer {
+        return format!("winit-{r}");
+    }
+    if let Ok(env_val) = std::env::var("SLINT_BACKEND")
+        && !env_val.trim().is_empty()
+    {
+        return env_val;
+    }
+    if cfg!(feature = "skia") {
+        "winit-skia (default)".to_owned()
+    } else if cfg!(feature = "femtovg") {
+        "winit-femtovg".to_owned()
+    } else {
+        "winit".to_owned()
+    }
+}
+
+fn select_renderer(cli_renderer: Option<&str>) -> String {
+    if let Some(r) = cli_renderer {
+        let target = match r {
+            "femtovg" => "winit-femtovg",
+            "skia" => "winit-skia",
+            other => other,
+        };
+        if let Err(err) = slint::BackendSelector::new()
+            .backend_name(target.into())
+            .select()
+        {
+            eprintln!("Warning: renderer '{target}' unavailable ({err}); falling back to default");
+            return detect_backend_label(None);
+        }
+        return target.to_owned();
+    }
+
+    if let Ok(env_val) = std::env::var("SLINT_BACKEND")
+        && !env_val.trim().is_empty()
+    {
+        return env_val;
+    }
+
+    if cfg!(feature = "skia")
+        && slint::BackendSelector::new()
+            .backend_name("winit-skia".into())
+            .select()
+            .is_ok()
+    {
+        return "winit-skia (default)".to_owned();
+    }
+
+    detect_backend_label(None)
 }
 
 fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], backend_label: &str) {
@@ -54,10 +158,15 @@ fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], bac
     g.set_window_bg(to_slint_color(cfg.parsed_window_bg().unwrap_or(fb_dark)));
     g.set_sidebar_bg(to_slint_color(cfg.parsed_sidebar_bg().unwrap_or(fb_dark)));
     g.set_card_bg(to_slint_color(cfg.parsed_card_bg().unwrap_or(fb_dark)));
-    g.set_card_hover_bg(to_slint_color(cfg.parsed_card_hover_bg().unwrap_or(fb_dark)));
+    g.set_card_hover_bg(to_slint_color(
+        cfg.parsed_card_hover_bg().unwrap_or(fb_dark),
+    ));
     g.set_border_subtle(to_slint_color(parse_or(&cfg.colors.border_subtle, fb_dark)));
     g.set_text_primary(to_slint_color(parse_or(&cfg.colors.text_primary, fb_dark)));
-    g.set_text_secondary(to_slint_color(parse_or(&cfg.colors.text_secondary, fb_dark)));
+    g.set_text_secondary(to_slint_color(parse_or(
+        &cfg.colors.text_secondary,
+        fb_dark,
+    )));
     g.set_text_muted(to_slint_color(parse_or(&cfg.colors.text_muted, fb_dark)));
     g.set_accent(to_slint_color(parse_or(&cfg.colors.accent, fb_dark)));
     g.set_accent_hover(to_slint_color(parse_or(&cfg.colors.accent_hover, fb_dark)));
@@ -95,71 +204,35 @@ fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], bac
     }
 }
 
-fn refresh_daemon_state(ui: &AppWindow, client: &VpndClient) {
-    match client.status() {
-        Ok(st) => {
-            ui.set_daemon_online(true);
-            let fw = if st.firewall_ok {
-                format!("ACTIVE (lvl {})", st.direct_cgroup_level.unwrap_or(0))
-            } else {
-                st.firewall_error
-                    .unwrap_or_else(|| "ERROR".to_owned())
-            };
-            ui.set_daemon_status_text(SharedString::from(format!(
-                "Connected · {} active app(s)",
-                st.active_units.len()
-            )));
-            ui.set_global_route_text(SharedString::from(st.effective_global));
-            ui.set_firewall_text(SharedString::from(fw));
-            ui.set_profiles_count_text(SharedString::from(format!(
-                "{} ({})",
-                st.profiles.len(),
-                if st.profiles.is_empty() {
-                    "none".to_owned()
-                } else {
-                    st.profiles.join(", ")
-                }
-            )));
-        }
-        Err(err) => {
-            ui.set_daemon_online(false);
-            ui.set_daemon_status_text(SharedString::from(format!("Offline ({err})")));
-            ui.set_global_route_text(SharedString::from("-"));
-            ui.set_firewall_text(SharedString::from("unavailable"));
-            ui.set_profiles_count_text(SharedString::from("-"));
-        }
-    }
-}
-
 fn load_and_preview_conf(
     ui: &AppWindow,
+    st_arc: &Arc<Mutex<ControllerState>>,
     admin: &VpndAdmin,
-    client: &VpndClient,
     path: &Path,
     source_label: &str,
 ) {
-    ui.set_active_tab(1);
+    ui.set_active_tab(2);
     ui.set_preview_file_path(SharedString::from(format!(
         "{} ({source_label})",
         path.display()
     )));
+    ui.set_profile_action_status(SharedString::from(""));
 
     match admin.validate_profile_file(path, None) {
         Ok(res) => {
+            let suggested = res.suggested_name.clone().unwrap_or_default();
+            let existing = st_arc.lock().unwrap().existing_profile_names.clone();
+            let collision = check_profile_collision(&suggested, &existing);
+            {
+                let mut st = st_arc.lock().unwrap();
+                st.preview_file_path = Some(path.to_path_buf());
+            }
+
             ui.set_preview_error(SharedString::from(""));
             ui.set_preview_loaded(true);
-            let suggested = res.suggested_name.clone().unwrap_or_else(|| "-".to_owned());
-            let existing = client
-                .get_profiles()
-                .map(|p| p.profiles.into_iter().filter_map(|m| m.name).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let collision = if existing.iter().any(|n| n == &suggested) {
-                "already exists on host (would require --overwrite)"
-            } else {
-                ""
-            };
-            ui.set_preview_suggested_name(SharedString::from(suggested));
-            ui.set_preview_collision_note(SharedString::from(collision));
+            ui.set_import_name_input(SharedString::from(suggested.as_str()));
+            ui.set_import_overwrite(false);
+            ui.set_import_name_collision(collision);
 
             if let Some(meta) = res.profile {
                 ui.set_preview_pubkey(SharedString::from(
@@ -187,7 +260,11 @@ fn load_and_preview_conf(
                     .iter()
                     .map(|e| format!("{}:{}", e.ip, e.port))
                     .collect();
-                eps.extend(meta.endpoints_v6.iter().map(|e| format!("[{}]:{}", e.ip, e.port)));
+                eps.extend(
+                    meta.endpoints_v6
+                        .iter()
+                        .map(|e| format!("[{}]:{}", e.ip, e.port)),
+                );
                 ui.set_preview_endpoints(SharedString::from(if eps.is_empty() {
                     "-".to_owned()
                 } else {
@@ -236,86 +313,55 @@ fn load_and_preview_conf(
             }));
         }
         Err(err) => {
+            st_arc.lock().unwrap().preview_file_path = None;
             ui.set_preview_loaded(false);
             ui.set_preview_error(SharedString::from(err.to_string()));
         }
     }
 }
 
-fn populate_fallback_dir(ui: &AppWindow, dir: &Path, kind: PickerKind) {
-    ui.set_fallback_current_dir(SharedString::from(dir.display().to_string()));
-    ui.set_fallback_error(SharedString::from(""));
-    let mut entries = Vec::new();
-    if let Ok(read_dir) = std::fs::read_dir(dir) {
-        let mut items: Vec<(bool, String, PathBuf)> = read_dir
-            .filter_map(|res| res.ok())
-            .filter_map(|ent| {
-                let path = ent.path();
-                let name = ent.file_name().to_string_lossy().to_string();
-                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if !is_dir {
-                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    match kind {
-                        PickerKind::OpenConf if ext != "conf" => return None,
-                        PickerKind::OpenTheme | PickerKind::SaveTheme if ext != "toml" => {
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                Some((!is_dir, name, path))
-            })
-            .collect();
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-        for (not_dir, name, path) in items {
-            entries.push(FallbackEntry {
-                name: SharedString::from(name),
-                is_dir: !not_dir,
-                path: SharedString::from(path.display().to_string()),
-            });
-        }
-    }
-    let model = Rc::new(VecModel::from(entries));
-    ui.set_fallback_entries(ModelRc::from(model));
-}
-
-fn detect_backend_label(cli_renderer: Option<&str>) -> String {
-    if let Some(r) = cli_renderer {
-        return format!("winit-{r}");
-    }
-    if let Ok(env_val) = std::env::var("SLINT_BACKEND") {
-        if !env_val.trim().is_empty() {
-            return env_val;
-        }
-    }
-    if cfg!(feature = "skia") {
-        "winit-skia (auto)".to_owned()
-    } else if cfg!(feature = "femtovg") {
-        "winit-femtovg (auto)".to_owned()
-    } else {
-        "winit (auto)".to_owned()
-    }
+fn spawn_refresh(
+    ui: &AppWindow,
+    st_arc: &Arc<Mutex<ControllerState>>,
+    client: &VpndClient,
+    include_heavy: bool,
+) {
+    let weak = ui.as_weak();
+    let st_c = Arc::clone(st_arc);
+    let client_c = client.clone();
+    let log_limit = st_arc.lock().unwrap().diag_log_limit;
+    std::thread::spawn(move || {
+        let bundle = fetch_all_bundle(&client_c, log_limit, include_heavy);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                merge_bundle(&mut st, bundle);
+                apply_state_to_ui(&app, &st);
+            }
+        });
+    });
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let opts = parse_cli();
-
-    if let Some(ref renderer) = opts.renderer {
-        let target = match renderer.as_str() {
-            "femtovg" => "winit-femtovg",
-            "skia" => "winit-skia",
-            other => other,
-        };
-        slint::BackendSelector::new()
-            .backend_name(target.into())
-            .select()?;
+    let opts = parse_cli_from(std::env::args().skip(1));
+    if opts.show_help {
+        print_help();
+        return Ok(());
+    }
+    if opts.show_version {
+        println!("vpnd-manager {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
 
-    let backend_label = detect_backend_label(opts.renderer.as_deref());
+    let backend_label = select_renderer(opts.renderer.as_deref());
     let ui = AppWindow::new()?;
     ui.global::<Theme>().set_ssd_mode(opts.ssd_mode);
+    if let Some(tab_idx) = opts.initial_tab {
+        ui.set_active_tab(tab_idx);
+    }
 
+    // Load initial theme: explicit --theme -> persisted ~/.config/vpnd-manager/theme.toml -> built-in dark
     let initial_theme = if let Some(ref tpath) = opts.theme_path {
         match ThemeConfig::load_from_file(tpath) {
             Ok(validated) => {
@@ -332,7 +378,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ThemeConfig::macos_dark_default().validate_and_clamp()?
             }
         }
+    } else if let Some(persisted) = default_theme_config_path().filter(|p| p.is_file()) {
+        match ThemeConfig::load_from_file(&persisted) {
+            Ok(validated) => {
+                ui.set_theme_status_ok(true);
+                ui.set_theme_status_text(SharedString::from(format!(
+                    "Loaded persisted theme '{}'",
+                    validated.config.meta.name
+                )));
+                validated
+            }
+            Err(err) => {
+                ui.set_theme_status_ok(false);
+                ui.set_theme_status_text(SharedString::from(format!(
+                    "Ignored invalid persisted theme ({err}); using default"
+                )));
+                ThemeConfig::macos_dark_default().validate_and_clamp()?
+            }
+        }
     } else {
+        ui.set_theme_status_ok(true);
+        ui.set_theme_status_text(SharedString::from(
+            "Using built-in macOS Sequoia Dark preset.",
+        ));
         ThemeConfig::macos_dark_default().validate_and_clamp()?
     };
 
@@ -346,10 +414,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = VpndClient::system();
     let admin = VpndAdmin::default();
-    refresh_daemon_state(&ui, &client);
+    let st_arc = Arc::new(Mutex::new(ControllerState {
+        diag_log_limit: 100,
+        ..ControllerState::default()
+    }));
+
+    // Initial synchronous bundle fetch (or background if measure_startup? fast Unix socket is <5ms)
+    if !opts.measure_startup {
+        let initial_bundle = fetch_all_bundle(&client, 100, true);
+        {
+            let mut st = st_arc.lock().unwrap();
+            merge_bundle(&mut st, initial_bundle);
+            apply_state_to_ui(&ui, &st);
+        }
+    }
 
     if let Some(ref import_path) = opts.import_path {
-        load_and_preview_conf(&ui, &admin, &client, import_path, "CLI --import");
+        load_and_preview_conf(&ui, &st_arc, &admin, import_path, "CLI --import");
     }
 
     // Window controls
@@ -380,13 +461,883 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Refresh daemon RPC
+    // Global Refresh & Tab Switch Refresh
     {
         let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
         let client_c = client.clone();
-        ui.on_refresh_daemon(move || {
+        ui.on_refresh_all(move || {
             if let Some(app) = weak.upgrade() {
-                refresh_daemon_state(&app, &client_c);
+                spawn_refresh(&app, &st_c, &client_c, true);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        ui.on_tab_changed(move |tab| {
+            if let Some(app) = weak.upgrade() {
+                let need_heavy = matches!(tab, 0 | 4 | 5);
+                spawn_refresh(&app, &st_c, &client_c, need_heavy);
+            }
+        });
+    }
+
+    // Overview: Master ON/OFF via pkexec vpn-master
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_toggle_master(move |enable| {
+            if let Some(app) = weak.upgrade() {
+                app.set_master_busy(true);
+                app.set_master_feedback(SharedString::from(if enable {
+                    "Starting VPN System & verifying firewall…"
+                } else {
+                    "Stopping VPN System (entering bypass)…"
+                }));
+                app.set_master_feedback_ok(true);
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.set_master(enable);
+                let bundle = fetch_all_bundle(&client_in, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_master_busy(false);
+                        match res {
+                            Ok(mres) => {
+                                app.set_master_feedback_ok(!mres.partial_nic_restore);
+                                app.set_master_feedback(SharedString::from(mres.message));
+                            }
+                            Err(err) => {
+                                app.set_master_feedback_ok(false);
+                                app.set_master_feedback(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Runtime RPC mutations (vpnd.sock)
+    type RpcMutationOp = Box<dyn FnOnce(&VpndClient) -> Result<(), String> + Send>;
+    let run_rpc_mutation = {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        move |op: RpcMutationOp| {
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let err_opt = op(&client_in).err();
+                let bundle = fetch_all_bundle(&client_in, 100, false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        if let Some(err) = err_opt {
+                            app.set_overview_notice_ok(false);
+                            app.set_overview_notice(SharedString::from(err));
+                        } else {
+                            app.set_overview_notice_ok(true);
+                            app.set_overview_notice(SharedString::from(""));
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        }
+    };
+
+    {
+        let mut_fn = run_rpc_mutation.clone();
+        ui.on_set_global_enabled(move |en| {
+            mut_fn(Box::new(move |c| {
+                c.set_global_enabled(en)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }));
+        });
+    }
+    {
+        let mut_fn = run_rpc_mutation.clone();
+        ui.on_select_global_route(move |route| {
+            let r = route.to_string();
+            mut_fn(Box::new(move |c| {
+                c.set_global_route(&r)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }));
+        });
+    }
+    {
+        let mut_fn = run_rpc_mutation.clone();
+        ui.on_set_follow_global(move |en| {
+            mut_fn(Box::new(move |c| {
+                c.set_follow_global(en)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }));
+        });
+    }
+    {
+        let mut_fn = run_rpc_mutation.clone();
+        ui.on_set_always_open_picker(move |en| {
+            mut_fn(Box::new(move |c| {
+                c.set_always_open_picker(en)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }));
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        ui.on_reload_daemon_configs(move || {
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = client_in.reload();
+                let bundle = fetch_all_bundle(&client_in, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        match res {
+                            Ok(r) => {
+                                let msg = if r.errors.is_empty() && r.reconcile_issues.is_empty() {
+                                    format!("Reloaded {} profile(s) cleanly.", r.profiles.len())
+                                } else {
+                                    format!(
+                                        "Reloaded with issues: {} {}",
+                                        r.errors.join("; "),
+                                        r.reconcile_issues.join("; ")
+                                    )
+                                };
+                                app.set_overview_notice_ok(r.errors.is_empty());
+                                app.set_overview_notice(SharedString::from(msg));
+                            }
+                            Err(err) => {
+                                app.set_overview_notice_ok(false);
+                                app.set_overview_notice(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Applications callbacks
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        ui.on_set_app_default(move |raw_app_id, raw_route| {
+            let app_id = raw_app_id.trim().to_owned();
+            if app_id.is_empty() {
+                return;
+            }
+            if let Err(err) = validate_app_id(&app_id) {
+                if let Some(app) = weak.upgrade() {
+                    app.set_apps_status_ok(false);
+                    app.set_apps_status_text(SharedString::from(err.to_string()));
+                }
+                return;
+            }
+            let route_opt = if raw_route.trim().is_empty() {
+                None
+            } else {
+                Some(raw_route.trim().to_owned())
+            };
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = client_in.set_app_default(&app_id, route_opt.as_deref());
+                let bundle = fetch_all_bundle(&client_in, 100, false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        match res {
+                            Ok(_) => {
+                                app.set_apps_status_ok(true);
+                                app.set_apps_status_text(SharedString::from(match route_opt {
+                                    Some(ref r) => {
+                                        format!("Saved default route '{r}' for '{app_id}'.")
+                                    }
+                                    None => format!("Cleared saved default route for '{app_id}'."),
+                                }));
+                            }
+                            Err(err) => {
+                                app.set_apps_status_ok(false);
+                                app.set_apps_status_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_resync_wrappers(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_resync_busy(true);
+                app.set_apps_status_ok(true);
+                app.set_apps_status_text(SharedString::from(
+                    "Resyncing desktop wrappers via pkexec vpn-admin…",
+                ));
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.resync_desktop();
+                let bundle = fetch_all_bundle(&client_in, 100, false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_resync_busy(false);
+                        match res {
+                            Ok(_) => {
+                                app.set_apps_status_ok(true);
+                                app.set_apps_status_text(SharedString::from(
+                                    "Desktop and autostart wrappers resynchronized.",
+                                ));
+                            }
+                            Err(err) => {
+                                app.set_apps_status_ok(false);
+                                app.set_apps_status_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_apps_search_changed(move |query| {
+            let mut st = st_c.lock().unwrap();
+            st.apps_search = query.to_string();
+            if let Some(app) = weak.upgrade() {
+                sync_apps_list_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_apps_filter_changed(move |mode| {
+            let mut st = st_c.lock().unwrap();
+            st.apps_filter = mode;
+            if let Some(app) = weak.upgrade() {
+                sync_apps_list_to_ui(&app, &st);
+            }
+        });
+    }
+
+    // Profiles callbacks
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_import_name_edited(move |txt| {
+            let existing = st_c.lock().unwrap().existing_profile_names.clone();
+            let collision = check_profile_collision(txt.as_str(), &existing);
+            if let Some(app) = weak.upgrade() {
+                app.set_import_name_collision(collision);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_clear_preview(move || {
+            st_c.lock().unwrap().preview_file_path = None;
+            if let Some(app) = weak.upgrade() {
+                app.set_preview_loaded(false);
+                app.set_preview_error(SharedString::from(""));
+                app.set_preview_file_path(SharedString::from(""));
+                app.set_import_name_input(SharedString::from(""));
+                app.set_import_overwrite(false);
+                app.set_import_name_collision(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_install_previewed_profile(move |raw_name, overwrite| {
+            let name = raw_name.trim().to_owned();
+            if let Err(err) = validate_profile_name(&name) {
+                if let Some(app) = weak.upgrade() {
+                    app.set_profile_action_ok(false);
+                    app.set_profile_action_status(SharedString::from(err.to_string()));
+                }
+                return;
+            }
+            let path_opt = st_c.lock().unwrap().preview_file_path.clone();
+            let Some(file_path) = path_opt else {
+                if let Some(app) = weak.upgrade() {
+                    app.set_profile_action_ok(false);
+                    app.set_profile_action_status(SharedString::from(
+                        "No previewed .conf file path available.",
+                    ));
+                }
+                return;
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_admin_busy(true);
+                app.set_profile_action_ok(true);
+                app.set_profile_action_status(SharedString::from(format!(
+                    "Installing '{name}.conf' via pkexec vpn-admin…"
+                )));
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.import_profile_file(&name, &file_path, overwrite);
+                let bundle = fetch_all_bundle(&client_in, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_admin_busy(false);
+                        match res {
+                            Ok(imp) => {
+                                app.set_profile_action_ok(true);
+                                app.set_profile_action_status(SharedString::from(format!(
+                                    "Installed '{name}.conf' (0600 root:root{}, daemon_reloaded={}).",
+                                    if imp.overwritten { ", overwritten" } else { "" },
+                                    imp.reloaded
+                                )));
+                                app.set_preview_loaded(false);
+                                app.set_preview_file_path(SharedString::from(""));
+                                app.set_import_name_input(SharedString::from(""));
+                                app.set_import_overwrite(false);
+                                st_in.lock().unwrap().preview_file_path = None;
+                            }
+                            Err(err) => {
+                                app.set_profile_action_ok(false);
+                                app.set_profile_action_status(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_confirm_remove_profile(move |raw_name| {
+            let name = raw_name.trim().to_owned();
+            if let Some(app) = weak.upgrade() {
+                app.set_admin_busy(true);
+                app.set_profile_action_ok(true);
+                app.set_profile_action_status(SharedString::from(format!(
+                    "Removing '{name}.conf' via pkexec vpn-admin…"
+                )));
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.remove_profile(&name);
+                let bundle = fetch_all_bundle(&client_in, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_admin_busy(false);
+                        match res {
+                            Ok(rm) => {
+                                let warn_suffix = if rm.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" Warnings: {}", rm.warnings.join("; "))
+                                };
+                                app.set_profile_action_ok(true);
+                                app.set_profile_action_status(SharedString::from(format!(
+                                    "Removed '{name}.conf' (daemon_reloaded={}).{warn_suffix}",
+                                    rm.reloaded
+                                )));
+                            }
+                            Err(err) => {
+                                app.set_profile_action_ok(false);
+                                app.set_profile_action_status(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Structured Settings (config.json) callbacks
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_add_direct_dns(move |raw| {
+            if let Some(app) = weak.upgrade() {
+                match validate_direct_dns_entry(raw.as_str()) {
+                    Ok(norm) => {
+                        let mut st = st_c.lock().unwrap();
+                        if st.draft_config.direct_dns.len() >= 8 {
+                            app.set_config_status_ok(false);
+                            app.set_config_status_text(SharedString::from(
+                                "Maximum of 8 Direct DNS servers reached.",
+                            ));
+                            return;
+                        }
+                        if !st.draft_config.direct_dns.contains(&norm) {
+                            st.draft_config.direct_dns.push(norm);
+                            st.config_dirty = st.draft_config != st.saved_config;
+                        }
+                        app.set_config_status_text(SharedString::from(""));
+                        sync_config_draft_to_ui(&app, &st);
+                    }
+                    Err(err) => {
+                        app.set_config_status_ok(false);
+                        app.set_config_status_text(SharedString::from(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_remove_direct_dns(move |ip| {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                if st.draft_config.direct_dns.len() <= 1 {
+                    app.set_config_status_ok(false);
+                    app.set_config_status_text(SharedString::from(
+                        "At least one Direct DNS server is required.",
+                    ));
+                    return;
+                }
+                st.draft_config.direct_dns.retain(|x| x != ip.as_str());
+                st.config_dirty = st.draft_config != st.saved_config;
+                app.set_config_status_text(SharedString::from(""));
+                sync_config_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_set_single_instance_policy(move |pol| {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config.single_instance_policy = if pol.as_str() == "allow" {
+                    SingleInstancePolicy::Allow
+                } else {
+                    SingleInstancePolicy::Block
+                };
+                st.config_dirty = st.draft_config != st.saved_config;
+                sync_config_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_set_emergency_nic_scope(move |scope| {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config.emergency_nic_scope = if scope.as_str() == "physical_only" {
+                    EmergencyNicScope::PhysicalOnly
+                } else {
+                    EmergencyNicScope::AllNonLoopback
+                };
+                st.config_dirty = st.draft_config != st.saved_config;
+                sync_config_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_terminal_edited(move |txt| {
+            let mut st = st_c.lock().unwrap();
+            st.draft_config.terminal = txt.to_string();
+            st.config_dirty = st.draft_config != st.saved_config;
+            if let Some(app) = weak.upgrade() {
+                app.set_config_dirty(st.config_dirty);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_add_multi_instance_app(move |raw| {
+            if let Some(app) = weak.upgrade() {
+                match validate_multi_instance_app(raw.as_str()) {
+                    Ok(clean) => {
+                        let mut st = st_c.lock().unwrap();
+                        if !st.draft_config.multi_instance_apps.contains(&clean) {
+                            st.draft_config.multi_instance_apps.push(clean);
+                            st.config_dirty = st.draft_config != st.saved_config;
+                        }
+                        app.set_config_status_text(SharedString::from(""));
+                        sync_config_draft_to_ui(&app, &st);
+                    }
+                    Err(err) => {
+                        app.set_config_status_ok(false);
+                        app.set_config_status_text(SharedString::from(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_remove_multi_instance_app(move |name| {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config
+                    .multi_instance_apps
+                    .retain(|x| x != name.as_str());
+                st.config_dirty = st.draft_config != st.saved_config;
+                sync_config_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_add_tcp_port(move |raw| {
+            if let Some(app) = weak.upgrade() {
+                match validate_port_str(raw.as_str()) {
+                    Ok(port) => {
+                        let mut st = st_c.lock().unwrap();
+                        if !st.draft_config.allowed_loopback_tcp_ports.contains(&port) {
+                            st.draft_config.allowed_loopback_tcp_ports.push(port);
+                            st.draft_config.allowed_loopback_tcp_ports.sort_unstable();
+                            st.config_dirty = st.draft_config != st.saved_config;
+                        }
+                        app.set_config_status_text(SharedString::from(""));
+                        sync_config_draft_to_ui(&app, &st);
+                    }
+                    Err(err) => {
+                        app.set_config_status_ok(false);
+                        app.set_config_status_text(SharedString::from(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_remove_tcp_port(move |raw| {
+            if let Ok(port) = raw.as_str().parse::<u16>() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config
+                    .allowed_loopback_tcp_ports
+                    .retain(|&p| p != port);
+                st.config_dirty = st.draft_config != st.saved_config;
+                if let Some(app) = weak.upgrade() {
+                    sync_config_draft_to_ui(&app, &st);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_add_udp_port(move |raw| {
+            if let Some(app) = weak.upgrade() {
+                match validate_port_str(raw.as_str()) {
+                    Ok(port) => {
+                        let mut st = st_c.lock().unwrap();
+                        if !st.draft_config.allowed_loopback_udp_ports.contains(&port) {
+                            st.draft_config.allowed_loopback_udp_ports.push(port);
+                            st.draft_config.allowed_loopback_udp_ports.sort_unstable();
+                            st.config_dirty = st.draft_config != st.saved_config;
+                        }
+                        app.set_config_status_text(SharedString::from(""));
+                        sync_config_draft_to_ui(&app, &st);
+                    }
+                    Err(err) => {
+                        app.set_config_status_ok(false);
+                        app.set_config_status_text(SharedString::from(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_remove_udp_port(move |raw| {
+            if let Ok(port) = raw.as_str().parse::<u16>() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config
+                    .allowed_loopback_udp_ports
+                    .retain(|&p| p != port);
+                st.config_dirty = st.draft_config != st.saved_config;
+                if let Some(app) = weak.upgrade() {
+                    sync_config_draft_to_ui(&app, &st);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_discard_config(move || {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_config = st.saved_config.clone();
+                st.config_dirty = false;
+                app.set_config_status_ok(true);
+                app.set_config_status_text(SharedString::from("Discarded unsaved config changes."));
+                sync_config_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_save_config(move || {
+            let cfg_to_save = {
+                let mut st = st_c.lock().unwrap();
+                if let Err(err) = validate_terminal_spec(&st.draft_config.terminal) {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_config_status_ok(false);
+                        app.set_config_status_text(SharedString::from(err.to_string()));
+                    }
+                    return;
+                }
+                match st.draft_config.validate_and_normalize() {
+                    Ok(norm) => {
+                        st.draft_config = norm.clone();
+                        norm
+                    }
+                    Err(err) => {
+                        if let Some(app) = weak.upgrade() {
+                            app.set_config_status_ok(false);
+                            app.set_config_status_text(SharedString::from(err.to_string()));
+                        }
+                        return;
+                    }
+                }
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_admin_busy(true);
+                app.set_config_status_ok(true);
+                app.set_config_status_text(SharedString::from(
+                    "Writing /etc/vpnd/config.json via pkexec vpn-admin…",
+                ));
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.write_config(&cfg_to_save);
+                let bundle = fetch_all_bundle(&client_in, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_admin_busy(false);
+                        match res {
+                            Ok(w) => {
+                                let mut st = st_in.lock().unwrap();
+                                st.saved_config = w.config.clone();
+                                st.draft_config = w.config;
+                                st.config_dirty = false;
+                                app.set_config_status_ok(true);
+                                app.set_config_status_text(SharedString::from(format!(
+                                    "Saved /etc/vpnd/config.json (daemon_reloaded={}).",
+                                    w.reloaded
+                                )));
+                            }
+                            Err(err) => {
+                                app.set_config_status_ok(false);
+                                app.set_config_status_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Autostart callbacks
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_add_or_update_autostart(move |raw_id, raw_route| {
+            if let Some(app) = weak.upgrade() {
+                match validate_app_id(raw_id.as_str()) {
+                    Ok(app_id) => {
+                        let mut st = st_c.lock().unwrap();
+                        st.draft_autostart
+                            .insert(app_id, raw_route.trim().to_owned());
+                        st.autostart_dirty = st.draft_autostart != st.saved_autostart;
+                        app.set_autostart_status_text(SharedString::from(""));
+                        sync_autostart_draft_to_ui(&app, &st);
+                    }
+                    Err(err) => {
+                        app.set_autostart_status_ok(false);
+                        app.set_autostart_status_text(SharedString::from(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_remove_autostart(move |app_id| {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_autostart.remove(app_id.as_str());
+                st.autostart_dirty = st.draft_autostart != st.saved_autostart;
+                sync_autostart_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_discard_autostart(move || {
+            if let Some(app) = weak.upgrade() {
+                let mut st = st_c.lock().unwrap();
+                st.draft_autostart = st.saved_autostart.clone();
+                st.autostart_dirty = false;
+                app.set_autostart_status_ok(true);
+                app.set_autostart_status_text(SharedString::from(
+                    "Discarded unsaved autostart changes.",
+                ));
+                sync_autostart_draft_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_save_autostart(move || {
+            let (entries, profiles) = {
+                let st = st_c.lock().unwrap();
+                (
+                    st.draft_autostart.clone(),
+                    st.existing_profile_names.clone(),
+                )
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_admin_busy(true);
+                app.set_autostart_status_ok(true);
+                app.set_autostart_status_text(SharedString::from(
+                    "Writing /etc/vpnd/autostart.json via pkexec vpn-admin…",
+                ));
+            }
+            let weak_c = weak.clone();
+            let st_in = Arc::clone(&st_c);
+            let admin_in = admin_c.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.write_autostart(&entries, &profiles);
+                let bundle = fetch_all_bundle(&client_in, 100, false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_c.upgrade() {
+                        app.set_admin_busy(false);
+                        match res {
+                            Ok(w) => {
+                                let mut st = st_in.lock().unwrap();
+                                st.saved_autostart = w.autostart.clone();
+                                st.draft_autostart = w.autostart;
+                                st.autostart_dirty = false;
+                                let sync_note = if w.desktop_synced {
+                                    "desktop synced".to_owned()
+                                } else {
+                                    w.sync_skipped_reason
+                                        .unwrap_or_else(|| "sync skipped".to_owned())
+                                };
+                                app.set_autostart_status_ok(true);
+                                app.set_autostart_status_text(SharedString::from(format!(
+                                    "Saved /etc/vpnd/autostart.json ({sync_note})."
+                                )));
+                            }
+                            Err(err) => {
+                                app.set_autostart_status_ok(false);
+                                app.set_autostart_status_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        let mut st = st_in.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Diagnostics callbacks
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        ui.on_refresh_diagnostics(move |limit| {
+            let clamped = limit.clamp(0, 200) as u16;
+            st_c.lock().unwrap().diag_log_limit = clamped;
+            if let Some(app) = weak.upgrade() {
+                spawn_refresh(&app, &st_c, &client_c, true);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_diag_log_filter_changed(move |txt| {
+            let mut st = st_c.lock().unwrap();
+            st.diag_log_filter = txt.to_string();
+            if let Some(app) = weak.upgrade() {
+                sync_logs_to_ui(&app, &st);
             }
         });
     }
@@ -426,7 +1377,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Fallback modal interactions
     {
         let weak = ui.as_weak();
         let fk = Arc::clone(&fallback_kind);
@@ -469,25 +1419,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Complete chosen path action
     let handle_picked_path = {
         let weak = ui.as_weak();
         let theme_arc = Arc::clone(&current_theme);
         let backend_lbl = backend_label.clone();
         let admin_c = admin.clone();
-        let client_c = client.clone();
+        let st_c = Arc::clone(&st_arc);
         move |kind: PickerKind, path: PathBuf, via: &'static str| {
             if let Some(app) = weak.upgrade() {
                 match kind {
                     PickerKind::OpenConf => {
-                        load_and_preview_conf(&app, &admin_c, &client_c, &path, via);
+                        load_and_preview_conf(&app, &st_c, &admin_c, &path, via);
                     }
                     PickerKind::OpenTheme => match ThemeConfig::load_from_file(&path) {
                         Ok(validated) => {
                             *theme_arc.lock().unwrap() = validated.config.clone();
+                            let persist_note = match default_theme_config_path() {
+                                Some(dst) => match validated.config.save_to_file(&dst) {
+                                    Ok(()) => format!(" · saved to {}", dst.display()),
+                                    Err(err) => format!(" (persist warning: {err})"),
+                                },
+                                None => String::new(),
+                            };
                             app.set_theme_status_ok(true);
                             app.set_theme_status_text(SharedString::from(format!(
-                                "Imported '{}' from {} ({via})",
+                                "Imported '{}' from {} ({via}){persist_note}",
                                 validated.config.meta.name,
                                 path.display()
                             )));
@@ -537,7 +1493,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let trimmed = raw_path.trim();
             if trimmed.is_empty() {
                 if let Some(app) = weak.upgrade() {
-                    app.set_fallback_error(SharedString::from("Please enter or choose a file path."));
+                    app.set_fallback_error(SharedString::from(
+                        "Please enter or choose a file path.",
+                    ));
                 }
                 return;
             }
@@ -582,9 +1540,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     PickOutcome::Cancelled => {
                         if let Some(app) = weak_c.upgrade() {
                             if kind == PickerKind::OpenConf {
-                                app.set_preview_error(SharedString::from("File selection cancelled."));
+                                app.set_preview_error(SharedString::from(
+                                    "File selection cancelled.",
+                                ));
                             } else {
-                                app.set_theme_status_text(SharedString::from("Theme dialog cancelled."));
+                                app.set_theme_status_text(SharedString::from(
+                                    "Theme dialog cancelled.",
+                                ));
                             }
                         }
                     }
@@ -594,45 +1556,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Appearance ONLY has two controls: Import Theme Config and Export Theme Config
     {
         let sp = spawn_picker.clone();
-        ui.on_import_theme_portal(move || sp(PickerKind::OpenTheme, false));
+        ui.on_import_theme(move || sp(PickerKind::OpenTheme, false));
     }
     {
         let sp = spawn_picker.clone();
-        ui.on_export_theme_portal(move || sp(PickerKind::SaveTheme, false));
+        ui.on_export_theme(move || sp(PickerKind::SaveTheme, false));
     }
-    {
-        let ob = open_builtin_fallback.clone();
-        ui.on_import_theme_fallback(move || ob(PickerKind::OpenTheme, None));
-    }
-    {
-        let ob = open_builtin_fallback.clone();
-        ui.on_export_theme_fallback(move || ob(PickerKind::SaveTheme, None));
-    }
+    // VPN Profiles file picking (portal auto -> zenity/Slint fallback, plus explicit built-in fallback)
     {
         let sp = spawn_picker.clone();
         ui.on_pick_conf_portal(move || sp(PickerKind::OpenConf, false));
     }
     {
-        let sp = spawn_picker.clone();
-        ui.on_pick_conf_fallback(move || sp(PickerKind::OpenConf, true));
+        let ob = open_builtin_fallback.clone();
+        ui.on_pick_conf_fallback(move || ob(PickerKind::OpenConf, None));
     }
 
     if opts.measure_startup {
         let weak = ui.as_weak();
         let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::SingleShot, Duration::from_millis(16), move || {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            println!("vpnd-manager ({backend_label}) startup_ms={ms:.2}");
-            if let Some(app) = weak.upgrade() {
-                let _ = app.hide();
-            }
-        });
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(16),
+            move || {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                println!("vpnd-manager ({backend_label}) startup_ms={ms:.2}");
+                if let Some(app) = weak.upgrade() {
+                    let _ = app.hide();
+                }
+            },
+        );
         ui.run()?;
         return Ok(());
     }
 
+    // Periodic 4-second live background refresh (skips overwriting dirty drafts in Settings)
+    let refresh_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let client_c = client.clone();
+        refresh_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(4),
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    let tab = app.get_active_tab();
+                    let heavy = matches!(tab, 0 | 4 | 5);
+                    spawn_refresh(&app, &st_c, &client_c, heavy);
+                }
+            },
+        );
+    }
+
     ui.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags_and_tabs() {
+        let opts = parse_cli_from(
+            [
+                "--tab",
+                "external",
+                "--import",
+                "/tmp/wg.conf",
+                "--theme",
+                "/tmp/t.toml",
+                "--renderer",
+                "skia",
+                "--fallback-picker",
+                "--ssd",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        assert_eq!(opts.initial_tab, Some(4));
+        assert_eq!(opts.import_path.as_deref(), Some(Path::new("/tmp/wg.conf")));
+        assert_eq!(opts.theme_path.as_deref(), Some(Path::new("/tmp/t.toml")));
+        assert_eq!(opts.renderer.as_deref(), Some("skia"));
+        assert!(opts.fallback_picker);
+        assert!(opts.ssd_mode);
+    }
+
+    #[test]
+    fn formats_bytes_and_uptime() {
+        assert_eq!(state::fmt_bytes(512), "512.0 B");
+        assert_eq!(state::fmt_bytes(2048), "2.0 KiB");
+        assert_eq!(state::fmt_uptime(65), "1m 5s");
+        assert_eq!(state::fmt_uptime(3661), "1h 1m 1s");
+    }
 }

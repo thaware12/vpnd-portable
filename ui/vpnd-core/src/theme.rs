@@ -26,9 +26,8 @@ impl RgbaColor {
             )));
         }
         let byte = |idx: usize| -> Result<u8, ThemeError> {
-            u8::from_str_radix(&hex[idx..idx + 2], 16).map_err(|_| {
-                ThemeError::Validation(format!("Invalid hex digits in color '{raw}'"))
-            })
+            u8::from_str_radix(&hex[idx..idx + 2], 16)
+                .map_err(|_| ThemeError::Validation(format!("Invalid hex digits in color '{raw}'")))
         };
         let r = byte(0)?;
         let g = byte(2)?;
@@ -142,7 +141,10 @@ impl std::fmt::Display for ThemeError {
         match self {
             Self::Io(err) => write!(f, "Theme I/O error: {err}"),
             Self::TooLarge { max_bytes } => {
-                write!(f, "theme.toml exceeds maximum allowed size ({max_bytes} bytes)")
+                write!(
+                    f,
+                    "theme.toml exceeds maximum allowed size ({max_bytes} bytes)"
+                )
             }
             Self::InvalidFileType => write!(f, "Theme path is not a regular file"),
             Self::Parse(msg) => write!(f, "Invalid theme.toml syntax: {msg}"),
@@ -296,7 +298,9 @@ impl ThemeConfig {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty())
-            .ok_or_else(|| ThemeError::Validation("Target path must include a filename".to_owned()))?;
+            .ok_or_else(|| {
+                ThemeError::Validation("Target path must include a filename".to_owned())
+            })?;
         let pid = std::process::id();
         let mut tmp_path = None;
         for attempt in 0..32u32 {
@@ -355,20 +359,55 @@ impl ThemeConfig {
         self.colors.status_warn = normalize_hex(&self.colors.status_warn)?;
         self.colors.status_err = normalize_hex(&self.colors.status_err)?;
 
-        self.surface.window_opacity =
-            clamp_finite("surface.window_opacity", self.surface.window_opacity, 0.55, 1.0, &mut warnings)?;
-        self.surface.sidebar_opacity =
-            clamp_finite("surface.sidebar_opacity", self.surface.sidebar_opacity, 0.45, 1.0, &mut warnings)?;
-        self.surface.card_opacity =
-            clamp_finite("surface.card_opacity", self.surface.card_opacity, 0.55, 1.0, &mut warnings)?;
-        self.surface.backdrop_blur_px =
-            clamp_finite("surface.backdrop_blur_px", self.surface.backdrop_blur_px, 0.0, 48.0, &mut warnings)?;
-        self.surface.window_radius_px =
-            clamp_finite("surface.window_radius_px", self.surface.window_radius_px, 0.0, 24.0, &mut warnings)?;
-        self.surface.card_radius_px =
-            clamp_finite("surface.card_radius_px", self.surface.card_radius_px, 4.0, 20.0, &mut warnings)?;
-        self.surface.border_width_px =
-            clamp_finite("surface.border_width_px", self.surface.border_width_px, 0.0, 2.0, &mut warnings)?;
+        self.surface.window_opacity = clamp_finite(
+            "surface.window_opacity",
+            self.surface.window_opacity,
+            0.55,
+            1.0,
+            &mut warnings,
+        )?;
+        self.surface.sidebar_opacity = clamp_finite(
+            "surface.sidebar_opacity",
+            self.surface.sidebar_opacity,
+            0.45,
+            1.0,
+            &mut warnings,
+        )?;
+        self.surface.card_opacity = clamp_finite(
+            "surface.card_opacity",
+            self.surface.card_opacity,
+            0.55,
+            1.0,
+            &mut warnings,
+        )?;
+        self.surface.backdrop_blur_px = clamp_finite(
+            "surface.backdrop_blur_px",
+            self.surface.backdrop_blur_px,
+            0.0,
+            48.0,
+            &mut warnings,
+        )?;
+        self.surface.window_radius_px = clamp_finite(
+            "surface.window_radius_px",
+            self.surface.window_radius_px,
+            0.0,
+            24.0,
+            &mut warnings,
+        )?;
+        self.surface.card_radius_px = clamp_finite(
+            "surface.card_radius_px",
+            self.surface.card_radius_px,
+            4.0,
+            20.0,
+            &mut warnings,
+        )?;
+        self.surface.border_width_px = clamp_finite(
+            "surface.border_width_px",
+            self.surface.border_width_px,
+            0.0,
+            2.0,
+            &mut warnings,
+        )?;
         self.typography.base_font_size_px = clamp_finite(
             "typography.base_font_size_px",
             self.typography.base_font_size_px,
@@ -388,7 +427,8 @@ impl ThemeConfig {
     }
 
     pub fn parsed_sidebar_bg(&self) -> Result<RgbaColor, ThemeError> {
-        Ok(RgbaColor::parse_hex(&self.colors.sidebar_bg)?.with_opacity(self.surface.sidebar_opacity))
+        Ok(RgbaColor::parse_hex(&self.colors.sidebar_bg)?
+            .with_opacity(self.surface.sidebar_opacity))
     }
 
     pub fn parsed_card_bg(&self) -> Result<RgbaColor, ThemeError> {
@@ -396,7 +436,8 @@ impl ThemeConfig {
     }
 
     pub fn parsed_card_hover_bg(&self) -> Result<RgbaColor, ThemeError> {
-        Ok(RgbaColor::parse_hex(&self.colors.card_hover_bg)?.with_opacity(self.surface.card_opacity))
+        Ok(RgbaColor::parse_hex(&self.colors.card_hover_bg)?
+            .with_opacity(self.surface.card_opacity))
     }
 }
 
@@ -430,11 +471,15 @@ fn clamp_finite(
     warnings: &mut Vec<String>,
 ) -> Result<f32, ThemeError> {
     if !val.is_finite() {
-        return Err(ThemeError::Validation(format!("{field} must be a finite number")));
+        return Err(ThemeError::Validation(format!(
+            "{field} must be a finite number"
+        )));
     }
     let clamped = val.clamp(min, max);
     if (clamped - val).abs() > f32::EPSILON {
-        warnings.push(format!("{field} clamped from {val:.2} to [{min:.2}, {max:.2}] -> {clamped:.2}"));
+        warnings.push(format!(
+            "{field} clamped from {val:.2} to [{min:.2}, {max:.2}] -> {clamped:.2}"
+        ));
     }
     Ok(clamped)
 }
@@ -445,7 +490,10 @@ mod tests {
 
     #[test]
     fn default_themes_round_trip() {
-        for preset in [ThemeConfig::macos_dark_default(), ThemeConfig::macos_light_default()] {
+        for preset in [
+            ThemeConfig::macos_dark_default(),
+            ThemeConfig::macos_light_default(),
+        ] {
             let toml_text = preset.to_toml_string().expect("serialize preset");
             let parsed = ThemeConfig::from_toml_str(&toml_text).expect("parse round-trip");
             assert!(parsed.warnings.is_empty());

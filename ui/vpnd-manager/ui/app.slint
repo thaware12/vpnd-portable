@@ -1,53 +1,115 @@
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
+    ActiveAppItem,
+    AutostartItem,
+    ContainerItem,
+    DesktopAppItem,
+    DiscoveredAutostartItem,
+    ExternalVpnItem,
+    FallbackEntry,
+    LogLineItem,
+    ProfileItem,
+    RouteOptionItem,
+    RuntimeStatusItem,
+    TunnelItem,
+} from "types.slint";
+import {
     GlassCard,
-    KeyValueRow,
+    GlassInput,
     MacButton,
     SidebarNavItem,
     StatusPill,
-    TrafficLights,
+    TopRightWindowControls,
 } from "components.slint";
+import { OverviewView } from "views/overview.slint";
+import { AppsView } from "views/apps.slint";
+import { ProfilesView } from "views/profiles.slint";
+import { SettingsView } from "views/settings.slint";
+import { ExternalView } from "views/external.slint";
+import { DiagnosticsView } from "views/diagnostics.slint";
+import { ServicesView } from "views/services.slint";
 
-export struct FallbackEntry {
-    name: string,
-    is-dir: bool,
-    path: string,
+export {
+    Theme,
+    ActiveAppItem,
+    AutostartItem,
+    ContainerItem,
+    DesktopAppItem,
+    DiscoveredAutostartItem,
+    ExternalVpnItem,
+    FallbackEntry,
+    LogLineItem,
+    ProfileItem,
+    RouteOptionItem,
+    RuntimeStatusItem,
+    TunnelItem,
 }
 
-export { Theme }
-
 export component AppWindow inherits Window {
-    title: "vpnd Manager (Phase 2 Prototype)";
+    title: "vpnd Manager";
     no-frame: !Theme.ssd-mode;
     background: transparent;
-    preferred-width: 980px;
-    preferred-height: 660px;
-    min-width: 780px;
+    preferred-width: 1080px;
+    preferred-height: 700px;
+    min-width: 760px;
     min-height: 540px;
 
     // Navigation & window state
+    // 0=Overview, 1=Applications, 2=VPN Profiles, 3=Settings, 4=External/Separated, 5=Diagnostics&Logs, 6=Services
     in-out property <int> active-tab: 0;
     in-out property <bool> window-maximized: false;
 
-    // Live vpnd.sock status telemetry
+    // Master & Daemon state
+    in-out property <string> master-state-raw: "on";
+    in-out property <string> master-state-label: "ON";
+    in-out property <string> master-reason: "";
+    in-out property <bool> master-busy: false;
+    in-out property <[string]> pending-disabled-nics: [];
+    in-out property <string> master-feedback: "";
+    in-out property <bool> master-feedback-ok: true;
+
     in-out property <bool> daemon-online: false;
     in-out property <string> daemon-status-text: "Connecting to /run/vpnd/vpnd.sock…";
-    in-out property <string> global-route-text: "-";
+    in-out property <bool> firewall-ok: false;
     in-out property <string> firewall-text: "-";
-    in-out property <string> profiles-count-text: "0";
+    in-out property <bool> direct-cgroups-ok: true;
+    in-out property <string> direct-cgroups-text: "-";
 
-    // Theme Lab state
-    in-out property <string> theme-status-text: "Loaded built-in macOS Sequoia Dark preset.";
-    in-out property <bool> theme-status-ok: true;
-    in-out property <string> theme-metrics-text: "";
+    in-out property <bool> global-enabled: false;
+    in-out property <string> global-route: "offline";
+    in-out property <string> effective-global: "direct";
+    in-out property <bool> follow-global: true;
+    in-out property <bool> always-open-picker: false;
+    in-out property <[RouteOptionItem]> global-route-options: [];
+    in-out property <[RouteOptionItem]> app-route-options: [];
+    in-out property <string> overview-notice: "";
+    in-out property <bool> overview-notice-ok: true;
+    in-out property <[TunnelItem]> tunnels: [];
+    in-out property <[ActiveAppItem]> active-apps: [];
 
-    // WireGuard .conf safe preview state (never contains PrivateKey)
+    // Applications tab
+    in-out property <bool> resync-busy: false;
+    in-out property <string> apps-status-text: "";
+    in-out property <bool> apps-status-ok: true;
+    in-out property <string> apps-search-query: "";
+    in-out property <int> apps-filter-mode: 0;
+    in-out property <[DesktopAppItem]> desktop-apps: [];
+    in-out property <int> total-apps-count: 0;
+
+    // Profiles tab
+    in-out property <bool> pending-reload: false;
+    in-out property <[string]> profile-errors: [];
+    in-out property <[ProfileItem]> profiles: [];
+    in-out property <bool> admin-busy: false;
+    in-out property <string> profile-action-status: "";
+    in-out property <bool> profile-action-ok: true;
     in-out property <bool> preview-loaded: false;
     in-out property <string> preview-error: "";
     in-out property <string> preview-file-path: "";
-    in-out property <string> preview-suggested-name: "-";
-    in-out property <string> preview-collision-note: "";
+    in-out property <string> import-name-input: "";
+    in-out property <bool> import-overwrite: false;
+    in-out property <bool> import-name-collision: false;
     in-out property <string> preview-pubkey: "-";
     in-out property <string> preview-addresses: "-";
     in-out property <string> preview-dns: "-";
@@ -60,7 +122,68 @@ export component AppWindow inherits Window {
     in-out property <string> preview-private-key-badge: "Pending";
     in-out property <string> preview-psk-badge: "None";
 
-    // Pure-Slint fallback file modal state (for minimal WMs without portal/zenity)
+    // Remove Profile confirmation modal
+    in-out property <bool> confirm-remove-visible: false;
+    in-out property <string> confirm-remove-name: "";
+
+    // Settings tab
+    in-out property <bool> config-matches-running: true;
+    in-out property <string> config-error: "";
+    in-out property <string> autostart-error: "";
+    in-out property <bool> config-dirty: false;
+    in-out property <[string]> direct-dns: [];
+    in-out property <string> single-instance-policy: "block";
+    in-out property <string> emergency-nic-scope: "all_non_loopback";
+    in-out property <string> terminal-input: "";
+    in-out property <[string]> multi-instance-apps: [];
+    in-out property <[string]> lo-tcp-ports: [];
+    in-out property <[string]> lo-udp-ports: [];
+    in-out property <string> config-status-text: "";
+    in-out property <bool> config-status-ok: true;
+
+    in-out property <bool> autostart-dirty: false;
+    in-out property <[AutostartItem]> autostart-entries: [];
+    in-out property <[DiscoveredAutostartItem]> discovered-autostart: [];
+    in-out property <string> autostart-status-text: "";
+    in-out property <bool> autostart-status-ok: true;
+
+    in-out property <string> theme-status-text: "";
+    in-out property <bool> theme-status-ok: true;
+    in-out property <string> theme-metrics-text: "";
+
+    // External / Separated tab
+    in-out property <string> separated-label: "Separated · Not routed by vpnd";
+    in-out property <bool> external-warning-active: false;
+    in-out property <string> external-warning-message: "";
+    in-out property <string> external-warning-interfaces: "";
+    in-out property <[ExternalVpnItem]> external-vpns: [];
+    in-out property <[RuntimeStatusItem]> container-runtimes: [];
+    in-out property <[ContainerItem]> containers: [];
+    in-out property <[string]> bridges: [];
+    in-out property <[string]> default-routes: [];
+    in-out property <int> veth-count: 0;
+
+    // Diagnostics & Logs tab
+    in-out property <string> daemon-pid-uptime: "-";
+    in-out property <string> systemd-cgroup-text: "-";
+    in-out property <string> master-summary: "-";
+    in-out property <string> emergency-scope: "-";
+    in-out property <string> firewall-summary: "-";
+    in-out property <string> firewall-sets-summary: "-";
+    in-out property <string> direct-cgroups-list: "None";
+    in-out property <string> missing-direct-summary: "";
+    in-out property <string> tamper-summary: "";
+    in-out property <string> resolv-summary: "-";
+    in-out property <string> dns-probe-summary: "-";
+    in-out property <string> dns-gens-summary: "-";
+    in-out property <string> nm-conn-summary: "-";
+    in-out property <string> orphan-netns-summary: "None";
+    in-out property <string> profile-errors-summary: "None";
+    in-out property <int> diag-log-lines-limit: 100;
+    in-out property <string> diag-log-filter: "";
+    in-out property <[LogLineItem]> diag-logs: [];
+
+    // Pure-Slint fallback file modal state
     in-out property <bool> fallback-visible: false;
     in-out property <bool> fallback-save-mode: false;
     in-out property <string> fallback-title: "Select File";
@@ -69,20 +192,63 @@ export component AppWindow inherits Window {
     in-out property <string> fallback-error: "";
     in-out property <[FallbackEntry]> fallback-entries: [];
 
-    // Window & action callbacks
+    // Window & Global Callbacks
     callback close-window();
     callback minimize-window();
     callback toggle-maximize-window();
-    callback refresh-daemon();
+    callback refresh-all();
+    callback tab-changed(int);
 
-    callback import-theme-portal();
-    callback export-theme-portal();
-    callback import-theme-fallback();
-    callback export-theme-fallback();
+    // Overview / Runtime RPC callbacks
+    callback toggle-master(bool);
+    callback set-global-enabled(bool);
+    callback select-global-route(string);
+    callback set-follow-global(bool);
+    callback set-always-open-picker(bool);
+    callback reload-daemon-configs();
 
+    // Applications callbacks
+    callback set-app-default(string, string);
+    callback resync-wrappers();
+    callback apps-search-changed(string);
+    callback apps-filter-changed(int);
+
+    // Profiles callbacks
     callback pick-conf-portal();
     callback pick-conf-fallback();
+    callback install-previewed-profile(string, bool);
+    callback clear-preview();
+    callback import-name-edited(string);
+    callback confirm-remove-profile(string);
 
+    // Settings callbacks
+    callback add-direct-dns(string);
+    callback remove-direct-dns(string);
+    callback set-single-instance-policy(string);
+    callback set-emergency-nic-scope(string);
+    callback terminal-edited(string);
+    callback add-multi-instance-app(string);
+    callback remove-multi-instance-app(string);
+    callback add-tcp-port(string);
+    callback remove-tcp-port(string);
+    callback add-udp-port(string);
+    callback remove-udp-port(string);
+    callback save-config();
+    callback discard-config();
+
+    callback add-or-update-autostart(string, string);
+    callback remove-autostart(string);
+    callback save-autostart();
+    callback discard-autostart();
+
+    callback import-theme();
+    callback export-theme();
+
+    // Diagnostics callbacks
+    callback refresh-diagnostics(int);
+    callback diag-log-filter-changed(string);
+
+    // Fallback modal callbacks
     callback fallback-up();
     callback fallback-entry-clicked(string, bool);
     callback fallback-confirm(string);
@@ -100,106 +266,142 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             // Frosted Sidebar
             sidebar := Rectangle {
-                width: 232px;
+                width: 224px;
                 background: Theme.sidebar-bg;
                 border-width: 0px;
 
                 VerticalLayout {
                     padding: 14px;
-                    spacing: 10px;
+                    spacing: 8px;
 
-                    // macOS CSD titlebar region in sidebar: drag only on empty gap
-                    if !Theme.ssd-mode : Rectangle {
-                        height: 28px;
+                    // Sidebar Header (draggable when frameless; window buttons moved to top-right)
+                    Rectangle {
+                        height: 44px;
 
-                        HorizontalLayout {
-                            spacing: 8px;
+                        WindowMoveArea {
+                            enabled: !Theme.ssd-mode;
+                        }
 
-                            VerticalLayout {
-                                alignment: center;
-                                TrafficLights {
-                                    window-maximized: root.window-maximized;
-                                    close-clicked => { root.close-window(); }
-                                    minimize-clicked => { root.minimize-window(); }
-                                    maximize-clicked => { root.toggle-maximize-window(); }
-                                }
-                            }
-
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 28px;
-
-                                WindowMoveArea {
-                                    enabled: !Theme.ssd-mode;
-                                }
-                            }
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: center;
 
                             Text {
-                                text: "vpnd v3";
+                                text: "VPND MANAGER";
                                 color: Theme.text-muted;
-                                font-size: 11px;
-                                font-weight: 600;
-                                vertical-alignment: center;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
                             }
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        padding-top: Theme.ssd-mode ? 4px : 2px;
-                        Text {
-                            text: "VPND MANAGER";
-                            color: Theme.text-muted;
-                            font-size: 10.5px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                        Text {
-                            text: "Phase 2 Prototype";
-                            color: Theme.text-primary;
-                            font-size: Theme.base-font-size + 2px;
-                            font-weight: 700;
+                            Text {
+                                text: "Stage-2 Controller";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size + 1.5px;
+                                font-weight: 700;
+                            }
                         }
                     }
 
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
                     SidebarNavItem {
-                        title: "Blur & Theme Lab";
-                        badge: Theme.appearance-mode;
+                        title: "Overview";
+                        badge: root.master-state-label;
+                        badge-color: root.master-state-raw == "on"
+                            ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                            : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
                         active: root.active-tab == 0;
-                        clicked => { root.active-tab = 0; }
+                        clicked => {
+                            root.active-tab = 0;
+                            root.tab-changed(0);
+                        }
                     }
-
                     SidebarNavItem {
-                        title: "Safe .conf Preview";
-                        badge: root.preview-loaded ? "OK" : "";
+                        title: "Applications";
+                        badge: root.active-apps.length > 0 ? root.active-apps.length + "" : "";
                         active: root.active-tab == 1;
-                        clicked => { root.active-tab = 1; }
+                        clicked => {
+                            root.active-tab = 1;
+                            root.tab-changed(1);
+                        }
+                    }
+                    SidebarNavItem {
+                        title: "VPN Profiles";
+                        badge: root.profiles.length + "";
+                        badge-color: root.pending-reload ? Theme.status-warn : Theme.accent-hover;
+                        active: root.active-tab == 2;
+                        clicked => {
+                            root.active-tab = 2;
+                            root.tab-changed(2);
+                        }
+                    }
+                    SidebarNavItem {
+                        title: "Settings";
+                        badge: (root.config-dirty || root.autostart-dirty) ? "*" : "";
+                        badge-color: Theme.status-warn;
+                        active: root.active-tab == 3;
+                        clicked => {
+                            root.active-tab = 3;
+                            root.tab-changed(3);
+                        }
+                    }
+                    SidebarNavItem {
+                        title: "External / Separated";
+                        badge: root.external-warning-active
+                            ? "!"
+                            : (root.containers.length + root.external-vpns.length > 0
+                                ? (root.containers.length + root.external-vpns.length) + ""
+                                : "");
+                        badge-color: root.external-warning-active ? Theme.status-warn : Theme.accent-hover;
+                        active: root.active-tab == 4;
+                        clicked => {
+                            root.active-tab = 4;
+                            root.tab-changed(4);
+                        }
+                    }
+                    SidebarNavItem {
+                        title: "Diagnostics & Logs";
+                        badge: (root.daemon-online && (!root.firewall-ok || !root.direct-cgroups-ok)) ? "ERR" : "";
+                        badge-color: Theme.status-err;
+                        active: root.active-tab == 5;
+                        clicked => {
+                            root.active-tab = 5;
+                            root.tab-changed(5);
+                        }
+                    }
+                    SidebarNavItem {
+                        title: "Services";
+                        badge: "Phase 5";
+                        badge-color: Theme.text-muted;
+                        active: root.active-tab == 6;
+                        clicked => {
+                            root.active-tab = 6;
+                            root.tab-changed(6);
+                        }
                     }
 
                     Rectangle { vertical-stretch: 1; }
 
-                    // Live daemon readout card in sidebar footer
+                    // Sidebar Footer Telemetry
                     GlassCard {
                         VerticalLayout {
                             padding: 10px;
-                            spacing: 6px;
+                            spacing: 5px;
 
                             StatusPill {
-                                text: root.daemon-online ? "Daemon Active" : "Daemon Offline";
+                                text: root.daemon-online ? "Daemon Active" : ("Master " + root.master-state-label);
                                 dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
                             }
 
                             Text {
-                                text: "Global: " + root.global-route-text;
+                                text: "Global: " + root.effective-global;
                                 color: Theme.text-secondary;
                                 font-size: Theme.base-font-size - 1.5px;
                                 wrap: word-wrap;
                             }
 
                             Text {
-                                text: "Backend: " + Theme.active-backend;
+                                text: Theme.active-backend;
                                 color: Theme.text-muted;
                                 font-size: Theme.base-font-size - 2px;
                                 font-family: "monospace";
@@ -221,21 +423,29 @@ export component AppWindow inherits Window {
             // Main Content Column
             VerticalLayout {
                 horizontal-stretch: 1;
+                min-width: 0px;
 
-                // Top toolbar: drag restricted strictly to empty middle spacer
+                // Top Toolbar with drag spacer and TOP-RIGHT macOS window controls
                 toolbar := Rectangle {
                     height: 52px;
                     background: transparent;
 
                     HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
                         padding-left: 20px;
-                        padding-right: 20px;
+                        padding-right: 16px;
                         spacing: 10px;
 
                         Text {
-                            text: root.active-tab == 0
-                                ? "Compositor Translucency, Backdrop Blur & Theme Config"
-                                : "Portal File Picker & Safe WireGuard .conf Preview";
+                            horizontal-stretch: 0;
+                            text: root.active-tab == 0 ? "Overview & Master Control"
+                                : root.active-tab == 1 ? "Applications & Per-App Routes"
+                                : root.active-tab == 2 ? "WireGuard VPN Profiles"
+                                : root.active-tab == 3 ? "Structured Settings & Appearance"
+                                : root.active-tab == 4 ? "External / Separated Workloads"
+                                : root.active-tab == 5 ? "Diagnostics & Logs"
+                                : "Background Services";
                             color: Theme.text-primary;
                             font-size: Theme.base-font-size + 1.5px;
                             font-weight: 600;
@@ -246,27 +456,51 @@ export component AppWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1;
-                            min-width: 24px;
+                            min-width: 16px;
                             height: 52px;
 
                             WindowMoveArea {
+                                width: 100%;
+                                height: 100%;
                                 enabled: !Theme.ssd-mode;
                             }
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            StatusPill {
-                                text: Theme.ssd-mode ? "SSD" : "CSD";
-                                dot-color: Theme.accent;
-                            }
-                        }
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            alignment: end;
+                            spacing: 10px;
 
-                        VerticalLayout {
-                            alignment: center;
-                            MacButton {
-                                label: "Refresh RPC";
-                                clicked => { root.refresh-daemon(); }
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                MacButton {
+                                    label: "Refresh";
+                                    compact: true;
+                                    clicked => { root.refresh-all(); }
+                                }
+                            }
+
+                            if !Theme.ssd-mode : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                width: 1px;
+                                Rectangle {
+                                    width: 1px;
+                                    height: 18px;
+                                    background: Theme.border-subtle;
+                                }
+                            }
+
+                            if !Theme.ssd-mode : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                TopRightWindowControls {
+                                    window-maximized: root.window-maximized;
+                                    minimize-clicked => { root.minimize-window(); }
+                                    maximize-clicked => { root.toggle-maximize-window(); }
+                                    close-clicked => { root.close-window(); }
+                                }
                             }
                         }
                     }
@@ -279,327 +513,264 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Scrollable body
-                ScrollView {
+                // Scrollable Body constrained strictly to visible-width (prevents right-edge clipping)
+                body-scroll := ScrollView {
                     vertical-stretch: 1;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
                     VerticalLayout {
-                        padding: 20px;
+                        width: body-scroll.visible-width;
+                        padding-top: 18px;
+                        padding-bottom: 24px;
+                        padding-left: 20px;
+                        padding-right: 24px;
                         spacing: 14px;
 
-                        // TAB 0: Blur & Theme Lab (Checks a & b)
-                        if root.active-tab == 0 : VerticalLayout {
-                            spacing: 14px;
+                        if root.active-tab == 0 : OverviewView {
+                            master-state-raw: root.master-state-raw;
+                            master-state-label: root.master-state-label;
+                            master-reason: root.master-reason;
+                            master-busy: root.master-busy;
+                            pending-disabled-nics: root.pending-disabled-nics;
+                            master-feedback: root.master-feedback;
+                            master-feedback-ok: root.master-feedback-ok;
+                            daemon-online: root.daemon-online;
+                            daemon-status-text: root.daemon-status-text;
+                            firewall-ok: root.firewall-ok;
+                            firewall-text: root.firewall-text;
+                            direct-cgroups-ok: root.direct-cgroups-ok;
+                            direct-cgroups-text: root.direct-cgroups-text;
+                            global-enabled: root.global-enabled;
+                            global-route: root.global-route;
+                            effective-global: root.effective-global;
+                            follow-global: root.follow-global;
+                            always-open-picker: root.always-open-picker;
+                            route-options: root.global-route-options;
+                            overview-notice: root.overview-notice;
+                            overview-notice-ok: root.overview-notice-ok;
+                            external-warning-active: root.external-warning-active;
+                            external-warning-message: root.external-warning-message;
+                            tunnels: root.tunnels;
+                            active-apps: root.active-apps;
 
-                            // In-window Slint 1.19 backdrop-blur showcase + compositor translucency test
-                            GlassCard {
-                                height: 158px;
-
-                                // Vibrant underlayer orbs inside the card to test Slint 1.19 backdrop-blur
-                                Rectangle {
-                                    width: 100%;
-                                    height: 100%;
-                                    background: transparent;
-
-                                    Rectangle {
-                                        x: 24px;
-                                        y: 18px;
-                                        width: 120px;
-                                        height: 120px;
-                                        border-radius: 60px;
-                                        background: Theme.accent.with-alpha(0.65);
-                                    }
-
-                                    Rectangle {
-                                        x: 190px;
-                                        y: -14px;
-                                        width: 140px;
-                                        height: 140px;
-                                        border-radius: 70px;
-                                        background: Theme.status-ok.with-alpha(0.55);
-                                    }
-
-                                    Rectangle {
-                                        x: 370px;
-                                        y: 34px;
-                                        width: 110px;
-                                        height: 110px;
-                                        border-radius: 55px;
-                                        background: Theme.status-warn.with-alpha(0.45);
-                                    }
-                                }
-
-                                // Frosted Slint 1.19 backdrop-blur overlay
-                                Rectangle {
-                                    x: 16px;
-                                    y: 16px;
-                                    width: parent.width - 32px;
-                                    height: parent.height - 32px;
-                                    border-radius: Theme.card-radius-px;
-                                    background: Theme.card-bg;
-                                    backdrop-blur: Theme.backdrop-blur-px;
-                                    border-width: Theme.border-width-px;
-                                    border-color: Theme.border-subtle;
-
-                                    VerticalLayout {
-                                        padding: 16px;
-                                        spacing: 6px;
-
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Text {
-                                                text: "macOS Translucent Glass & Backdrop Blur Probe";
-                                                color: Theme.text-primary;
-                                                font-size: Theme.base-font-size + 1px;
-                                                font-weight: 700;
-                                            }
-                                            StatusPill {
-                                                text: Theme.active-backend;
-                                                dot-color: Theme.accent;
-                                            }
-                                        }
-
-                                        Text {
-                                            text: "Outer window translucency exposes shoji_wm backdrop blur; this inner panel exercises Slint 1.19 backdrop-blur over live vector orbs.";
-                                            color: Theme.text-secondary;
-                                            font-size: Theme.base-font-size - 0.5px;
-                                            wrap: word-wrap;
-                                        }
-
-                                        Text {
-                                            text: root.theme-metrics-text;
-                                            color: Theme.text-muted;
-                                            font-size: Theme.base-font-size - 1.5px;
-                                            font-family: "monospace";
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Live vpnd.sock RPC Card
-                            GlassCard {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 8px;
-
-                                    Text {
-                                        text: "Live Backend Readout (/run/vpnd/vpnd.sock)";
-                                        color: Theme.text-primary;
-                                        font-size: Theme.base-font-size + 0.5px;
-                                        font-weight: 600;
-                                    }
-
-                                    KeyValueRow {
-                                        label: "Daemon Status";
-                                        value: root.daemon-status-text;
-                                        value-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
-                                    }
-                                    KeyValueRow {
-                                        label: "Effective Global";
-                                        value: root.global-route-text;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Firewall Integrity";
-                                        value: root.firewall-text;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Loaded Profiles";
-                                        value: root.profiles-count-text;
-                                        monospace: true;
-                                    }
-                                }
-                            }
-
-                            // Appearance Controls (STRICTLY Import / Export Theme Config only — no editor)
-                            GlassCard {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 10px;
-
-                                    HorizontalLayout {
-                                        alignment: space-between;
-                                        Text {
-                                            text: "Appearance (theme.toml Import / Export)";
-                                            color: Theme.text-primary;
-                                            font-size: Theme.base-font-size + 0.5px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                        }
-                                        StatusPill {
-                                            text: Theme.theme-name;
-                                            dot-color: root.theme-status-ok ? Theme.status-ok : Theme.status-warn;
-                                        }
-                                    }
-
-                                    Text {
-                                        text: "Strict validated theme.toml schema (clamped opacity/blur/radii, zero executable code, no built-in text/JSON editor). Switches immediately at runtime.";
-                                        color: Theme.text-secondary;
-                                        font-size: Theme.base-font-size - 0.5px;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        alignment: start;
-
-                                        MacButton {
-                                            label: "Import Theme Config";
-                                            primary: true;
-                                            clicked => { root.import-theme-portal(); }
-                                        }
-                                        MacButton {
-                                            label: "Export Theme Config";
-                                            clicked => { root.export-theme-portal(); }
-                                        }
-                                        MacButton {
-                                            label: "Import (Fallback Picker)";
-                                            clicked => { root.import-theme-fallback(); }
-                                        }
-                                        MacButton {
-                                            label: "Export (Fallback Picker)";
-                                            clicked => { root.export-theme-fallback(); }
-                                        }
-                                    }
-
-                                    Text {
-                                        text: root.theme-status-text;
-                                        color: root.theme-status-ok ? Theme.status-ok : Theme.status-err;
-                                        font-size: Theme.base-font-size - 0.5px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                            toggle-master(en) => { root.toggle-master(en); }
+                            set-global-enabled(en) => { root.set-global-enabled(en); }
+                            select-global-route(r) => { root.select-global-route(r); }
+                            set-follow-global(en) => { root.set-follow-global(en); }
+                            set-always-open-picker(en) => { root.set-always-open-picker(en); }
+                            reload-daemon-configs => { root.reload-daemon-configs(); }
+                            open-external-tab => {
+                                root.active-tab = 4;
+                                root.tab-changed(4);
                             }
                         }
 
-                        // TAB 1: Safe .conf Preview (Check c)
-                        if root.active-tab == 1 : VerticalLayout {
-                            spacing: 14px;
+                        if root.active-tab == 1 : AppsView {
+                            daemon-online: root.daemon-online;
+                            follow-global: root.follow-global;
+                            always-open-picker: root.always-open-picker;
+                            effective-global: root.effective-global;
+                            resync-busy: root.resync-busy;
+                            apps-status-text: root.apps-status-text;
+                            apps-status-ok: root.apps-status-ok;
+                            search-query <=> root.apps-search-query;
+                            filter-mode <=> root.apps-filter-mode;
+                            apps: root.desktop-apps;
+                            route-options: root.app-route-options;
+                            total-apps-count: root.total-apps-count;
 
-                            GlassCard {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 10px;
+                            set-follow-global(en) => { root.set-follow-global(en); }
+                            set-always-open-picker(en) => { root.set-always-open-picker(en); }
+                            set-app-default(id, r) => { root.set-app-default(id, r); }
+                            resync-wrappers => { root.resync-wrappers(); }
+                            search-changed(q) => { root.apps-search-changed(q); }
+                            filter-changed(m) => { root.apps-filter-changed(m); }
+                        }
 
-                                    Text {
-                                        text: "WireGuard .conf Selection & Validation Preview";
-                                        color: Theme.text-primary;
-                                        font-size: Theme.base-font-size + 0.5px;
-                                        font-weight: 600;
-                                    }
+                        if root.active-tab == 2 : ProfilesView {
+                            daemon-online: root.daemon-online;
+                            pending-reload: root.pending-reload;
+                            profile-errors: root.profile-errors;
+                            profiles: root.profiles;
+                            admin-busy: root.admin-busy;
+                            profile-action-status: root.profile-action-status;
+                            profile-action-ok: root.profile-action-ok;
+                            preview-loaded: root.preview-loaded;
+                            preview-error: root.preview-error;
+                            preview-file-path: root.preview-file-path;
+                            import-name-input <=> root.import-name-input;
+                            import-overwrite <=> root.import-overwrite;
+                            import-name-collision: root.import-name-collision;
+                            preview-pubkey: root.preview-pubkey;
+                            preview-addresses: root.preview-addresses;
+                            preview-dns: root.preview-dns;
+                            preview-mtu: root.preview-mtu;
+                            preview-listen-port: root.preview-listen-port;
+                            preview-endpoints: root.preview-endpoints;
+                            preview-peers-summary: root.preview-peers-summary;
+                            preview-stripped: root.preview-stripped;
+                            preview-warnings: root.preview-warnings;
+                            preview-private-key-badge: root.preview-private-key-badge;
+                            preview-psk-badge: root.preview-psk-badge;
 
-                                    Text {
-                                        text: "Selects a .conf file via XDG portal (rfd) or minimal-WM fallback, then passes --file directly to /usr/local/bin/vpn-admin validate-profile. PrivateKey and PresharedKey never enter GUI memory.";
-                                        color: Theme.text-secondary;
-                                        font-size: Theme.base-font-size - 0.5px;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        alignment: start;
-
-                                        MacButton {
-                                            label: "Choose .conf via Portal (rfd)";
-                                            primary: true;
-                                            clicked => { root.pick-conf-portal(); }
-                                        }
-                                        MacButton {
-                                            label: "Use Fallback Picker";
-                                            clicked => { root.pick-conf-fallback(); }
-                                        }
-                                    }
-
-                                    if root.preview-file-path != "" : KeyValueRow {
-                                        label: "Selected Path";
-                                        value: root.preview-file-path;
-                                        monospace: true;
-                                    }
-
-                                    if root.preview-error != "" : Text {
-                                        text: "Validation rejected: " + root.preview-error;
-                                        color: Theme.status-err;
-                                        font-size: Theme.base-font-size - 0.5px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                            pick-conf-portal => { root.pick-conf-portal(); }
+                            pick-conf-fallback => { root.pick-conf-fallback(); }
+                            install-previewed-profile(name, ow) => { root.install-previewed-profile(name, ow); }
+                            clear-preview => { root.clear-preview(); }
+                            set-global-profile(name) => { root.select-global-route(name); }
+                            request-remove-profile(name) => {
+                                root.confirm-remove-name = name;
+                                root.confirm-remove-visible = true;
                             }
+                            reload-profiles => { root.reload-daemon-configs(); }
+                            import-name-edited(txt) => { root.import-name-edited(txt); }
+                        }
 
-                            if root.preview-loaded : GlassCard {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 8px;
+                        if root.active-tab == 3 : SettingsView {
+                            daemon-online: root.daemon-online;
+                            config-matches-running: root.config-matches-running;
+                            config-error: root.config-error;
+                            autostart-error: root.autostart-error;
+                            admin-busy: root.admin-busy;
+                            config-dirty: root.config-dirty;
+                            direct-dns: root.direct-dns;
+                            single-instance-policy: root.single-instance-policy;
+                            emergency-nic-scope: root.emergency-nic-scope;
+                            terminal-input <=> root.terminal-input;
+                            multi-instance-apps: root.multi-instance-apps;
+                            lo-tcp-ports: root.lo-tcp-ports;
+                            lo-udp-ports: root.lo-udp-ports;
+                            config-status-text: root.config-status-text;
+                            config-status-ok: root.config-status-ok;
+                            autostart-dirty: root.autostart-dirty;
+                            autostart-entries: root.autostart-entries;
+                            discovered-autostart: root.discovered-autostart;
+                            route-options: root.app-route-options;
+                            autostart-status-text: root.autostart-status-text;
+                            autostart-status-ok: root.autostart-status-ok;
+                            theme-status-text: root.theme-status-text;
+                            theme-status-ok: root.theme-status-ok;
+                            theme-metrics-text: root.theme-metrics-text;
 
-                                    HorizontalLayout {
-                                        alignment: space-between;
-                                        Text {
-                                            text: "Sanitized Profile Metadata";
-                                            color: Theme.text-primary;
-                                            font-size: Theme.base-font-size + 0.5px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                        }
+                            add-direct-dns(ip) => { root.add-direct-dns(ip); }
+                            remove-direct-dns(ip) => { root.remove-direct-dns(ip); }
+                            set-single-instance-policy(p) => { root.set-single-instance-policy(p); }
+                            set-emergency-nic-scope(s) => { root.set-emergency-nic-scope(s); }
+                            terminal-edited(t) => { root.terminal-edited(t); }
+                            add-multi-instance-app(a) => { root.add-multi-instance-app(a); }
+                            remove-multi-instance-app(a) => { root.remove-multi-instance-app(a); }
+                            add-tcp-port(p) => { root.add-tcp-port(p); }
+                            remove-tcp-port(p) => { root.remove-tcp-port(p); }
+                            add-udp-port(p) => { root.add-udp-port(p); }
+                            remove-udp-port(p) => { root.remove-udp-port(p); }
+                            save-config => { root.save-config(); }
+                            discard-config => { root.discard-config(); }
 
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            StatusPill {
-                                                text: root.preview-private-key-badge;
-                                                dot-color: Theme.status-ok;
-                                            }
-                                            StatusPill {
-                                                text: root.preview-psk-badge;
-                                                dot-color: Theme.accent;
-                                            }
-                                        }
-                                    }
+                            add-or-update-autostart(id, r) => { root.add-or-update-autostart(id, r); }
+                            remove-autostart(id) => { root.remove-autostart(id); }
+                            save-autostart => { root.save-autostart(); }
+                            discard-autostart => { root.discard-autostart(); }
 
-                                    KeyValueRow {
-                                        label: "Suggested Name";
-                                        value: root.preview-suggested-name + (root.preview-collision-note != "" ? " (" + root.preview-collision-note + ")" : "");
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Interface PublicKey";
-                                        value: root.preview-pubkey;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Tunnel Addresses";
-                                        value: root.preview-addresses;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Tunnel DNS";
-                                        value: root.preview-dns;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "MTU / ListenPort";
-                                        value: root.preview-mtu + " / " + root.preview-listen-port;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Numeric Endpoints";
-                                        value: root.preview-endpoints;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Peers";
-                                        value: root.preview-peers-summary;
-                                        monospace: true;
-                                    }
-                                    KeyValueRow {
-                                        label: "Stripped Directives";
-                                        value: root.preview-stripped;
-                                        value-color: root.preview-stripped == "None" ? Theme.text-secondary : Theme.status-warn;
-                                    }
-                                    KeyValueRow {
-                                        label: "Warnings";
-                                        value: root.preview-warnings;
-                                        value-color: root.preview-warnings == "None" ? Theme.text-secondary : Theme.status-warn;
-                                    }
-                                }
+                            import-theme => { root.import-theme(); }
+                            export-theme => { root.export-theme(); }
+                        }
+
+                        if root.active-tab == 4 : ExternalView {
+                            daemon-online: root.daemon-online;
+                            separated-label: root.separated-label;
+                            warning-active: root.external-warning-active;
+                            warning-message: root.external-warning-message;
+                            warning-interfaces: root.external-warning-interfaces;
+                            external-vpns: root.external-vpns;
+                            runtimes: root.container-runtimes;
+                            containers: root.containers;
+                            bridges: root.bridges;
+                            default-routes: root.default-routes;
+                            veth-count: root.veth-count;
+                        }
+
+                        if root.active-tab == 5 : DiagnosticsView {
+                            daemon-online: root.daemon-online;
+                            daemon-pid-uptime: root.daemon-pid-uptime;
+                            systemd-cgroup-text: root.systemd-cgroup-text;
+                            master-summary: root.master-summary;
+                            emergency-scope: root.emergency-scope;
+                            firewall-active: root.firewall-ok;
+                            firewall-summary: root.firewall-summary;
+                            firewall-sets-summary: root.firewall-sets-summary;
+                            direct-cgroups-list: root.direct-cgroups-list;
+                            missing-direct-summary: root.missing-direct-summary;
+                            tamper-summary: root.tamper-summary;
+                            resolv-summary: root.resolv-summary;
+                            dns-probe-summary: root.dns-probe-summary;
+                            dns-gens-summary: root.dns-gens-summary;
+                            nm-conn-summary: root.nm-conn-summary;
+                            orphan-netns-summary: root.orphan-netns-summary;
+                            profile-errors-summary: root.profile-errors-summary;
+                            log-lines-limit <=> root.diag-log-lines-limit;
+                            log-filter <=> root.diag-log-filter;
+                            log-lines: root.diag-logs;
+
+                            refresh-diagnostics(n) => { root.refresh-diagnostics(n); }
+                            log-filter-changed(f) => { root.diag-log-filter-changed(f); }
+                        }
+
+                        if root.active-tab == 6 : ServicesView { }
+                    }
+                }
+            }
+        }
+
+        // Confirm Profile Removal Modal
+        if root.confirm-remove-visible : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000077;
+            backdrop-blur: Theme.backdrop-blur-px;
+
+            TouchArea { }
+
+            GlassCard {
+                width: min(440px, parent.width - 48px);
+                height: 185px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                use-blur: true;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Remove WireGuard Profile?";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 1.5px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        text: "This removes /etc/vpnd/profiles/" + root.confirm-remove-name + ".conf via pkexec vpn-admin and reloads the daemon.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+
+                        MacButton {
+                            label: "Cancel";
+                            clicked => { root.confirm-remove-visible = false; }
+                        }
+                        MacButton {
+                            label: "Remove Profile";
+                            danger: true;
+                            clicked => {
+                                root.confirm-remove-visible = false;
+                                root.confirm-remove-profile(root.confirm-remove-name);
                             }
                         }
                     }
@@ -607,7 +778,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Pure-Slint Fallback File Picker Modal (works on minimal WMs without portal/zenity)
+        // Pure-Slint Fallback File Picker Modal (for minimal WMs without portal/zenity)
         if root.fallback-visible : Rectangle {
             width: 100%;
             height: 100%;
@@ -627,8 +798,12 @@ export component AppWindow inherits Window {
                     padding: 16px;
                     spacing: 10px;
 
-                    HorizontalLayout {
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
                         alignment: space-between;
+                        spacing: 8px;
+
                         Text {
                             text: root.fallback-title + " (Minimal-WM Fallback)";
                             color: Theme.text-primary;
@@ -638,6 +813,7 @@ export component AppWindow inherits Window {
                         }
                         MacButton {
                             label: "Up (..)";
+                            compact: true;
                             clicked => { root.fallback-up(); }
                         }
                     }
@@ -658,9 +834,13 @@ export component AppWindow inherits Window {
                         border-color: Theme.border-subtle;
                         clip: true;
 
-                        ScrollView {
+                        fb-scroll := ScrollView {
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
                             VerticalLayout {
+                                width: fb-scroll.visible-width;
                                 padding: 6px;
+                                padding-right: 18px;
                                 spacing: 3px;
 
                                 for entry in root.fallback-entries : Rectangle {
@@ -695,6 +875,8 @@ export component AppWindow inherits Window {
                                             font-size: Theme.base-font-size - 0.5px;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
                                         }
                                     }
                                 }
@@ -702,9 +884,10 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    LineEdit {
+                    GlassInput {
                         text <=> root.fallback-path-input;
-                        placeholder-text: root.fallback-save-mode ? "Enter output file path…" : "Enter or select a file path…";
+                        placeholder: root.fallback-save-mode ? "Enter output file path…" : "Enter or select a file path…";
+                        monospace: true;
                         accepted(txt) => { root.fallback-confirm(txt); }
                     }
 

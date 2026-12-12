@@ -1,0 +1,55 @@
+import { Theme } from "../theme.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    KeyValueRow,
+    StatusPill,
+} from "../components.slint";
+
+export component ServicesView inherits VerticalLayout {
+    spacing: 14px;
+
+    AlertBanner {
+        severity: "info";
+        title: "Background Services Routing — Planned for Phase 5";
+        body: "Dynamic outbound-attempt discovery and per-service routing are scheduled for Phase 5 after Phase 4 completes the Rust tray and route picker migration.";
+    }
+
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Phase 5 Architecture Preview";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                StatusPill {
+                    text: "Coming in Phase 5";
+                    dot-color: Theme.accent;
+                }
+            }
+
+            KeyValueRow {
+                label: "Discovery Model";
+                value: "Dynamic persistent history of systemd cgroups attempting outbound connections (allowed or blocked via cgroup/eBPF tracking) — never pre-listed.";
+            }
+            KeyValueRow {
+                label: "Controllable Policies";
+                value: "Block · Direct Internet · Follow Global · Specific WireGuard Profile";
+            }
+            KeyValueRow {
+                label: "Protected Services";
+                value: "NetworkManager, systemd-resolved, dbus, and vpnd will appear in a dedicated read-only section labeled 'System Critical · Uses network outside vpnd'.";
+            }
+        }
+    }
+}

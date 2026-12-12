@@ -77,10 +77,16 @@ fn pick_via_zenity(kind: PickerKind, start_dir: Option<&Path>, reason: &str) -> 
     cmd.arg("--file-selection");
     match kind {
         PickerKind::OpenConf => {
-            cmd.args(["--title=Select WireGuard Profile (.conf)", "--file-filter=*.conf"]);
+            cmd.args([
+                "--title=Select WireGuard Profile (.conf)",
+                "--file-filter=*.conf",
+            ]);
         }
         PickerKind::OpenTheme => {
-            cmd.args(["--title=Import Theme Config (.toml)", "--file-filter=*.toml"]);
+            cmd.args([
+                "--title=Import Theme Config (.toml)",
+                "--file-filter=*.toml",
+            ]);
         }
         PickerKind::SaveTheme => {
             cmd.args([
@@ -90,7 +96,10 @@ fn pick_via_zenity(kind: PickerKind, start_dir: Option<&Path>, reason: &str) -> 
                 "--file-filter=*.toml",
             ]);
             if let Some(dir) = start_dir {
-                cmd.arg(format!("--filename={}", dir.join("vpnd-theme.toml").display()));
+                cmd.arg(format!(
+                    "--filename={}",
+                    dir.join("vpnd-theme.toml").display()
+                ));
             }
         }
     }

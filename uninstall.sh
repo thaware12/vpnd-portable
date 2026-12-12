@@ -725,6 +725,9 @@ rm -f \
   /usr/local/bin/vpn-sync-all-users \
   /usr/local/bin/vpn-selftest \
   /usr/local/bin/vpn-make-bundle \
+  /usr/local/bin/vpnd-manager \
+  /usr/local/bin/vpnd-tray-proto \
+  /usr/local/share/applications/vpnd-manager.desktop \
   /etc/vpnd/nftables.conf.vpnd \
   /etc/vpnd/vpn-tray.service.vpnd \
   /etc/vpnd/99-vpnd-connectivity.conf.vpnd \
@@ -732,6 +735,7 @@ rm -f \
   "$HOOK_PATH" \
   /etc/polkit-1/rules.d/50-vpnd-master.rules \
   /etc/polkit-1/rules.d/50-vpnd-admin.rules
+rmdir /usr/local/share/applications 2>/dev/null || true
 
 if ! systemctl daemon-reload; then
   echo "ABORTED: Final systemctl daemon-reload failed." >&2

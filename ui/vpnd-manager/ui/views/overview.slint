@@ -1,0 +1,457 @@
+import { Theme } from "../theme.slint";
+import {
+    ActiveAppItem,
+    RouteOptionItem,
+    TunnelItem,
+} from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    KeyValueRow,
+    MacButton,
+    MacSwitch,
+    SectionHeader,
+    StatusPill,
+} from "../components.slint";
+
+export component OverviewView inherits VerticalLayout {
+    in property <string> master-state-raw: "on";
+    in property <string> master-state-label: "ON";
+    in property <string> master-reason: "";
+    in property <bool> master-busy: false;
+    in property <[string]> pending-disabled-nics: [];
+    in property <string> master-feedback: "";
+    in property <bool> master-feedback-ok: true;
+
+    in property <bool> daemon-online: false;
+    in property <string> daemon-status-text: "";
+    in property <bool> firewall-ok: false;
+    in property <string> firewall-text: "-";
+    in property <bool> direct-cgroups-ok: true;
+    in property <string> direct-cgroups-text: "-";
+
+    in property <bool> global-enabled: false;
+    in property <string> global-route: "offline";
+    in property <string> effective-global: "direct";
+    in property <bool> follow-global: true;
+    in property <bool> always-open-picker: false;
+    in property <[RouteOptionItem]> route-options: [];
+    in property <string> overview-notice: "";
+    in property <bool> overview-notice-ok: true;
+
+    in property <bool> external-warning-active: false;
+    in property <string> external-warning-message: "";
+
+    in property <[TunnelItem]> tunnels: [];
+    in property <[ActiveAppItem]> active-apps: [];
+
+    callback toggle-master(bool);
+    callback set-global-enabled(bool);
+    callback select-global-route(string);
+    callback set-follow-global(bool);
+    callback set-always-open-picker(bool);
+    callback reload-daemon-configs();
+    callback open-external-tab();
+
+    spacing: 14px;
+
+    if root.external-warning-active : AlertBanner {
+        severity: "warn";
+        title: "External Host VPN Owns Default Route";
+        body: root.external-warning-message;
+        action-label: "Inspect External / Separated";
+        action-clicked => { root.open-external-tab(); }
+    }
+
+    if root.pending-disabled-nics.length > 0 : AlertBanner {
+        severity: "err";
+        title: "Emergency NIC Restore Pending";
+        body: "Some interfaces remain disabled from fail-closed lockdown. Click Master ON / Retry Restore to restore connectivity.";
+        action-label: root.master-busy ? "Working…" : "Retry NIC Restore (Master ON)";
+        action-clicked => { root.toggle-master(true); }
+    }
+
+    if root.master-state-raw == "degraded" || root.master-state-raw == "transitioning" || root.master-state-raw == "untrusted" : AlertBanner {
+        severity: "err";
+        title: "VPN Master " + root.master-state-label + " — Fail-Closed";
+        body: (root.master-reason != "" ? root.master-reason : "Firewall / daemon transition did not complete cleanly. New app launches are blocked fail-closed.");
+        action-label: root.master-busy ? "Restoring…" : "Restore Master ON";
+        action-clicked => { root.toggle-master(true); }
+    }
+
+    if root.master-state-raw == "off" : AlertBanner {
+        severity: "warn";
+        title: "VPN Master is OFF (Bypass Mode)";
+        body: "Default-deny firewall is stopped. New launches bypass VPN; already-running apps stay in their current network namespace until closed and reopened.";
+        action-label: root.master-busy ? "Starting…" : "Turn Master ON";
+        action-clicked => { root.toggle-master(true); }
+    }
+
+    // Master & Daemon Status Card
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "VPN System (Master)";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 1px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.daemon-status-text;
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 8px;
+                    alignment: start;
+
+                    StatusPill {
+                        text: "Master: " + root.master-state-label;
+                        dot-color: root.master-state-raw == "on"
+                            ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                            : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                    }
+
+                    MacButton {
+                        label: root.master-busy
+                            ? "Switching…"
+                            : (root.master-state-raw == "on" ? "Turn Master OFF" : "Turn Master ON");
+                        primary: root.master-state-raw != "on";
+                        danger: root.master-state-raw == "on";
+                        enabled: !root.master-busy;
+                        clicked => {
+                            root.toggle-master(root.master-state-raw != "on");
+                        }
+                    }
+                }
+            }
+
+            if root.master-feedback != "" : Text {
+                text: root.master-feedback;
+                color: root.master-feedback-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            KeyValueRow {
+                label: "Effective Global";
+                value: root.effective-global;
+                monospace: true;
+                value-color: root.effective-global == "offline" ? Theme.status-warn : Theme.text-primary;
+            }
+            KeyValueRow {
+                label: "Firewall Integrity";
+                value: root.firewall-text;
+                monospace: true;
+                value-color: root.firewall-ok ? Theme.status-ok : (root.daemon-online ? Theme.status-err : Theme.text-muted);
+            }
+            KeyValueRow {
+                label: "Direct Cgroups";
+                value: root.direct-cgroups-text;
+                monospace: true;
+                value-color: root.direct-cgroups-ok ? Theme.status-ok : Theme.status-warn;
+            }
+        }
+    }
+
+    // Global Route Switcher Card
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 10px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Global Routing Policy";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 0.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.global-enabled
+                            ? "Global VPN enabled — apps following Global use the selected route below."
+                            : "Global VPN disabled — apps following Global fall back to Direct Internet.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                FlexboxLayout {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: root.global-enabled ? "Global VPN ON" : "Global VPN OFF";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    MacSwitch {
+                        checked: root.global-enabled;
+                        enabled: root.daemon-online;
+                        toggled(val) => { root.set-global-enabled(val); }
+                    }
+                    MacButton {
+                        label: "Reload Configs";
+                        compact: true;
+                        enabled: root.daemon-online;
+                        clicked => { root.reload-daemon-configs(); }
+                    }
+                }
+            }
+
+            SectionHeader {
+                text: "SELECT GLOBAL ROUTE";
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                for opt in root.route-options : MacButton {
+                    label: opt.label;
+                    active-pill: root.global-route == opt.key;
+                    enabled: root.daemon-online;
+                    clicked => { root.select-global-route(opt.key); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 18px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked: root.follow-global;
+                        enabled: root.daemon-online;
+                        toggled(val) => { root.set-follow-global(val); }
+                    }
+                    Text {
+                        text: "Follow Global VPN (desktop apps)";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked: root.always-open-picker;
+                        enabled: root.daemon-online && !root.follow-global;
+                        toggled(val) => { root.set-always-open-picker(val); }
+                    }
+                    Text {
+                        text: root.follow-global
+                            ? "Always Open Picker (locked while Follow Global is ON)"
+                            : "Always Open Route Picker";
+                        color: root.follow-global ? Theme.text-muted : Theme.text-secondary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.overview-notice != "" : Text {
+                text: root.overview-notice;
+                color: root.overview-notice-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Active Tunnels
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Active WireGuard Tunnels";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                StatusPill {
+                    text: root.tunnels.length + " namespace(s)";
+                    dot-color: root.tunnels.length > 0 ? Theme.status-ok : Theme.text-muted;
+                }
+            }
+
+            if root.tunnels.length == 0 : Text {
+                text: root.daemon-online
+                    ? "No active WireGuard namespaces. Import a .conf profile in VPN Profiles to create a tunnel."
+                    : "Daemon is offline; tunnel telemetry unavailable.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for tun in root.tunnels : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: tun.name + ".conf  (" + tun.namespace + ")";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                            font-family: "monospace";
+                            wrap: word-wrap;
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+                            StatusPill {
+                                text: "Handshake: " + tun.handshake;
+                                dot-color: tun.handshake == "no handshake" ? Theme.status-warn : Theme.status-ok;
+                            }
+                            StatusPill {
+                                text: "↓" + tun.rx + "  ↑" + tun.tx;
+                                dot-color: Theme.accent;
+                            }
+                        }
+                    }
+
+                    KeyValueRow {
+                        label: "Tunnel Address";
+                        value: tun.addresses;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Tunnel DNS";
+                        value: tun.dns;
+                        monospace: true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Active Routed Apps Summary
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Active Routed Application Units";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                StatusPill {
+                    text: root.active-apps.length + " running";
+                    dot-color: root.active-apps.length > 0 ? Theme.accent : Theme.text-muted;
+                }
+            }
+
+            Text {
+                text: "Running apps remain in their assigned network namespace until closed and reopened.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
+            }
+
+            if root.active-apps.length == 0 : Text {
+                text: "No active vpnd routed application units.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+            }
+
+            for app in root.active-apps : Rectangle {
+                border-radius: 7px;
+                background: Theme.window-bg.with-alpha(0.5);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                FlexboxLayout {
+                    padding: 10px;
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    alignment: space-between;
+                    spacing: 8px;
+
+                    Text {
+                        text: app.app-id + "  (" + app.unit + ")";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                    }
+
+                    StatusPill {
+                        text: app.route + (app.namespace != "" ? " · " + app.namespace : "");
+                        dot-color: app.route == "offline"
+                            ? Theme.status-err
+                            : (app.route == "direct" ? Theme.status-warn : Theme.status-ok);
+                    }
+                }
+            }
+        }
+    }
+}

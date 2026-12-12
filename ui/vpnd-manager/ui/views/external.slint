@@ -1,0 +1,280 @@
+import { Theme } from "../theme.slint";
+import {
+    ContainerItem,
+    ExternalVpnItem,
+    RuntimeStatusItem,
+} from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    KeyValueRow,
+    StatusPill,
+} from "../components.slint";
+
+export component ExternalView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <string> separated-label: "Separated · Not routed by vpnd";
+    in property <bool> warning-active: false;
+    in property <string> warning-message: "";
+    in property <string> warning-interfaces: "";
+    in property <[ExternalVpnItem]> external-vpns: [];
+    in property <[RuntimeStatusItem]> runtimes: [];
+    in property <[ContainerItem]> containers: [];
+    in property <[string]> bridges: [];
+    in property <[string]> default-routes: [];
+    in property <int> veth-count: 0;
+
+    spacing: 14px;
+
+    if root.warning-active : AlertBanner {
+        severity: "warn";
+        title: "External Host VPN Owns Main / Policy Default Route (" + root.warning-interfaces + ")";
+        body: root.warning-message;
+    }
+
+    AlertBanner {
+        severity: "info";
+        title: "Read-Only Separation Boundary";
+        body: "Docker/Podman containers, Gluetun, Tailscale, NetBird, and host-level VPNs operate outside vpnd. vpnd does not modify or route these workloads.";
+    }
+
+    // External VPNs & Mesh Tools
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "External VPNs & Mesh Tools";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                StatusPill {
+                    text: root.separated-label;
+                    dot-color: Theme.accent;
+                }
+            }
+
+            if root.external-vpns.length == 0 : Text {
+                text: root.daemon-online
+                    ? "No external host VPNs or mesh tools detected."
+                    : "Daemon is offline; external VPN detection unavailable.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for vpn in root.external-vpns : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: vpn.name + "  (" + vpn.tool + ")";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            StatusPill {
+                                text: vpn.state;
+                                dot-color: vpn.state == "active" ? Theme.status-warn : Theme.text-muted;
+                            }
+                            StatusPill {
+                                text: vpn.label;
+                                dot-color: Theme.accent;
+                            }
+                        }
+                    }
+
+                    if vpn.interfaces != "" : KeyValueRow {
+                        label: "Host Interfaces";
+                        value: vpn.interfaces;
+                        monospace: true;
+                    }
+                    if vpn.detail != "" : KeyValueRow {
+                        label: "Details";
+                        value: vpn.detail;
+                        monospace: true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Containers (Docker / Podman / Gluetun)
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                Text {
+                    text: "Detected Containers & Runtimes";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                }
+                StatusPill {
+                    text: root.separated-label;
+                    dot-color: Theme.accent;
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                for rt in root.runtimes : StatusPill {
+                    text: rt.name + ": " + (rt.installed ? rt.state : "not installed") + (rt.error != "" ? " (" + rt.error + ")" : "");
+                    dot-color: rt.active ? Theme.status-ok : Theme.text-muted;
+                }
+            }
+
+            if root.containers.length == 0 : Text {
+                text: root.daemon-online
+                    ? "No Docker or Podman containers detected."
+                    : "Daemon is offline; container inspection unavailable.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for c in root.containers : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: c.name + "  [" + c.runtime + ":" + c.id + "]";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                            font-family: "monospace";
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            if c.is-gluetun : StatusPill {
+                                text: "Gluetun (External)";
+                                dot-color: Theme.status-warn;
+                            }
+                            StatusPill {
+                                text: c.state;
+                                dot-color: c.state == "running" ? Theme.status-ok : Theme.text-muted;
+                            }
+                            StatusPill {
+                                text: c.label;
+                                dot-color: Theme.accent;
+                            }
+                        }
+                    }
+
+                    KeyValueRow {
+                        label: "Image";
+                        value: c.image;
+                        monospace: true;
+                    }
+                    KeyValueRow {
+                        label: "Status / Networks";
+                        value: c.status + (c.networks != "" ? "  |  Nets: " + c.networks : "");
+                        monospace: true;
+                    }
+                    if c.ports != "" : KeyValueRow {
+                        label: "Ports";
+                        value: c.ports;
+                        monospace: true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Host Bridges & Default Routes
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            Text {
+                text: "Host Default Routes & Container Bridges";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+            }
+
+            KeyValueRow {
+                label: "Host veth Interfaces";
+                value: root.veth-count;
+                monospace: true;
+            }
+            KeyValueRow {
+                label: "Container Bridges";
+                value: root.bridges.length == 0 ? "None" : "";
+            }
+            for b in root.bridges : Text {
+                text: "  • " + b;
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                font-family: "monospace";
+                wrap: word-wrap;
+            }
+
+            KeyValueRow {
+                label: "Main Default Routes";
+                value: root.default-routes.length == 0 ? "None" : "";
+            }
+            for r in root.default-routes : Text {
+                text: "  • " + r;
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                font-family: "monospace";
+                wrap: word-wrap;
+            }
+        }
+    }
+}

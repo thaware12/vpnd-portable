@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -94,6 +95,51 @@ def run_master_cmd(action: str):
 
 def trigger_master_async(action: str = "toggle"):
     subprocess.Popen(["pkexec", "/usr/local/bin/vpn-master", action])
+
+
+def find_manager_binary():
+    env_bin = os.environ.get("VPND_MANAGER_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    sys_bin = "/usr/local/bin/vpnd-manager"
+    if os.path.isfile(sys_bin) and os.access(sys_bin, os.X_OK):
+        return sys_bin
+    return shutil.which("vpnd-manager")
+
+
+def launch_manager():
+    mgr_bin = find_manager_binary()
+    if not mgr_bin:
+        return False
+    if shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--collect", "--quiet"]
+        for var in (
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_SESSION_TYPE",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "HOME",
+            "PATH",
+        ):
+            val = os.environ.get(var)
+            if val:
+                cmd.extend(["-E", f"{var}={val}"])
+        cmd.extend(["--", mgr_bin])
+        res = subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return True
+    subprocess.Popen([mgr_bin], start_new_session=True)
+    return True
 
 
 def rpc(payload):
@@ -439,9 +485,12 @@ def run_panel():
             btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             btn_refresh = Gtk.Button(label="Refresh", hexpand=True)
             btn_reload = Gtk.Button(label="Reload Configs", hexpand=True)
+            btn_mgr = Gtk.Button(label="Manager", hexpand=True)
+            btn_mgr.set_sensitive(bool(find_manager_binary()))
             btn_close = Gtk.Button(label="Close", hexpand=True)
             btn_row.append(btn_refresh)
             btn_row.append(btn_reload)
+            btn_row.append(btn_mgr)
             btn_row.append(btn_close)
             root.append(btn_row)
 
@@ -627,6 +676,7 @@ def run_panel():
             sw_always.connect("state-set", on_always_toggled)
             btn_refresh.connect("clicked", lambda _b: refresh_ui())
             btn_reload.connect("clicked", on_reload)
+            btn_mgr.connect("clicked", lambda _b: launch_manager())
             btn_close.connect("clicked", lambda _b: win.close())
 
             refresh_ui()
@@ -759,6 +809,16 @@ def run_tray():
                 }))
 
             items.append(self._item(7, {"type": "separator"}))
+
+            mgr_bin = find_manager_binary()
+            items.append(self._item(9, {
+                "label": "Open vpnd Manager" if mgr_bin else "Open vpnd Manager (Not Installed)",
+                "icon-name": "preferences-system-network-symbolic",
+                "enabled": dbus.Boolean(bool(mgr_bin)),
+            }))
+            if mgr_bin:
+                self.actions[9] = launch_manager
+            items.append(self._item(71, {"type": "separator"}))
 
             if not ok:
                 if bypass:

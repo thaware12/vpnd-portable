@@ -1,0 +1,312 @@
+import { Theme } from "../theme.slint";
+import { DesktopAppItem, RouteOptionItem } from "../types.slint";
+import {
+    AlertBanner,
+    GlassCard,
+    GlassInput,
+    MacButton,
+    MacSwitch,
+    SectionHeader,
+    StatusPill,
+} from "../components.slint";
+
+export component AppsView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <bool> follow-global: true;
+    in property <bool> always-open-picker: false;
+    in property <string> effective-global: "direct";
+    in property <bool> resync-busy: false;
+    in property <string> apps-status-text: "";
+    in property <bool> apps-status-ok: true;
+
+    in-out property <string> search-query: "";
+    in-out property <int> filter-mode: 0; // 0=All, 1=Saved Defaults, 2=Active Now, 3=Unwrapped
+    in-out property <string> custom-app-id: "";
+
+    in property <[DesktopAppItem]> apps: [];
+    in property <[RouteOptionItem]> route-options: []; // global, direct, offline, <profiles>
+    in property <int> total-apps-count: 0;
+
+    callback set-follow-global(bool);
+    callback set-always-open-picker(bool);
+    callback set-app-default(string, string); // (app_id, route_or_empty_for_clear)
+    callback resync-wrappers();
+    callback search-changed(string);
+    callback filter-changed(int);
+
+    spacing: 14px;
+
+    if root.follow-global : AlertBanner {
+        severity: "info";
+        title: "Follow Global VPN is ON";
+        body: "All wrapped desktop launches currently inherit the Global route (" + root.effective-global + "). Turn off Follow Global VPN below to apply per-app defaults.";
+    }
+
+    // Policy & Resync Controls
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Desktop Launch & Wrapper Control";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 0.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Desktop apps, Flatpaks, AppImages, and terminals route via vpn-run wrappers. Already-running apps must be closed and reopened to change routes.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                MacButton {
+                    label: root.resync-busy ? "Resyncing…" : "Resync Wrappers";
+                    primary: true;
+                    enabled: !root.resync-busy;
+                    clicked => { root.resync-wrappers(); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 16px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked: root.follow-global;
+                        enabled: root.daemon-online;
+                        toggled(val) => { root.set-follow-global(val); }
+                    }
+                    Text {
+                        text: "Follow Global VPN";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked: root.always-open-picker;
+                        enabled: root.daemon-online && !root.follow-global;
+                        toggled(val) => { root.set-always-open-picker(val); }
+                    }
+                    Text {
+                        text: "Always Open Route Picker";
+                        color: root.follow-global ? Theme.text-muted : Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.apps-status-text != "" : Text {
+                text: root.apps-status-text;
+                color: root.apps-status-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Custom / CLI App Default Card
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            SectionHeader { text: "ADD CUSTOM APP ID / CLI BINARY"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 260px;
+                    text <=> root.custom-app-id;
+                    placeholder: "e.g. firefox, obsidian, my-appimage";
+                    monospace: true;
+                }
+
+                for opt in root.route-options : MacButton {
+                    label: "Set → " + opt.label;
+                    compact: true;
+                    enabled: root.daemon-online && root.custom-app-id != "";
+                    clicked => {
+                        root.set-app-default(root.custom-app-id, opt.key);
+                        root.custom-app-id = "";
+                    }
+                }
+            }
+        }
+    }
+
+    // Search & Filter Card
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Applications (" + root.apps.length + " shown / " + root.total-apps-count + " discovered)";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+
+                MacButton {
+                    label: "All";
+                    compact: true;
+                    active-pill: root.filter-mode == 0;
+                    clicked => { root.filter-changed(0); }
+                }
+                MacButton {
+                    label: "Saved Defaults";
+                    compact: true;
+                    active-pill: root.filter-mode == 1;
+                    clicked => { root.filter-changed(1); }
+                }
+                MacButton {
+                    label: "Running Now";
+                    compact: true;
+                    active-pill: root.filter-mode == 2;
+                    clicked => { root.filter-changed(2); }
+                }
+                MacButton {
+                    label: "Unwrapped";
+                    compact: true;
+                    active-pill: root.filter-mode == 3;
+                    clicked => { root.filter-changed(3); }
+                }
+            }
+
+            GlassInput {
+                text <=> root.search-query;
+                placeholder: "Filter applications by name or app_id…";
+                edited(txt) => { root.search-changed(txt); }
+            }
+
+            if root.apps.length == 0 : Text {
+                text: "No applications match your current filter.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+            }
+
+            for app in root.apps : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: app.active-mismatch ? Theme.status-warn.with-alpha(0.55) : Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: app.name + "  [" + app.app-id + "]";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            if app.comment != "" : Text {
+                                text: app.comment;
+                                color: Theme.text-muted;
+                                font-size: Theme.base-font-size - 1.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            StatusPill {
+                                text: app.is-wrapped ? "Wrapped" : (app.source == "Custom" ? "Custom / CLI" : "Unwrapped");
+                                dot-color: app.is-wrapped ? Theme.status-ok : Theme.status-warn;
+                            }
+                            if app.is-flatpak : StatusPill {
+                                text: "Flatpak";
+                                dot-color: Theme.accent;
+                            }
+                            if app.is-appimage : StatusPill {
+                                text: "AppImage";
+                                dot-color: Theme.accent;
+                            }
+                            if app.is-terminal : StatusPill {
+                                text: "Terminal";
+                                dot-color: Theme.accent;
+                            }
+                            if app.active-route != "" : StatusPill {
+                                text: "Running: " + app.active-route;
+                                dot-color: app.active-mismatch ? Theme.status-warn : Theme.status-ok;
+                            }
+                        }
+                    }
+
+                    if app.active-mismatch : Text {
+                        text: "Running on '" + app.active-route + "' — close and reopen this app to use its updated route.";
+                        color: Theme.status-warn;
+                        font-size: Theme.base-font-size - 1.5px;
+                        wrap: word-wrap;
+                    }
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        spacing: 6px;
+                        alignment: start;
+
+                        MacButton {
+                            label: "Ask (Unset)";
+                            compact: true;
+                            active-pill: app.saved-default == "";
+                            enabled: root.daemon-online;
+                            clicked => { root.set-app-default(app.app-id, ""); }
+                        }
+
+                        for opt in root.route-options : MacButton {
+                            label: opt.label;
+                            compact: true;
+                            active-pill: app.saved-default == opt.key;
+                            enabled: root.daemon-online;
+                            clicked => { root.set-app-default(app.app-id, opt.key); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

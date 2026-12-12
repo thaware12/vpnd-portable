@@ -1,8 +1,8 @@
-name: Syntax Checks
+name: CI Checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, v3-manager]
   pull_request:
 
 jobs:
@@ -10,6 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools python3-pyroute2
 
       - name: Check shell scripts (bash -n)
         run: |
@@ -45,3 +50,44 @@ jobs:
               py_compile.compile(str(p), doraise=True)
           print(f"OK: {len(targets)} Python file(s) compiled cleanly.")
           PY
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  rust-ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Slint/Skia build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libfontconfig-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path ui/Cargo.toml --all -- --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path ui/Cargo.toml --workspace --locked
+
+      - name: Build stripped release binaries
+        run: |
+          cargo build --manifest-path ui/Cargo.toml --release --locked -p vpnd-manager -p vpnd-tray-proto
+          file ui/target/release/vpnd-manager
+          file ui/target/release/vpnd-manager | grep -q "stripped"
+          ls -lh ui/target/release/vpnd-manager ui/target/release/vpnd-tray-proto
