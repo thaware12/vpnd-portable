@@ -6,6 +6,8 @@ After=nftables.service systemd-udevd.service
 [Service]
 Type=notify
 ExecStart=/usr/bin/python3 /usr/local/lib/vpnd/vpnd.py
+StateDirectory=vpnd
+StateDirectoryMode=0755
 Restart=on-failure
 RestartSec=2
 WatchdogSec=30s

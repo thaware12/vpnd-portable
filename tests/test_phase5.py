@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "lib"))
+import vpnd  # noqa: E402
+import vpnd_ebpf  # noqa: E402
+
+
+def _load_bin_module(name: str):
+    path = str(REPO_ROOT / "bin" / name)
+    loader = importlib.machinery.SourceFileLoader(f"{name.replace('-', '_')}_p5_mod", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _nft_ok(stdout: str = "", returncode: int = 0, stderr: str = ""):
+    return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class Phase5UnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vpnd-p5-test-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_stub_daemon(self) -> vpnd.VPNDaemon:
+        d = vpnd.VPNDaemon.__new__(vpnd.VPNDaemon)
+        d.lock = threading.RLock()
+        d.sets_initialized = True
+        d.direct_cgroup_level = 2
+        d.last_tamper_event = None
+        d.profiles = {
+            "us_ca": {
+                "dns": ["10.64.0.1"],
+                "endpoints_v4": [("198.51.100.10", 51820)],
+                "endpoints_v6": [],
+            }
+        }
+        d.current_profile_ns = {"us_ca": "ns-us_ca-g1"}
+        d.netns_meta = {"ns-us_ca-g1": {"profile": "us_ca", "gen": 1}}
+        d.config = {
+            "direct_dns": ["1.1.1.1"],
+            "allowed_loopback_tcp_ports": [],
+            "allowed_loopback_udp_ports": [],
+            "multi_instance_apps": [],
+        }
+        d.state = {
+            "global_enabled": True,
+            "global_route": "us_ca",
+            "follow_global": False,
+            "always_open_picker": False,
+            "app_defaults": {},
+        }
+        d.active_units = {}
+        d.service_policies = {}
+        d.service_history = {}
+        d.external_services_observed = set()
+        d._service_history_dirty = False
+        d._service_history_new = False
+        d._last_history_flush = 0.0
+        d._stop_r = None
+        d._stop_w = None
+        d._ebpf_monitor = None
+        d._ebpf_active = True
+        d._ebpf_error = None
+        d._ebpf_last_counts = {}
+        d._ebpf_ringbuf_counts = {}
+        d._ebpf_last_rb_synced = {}
+        d._cgroup_inode_cache = {}
+        return d
+
+    def test_lazy_vpnd_ebpf_import_in_vpnd(self):
+        # vpnd must remain importable without importing vpnd_ebpf at import time
+        env_script = (
+            "import sys; sys.path.insert(0, %r); sys.modules['vpnd_ebpf'] = None; "
+            "import vpnd; assert 'vpnd_ebpf' in sys.modules and sys.modules['vpnd_ebpf'] is None; "
+            "print(vpnd.SYSTEM_CRITICAL_LABEL)"
+        ) % (str(REPO_ROOT / "lib"),)
+        import subprocess
+        res = subprocess.run([sys.executable, "-c", env_script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), vpnd.SYSTEM_CRITICAL_LABEL)
+
+    def test_ebpf_bytecode_builders_and_ringbuf_decode(self):
+        for fn in (
+            lambda: vpnd_ebpf.build_sock_addr_v4_prog(3, 4, hook_id=vpnd_ebpf.HOOK_CONNECT4),
+            lambda: vpnd_ebpf.build_sock_addr_v6_prog(3, 4, hook_id=vpnd_ebpf.HOOK_UDP6_SENDMSG),
+            lambda: vpnd_ebpf.build_inet_egress_prog(3, 4),
+        ):
+            code = fn()
+            self.assertEqual(len(code) % 8, 0)
+            self.assertGreaterEqual(len(code), 32)
+            # Final instruction should be BPF_JMP|BPF_EXIT (0x95)
+            last_opcode = code[-8]
+            self.assertEqual(last_opcode, 0x95)
+
+        self.assertEqual(vpnd_ebpf.EVENT_STRUCT_SIZE, 72)
+
+        # Decode IPv4 DNS stub event (127.0.0.53:53)
+        raw_v4 = struct.pack(
+            vpnd_ebpf.EVENT_STRUCT_FMT,
+            101,
+            202,
+            303,
+            4242,
+            0,
+            socket.htons(53),
+            socket.AF_INET,
+            socket.IPPROTO_UDP,
+            vpnd_ebpf.HOOK_UDP4_SENDMSG,
+            0,
+            0,
+            socket.inet_aton("127.0.0.53").ljust(16, b"\x00"),
+            b"reflector\x00".ljust(16, b"\x00"),
+        )
+        self.assertEqual(len(raw_v4), 72)
+        self.assertEqual(raw_v4[40:44], socket.inet_aton("127.0.0.53"))
+        self.assertTrue(raw_v4[56:65] == b"reflector")
+        ev4 = vpnd_ebpf.decode_ringbuf_event(raw_v4)
+        self.assertEqual(ev4.cgroup_id, 101)
+        self.assertEqual(ev4.ancestor_l2, 202)
+        self.assertEqual(ev4.ancestor_l3, 303)
+        self.assertEqual(ev4.pid, 4242)
+        self.assertEqual(ev4.dport, 53)
+        self.assertEqual(ev4.dst_ip, "127.0.0.53")
+        self.assertEqual(ev4.proto, socket.IPPROTO_UDP)
+        self.assertEqual(ev4.comm, "reflector")
+
+        # Decode IPv6 TCP event
+        raw_v6 = struct.pack(
+            vpnd_ebpf.EVENT_STRUCT_FMT,
+            11,
+            22,
+            0,
+            777,
+            0,
+            socket.htons(443),
+            socket.AF_INET6,
+            socket.IPPROTO_TCP,
+            vpnd_ebpf.HOOK_CONNECT6,
+            0,
+            0,
+            socket.inet_pton(socket.AF_INET6, "2606:4700:4700::1111"),
+            b"curl\x00".ljust(16, b"\x00"),
+        )
+        ev6 = vpnd_ebpf.decode_ringbuf_event(raw_v6)
+        self.assertEqual(ev6.dst_ip, "2606:4700:4700::1111")
+        self.assertEqual(ev6.dport, 443)
+        self.assertEqual(ev6.comm, "curl")
+
+        with self.assertRaises(ValueError):
+            vpnd_ebpf.decode_ringbuf_event(b"short")
+
+    def test_unit_validation_and_classification(self):
+        self.assertEqual(vpnd.validate_service_unit_name("reflector"), "reflector.service")
+        self.assertEqual(vpnd.validate_service_unit_name("foo@bar.service"), "foo@bar.service")
+        for bad in ("", " ", "../evil.service", "a/b.service", "foo.scope", "foo\n.service"):
+            with self.assertRaises(ValueError):
+                vpnd.validate_service_unit_name(bad)
+
+        self.assertEqual(
+            vpnd.classify_service_unit("NetworkManager.service", resolve_systemd=False),
+            "system_critical",
+        )
+        self.assertEqual(
+            vpnd.classify_service_unit("systemd-resolved.service", resolve_systemd=False),
+            "system_critical",
+        )
+        self.assertEqual(
+            vpnd.classify_service_unit("dbus-broker.service", resolve_systemd=False),
+            "system_critical",
+        )
+        # Alias resolution: custom service aliased to dbus.service must still be protected
+        with mock.patch.object(vpnd, "_query_unit_aliases", return_value=["my-ipc.service", "dbus.service"]):
+            self.assertEqual(vpnd.classify_service_unit("my-ipc.service", resolve_systemd=True), "system_critical")
+
+        for ext_u in ("docker.service", "podman.service", "tailscaled.service", "netbird.service"):
+            self.assertEqual(vpnd.classify_service_unit(ext_u, resolve_systemd=False), "external_separated")
+        for int_u in ("vpnd-direct-123.service", "vpnd-vpn-123.service", "vpnd-master-123.service"):
+            self.assertEqual(vpnd.classify_service_unit(int_u, resolve_systemd=False), "vpnd_internal")
+        self.assertEqual(vpnd.classify_service_unit("vpnd.service", resolve_systemd=False), "system_critical")
+        self.assertEqual(vpnd.classify_service_unit("caddy.service", resolve_systemd=False), "controllable")
+
+    def test_extract_cgroup_and_dropin_rendering(self):
+        self.assertEqual(
+            vpnd.extract_system_service_from_cgroup("/system.slice/reflector.service"),
+            ("reflector.service", "system.slice/reflector.service", 2),
+        )
+        self.assertEqual(
+            vpnd.extract_system_service_from_cgroup("system.slice/system-getty.slice/getty@tty1.service/sub"),
+            ("getty@tty1.service", "system.slice/system-getty.slice/getty@tty1.service", 3),
+        )
+        self.assertIsNone(vpnd.extract_system_service_from_cgroup("user.slice/user-1000.slice/app.scope"))
+        self.assertIsNone(vpnd.extract_system_service_from_cgroup("system.slice/vpnd-direct-123.service"))
+
+        self.assertIsNone(vpnd.render_service_dropin("caddy.service", "block"))
+
+        d2 = vpnd.render_service_dropin("caddy.service", "direct", cgroup_depth=2)
+        self.assertIn("NFTSet=cgroup:inet:app_gate:service_direct_cgroups", d2)
+        self.assertNotIn("Wants=vpnd.service", d2)
+
+        d3 = vpnd.render_service_dropin("foo@1.service", "direct", cgroup_depth=3)
+        self.assertIn("NFTSet=cgroup:inet:app_gate:service_direct_cgroups_l3", d3)
+
+        d4 = vpnd.render_service_dropin("nested.service", "direct", cgroup_depth=4)
+        self.assertIn("Slice=vpndsvc.slice", d4)
+        self.assertIn("NFTSet=cgroup:inet:app_gate:service_direct_cgroups", d4)
+
+        dg = vpnd.render_service_dropin("reflector.service", "global")
+        self.assertIn("After=vpnd.service", dg)
+        self.assertNotIn("Wants=vpnd.service", dg)
+        self.assertIn(f"NetworkNamespacePath={vpnd.SERVICE_NETNS_BASE}/global", dg)
+
+        dp = vpnd.render_service_dropin("reflector.service", "us_ca")
+        self.assertIn(f"NetworkNamespacePath={vpnd.SERVICE_NETNS_BASE}/us_ca", dp)
+
+    def test_validate_services_payload_rejects_protected_and_external(self):
+        good = vpnd.validate_services_payload(
+            {"reflector": "global", "caddy.service": "direct", "backup.service": "us_ca"},
+            ["us_ca"],
+            resolve_systemd=False,
+        )
+        self.assertEqual(
+            good,
+            {
+                "backup.service": "us_ca",
+                "caddy.service": "direct",
+                "reflector.service": "global",
+            },
+        )
+        for forbidden in ("NetworkManager.service", "systemd-resolved.service", "dbus-broker.service", "docker.service", "tailscaled.service", "vpnd.service"):
+            with self.assertRaises(ValueError):
+                vpnd.validate_services_payload({forbidden: "direct"}, ["us_ca"], resolve_systemd=False)
+        with self.assertRaises(ValueError):
+            vpnd.validate_services_payload({"reflector.service": "nonexistent_prof"}, ["us_ca"], resolve_systemd=False)
+
+    def test_discovery_history_persistence_and_needs_restart_on_global_switch(self):
+        d = self._make_stub_daemon()
+        hist_file = self.tmp / "service-history.json"
+        svc_file = self.tmp / "services.json"
+        svc_file.write_text(json.dumps({"reflector.service": "global"}), encoding="utf-8")
+        d.service_policies = {"reflector.service": "global"}
+
+        with (
+            mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", hist_file),
+            mock.patch.object(vpnd, "SERVICES_FILE", svc_file),
+        ):
+            # Record attempts across controllable, system_critical, and external_separated
+            c1 = d.record_service_attempt(
+                "reflector.service",
+                cgroup="system.slice/reflector.service",
+                cgroup_depth=2,
+                verdict="allowed",
+                dst_ip="1.1.1.1",
+                dport=443,
+                proto=socket.IPPROTO_TCP,
+                ts=1000,
+                resolve_systemd=False,
+            )
+            self.assertEqual(c1, "controllable")
+            c2 = d.record_service_attempt(
+                "NetworkManager.service",
+                cgroup="system.slice/NetworkManager.service",
+                verdict="allowed",
+                dst_ip="1.1.1.1",
+                dport=80,
+                proto=socket.IPPROTO_TCP,
+                ts=1001,
+                resolve_systemd=False,
+            )
+            self.assertEqual(c2, "system_critical")
+            c3 = d.record_service_attempt(
+                "docker.service",
+                verdict="allowed",
+                dst_ip="1.1.1.1",
+                dport=443,
+                proto=socket.IPPROTO_TCP,
+                ts=1002,
+                resolve_systemd=False,
+            )
+            self.assertEqual(c3, "external_separated")
+
+            d._save_service_history(force=True)
+            self.assertTrue(hist_file.exists())
+
+            # Reload into a second daemon instance
+            d2 = self._make_stub_daemon()
+            d2.service_history = d2._load_service_history()
+            self.assertIn("reflector.service", d2.service_history)
+            self.assertIn("NetworkManager.service", d2.service_history)
+            self.assertNotIn("docker.service", d2.service_history)
+
+            # Inspect Needs Restart transitions as Global changes us_ca -> direct -> offline
+            # Suppose reflector.service is currently active in ns-us_ca-g1 with vpnd drop-in + dns bind
+            runtime_us_ca = {
+                "id": "reflector.service",
+                "load_state": "loaded",
+                "active_state": "active",
+                "sub_state": "running",
+                "main_pid": 555,
+                "cgroup": "system.slice/reflector.service",
+                "cgroup_depth": 2,
+                "is_host_netns": False,
+                "live_netns": "ns-us_ca-g1",
+                "has_dns_bind": True,
+                "dropin_present": True,
+            }
+            runtime_inactive = {
+                "id": "NetworkManager.service",
+                "load_state": "loaded",
+                "active_state": "inactive",
+                "sub_state": "dead",
+                "main_pid": 0,
+                "cgroup": "",
+                "cgroup_depth": 0,
+                "is_host_netns": True,
+                "live_netns": None,
+                "has_dns_bind": False,
+                "dropin_present": False,
+            }
+            with (
+                mock.patch.object(
+                    d,
+                    "_inspect_unit_runtime",
+                    side_effect=lambda u: runtime_us_ca if u == "reflector.service" else runtime_inactive,
+                ),
+                mock.patch.object(d, "_get_nft_set_elems", return_value=set()),
+            ):
+                # 1) Global = us_ca -> matches live_netns ns-us_ca-g1 -> needs_restart False
+                d.state["global_enabled"] = True
+                d.state["global_route"] = "us_ca"
+                snap1 = d.get_services_snapshot()
+                self.assertEqual(snap1["system_critical_label"], vpnd.SYSTEM_CRITICAL_LABEL)
+                self.assertEqual(snap1["external_observed_count"], 1)
+                self.assertEqual(len(snap1["services"]), 1)
+                self.assertFalse(snap1["services"][0]["needs_restart"])
+                self.assertEqual(snap1["services"][0]["effective_target"], "us_ca")
+
+                # 2) Switch Global -> direct: reflector stays in ns-us_ca-g1 -> Needs Restart True!
+                d.state["global_route"] = "direct"
+                snap2 = d.get_services_snapshot()
+                self.assertEqual(snap2["services"][0]["effective_target"], "direct")
+                self.assertTrue(snap2["services"][0]["needs_restart"])
+
+                # 3) Switch Global -> offline: reflector stays in ns-us_ca-g1 -> Needs Restart True!
+                d.state["global_enabled"] = True
+                d.state["global_route"] = "offline"
+                snap3 = d.get_services_snapshot()
+                self.assertEqual(snap3["services"][0]["effective_target"], "offline")
+                self.assertTrue(snap3["services"][0]["needs_restart"])
+
+                # Check System Critical section never carries mutable policy controls
+                crit_units = {c["unit"]: c for c in snap3["system_critical"]}
+                self.assertIn("NetworkManager.service", crit_units)
+                self.assertEqual(crit_units["NetworkManager.service"]["label"], vpnd.SYSTEM_CRITICAL_LABEL)
+
+    def test_verify_firewall_integrity_and_reconcile_service_cgroups(self):
+        d = self._make_stub_daemon()
+        d.service_policies = {"caddy.service": "direct", "reflector.service": "global"}
+        d.state["global_enabled"] = True
+        d.state["global_route"] = "direct"
+
+        # caddy (host netns depth 2) is authorized; reflector is in ns-us_ca-g1 so NOT authorized in @service_direct_cgroups*
+        rt_caddy = {
+            "id": "caddy.service",
+            "load_state": "loaded",
+            "active_state": "active",
+            "sub_state": "running",
+            "main_pid": 111,
+            "cgroup": "system.slice/caddy.service",
+            "cgroup_depth": 2,
+            "is_host_netns": True,
+            "live_netns": None,
+            "has_dns_bind": True,
+            "dropin_present": True,
+        }
+        rt_refl = {
+            "id": "reflector.service",
+            "load_state": "loaded",
+            "active_state": "active",
+            "sub_state": "running",
+            "main_pid": 222,
+            "cgroup": "system.slice/reflector.service",
+            "cgroup_depth": 2,
+            "is_host_netns": False,
+            "live_netns": "ns-us_ca-g1",
+            "has_dns_bind": True,
+            "dropin_present": True,
+        }
+        with mock.patch.object(
+            d,
+            "_inspect_unit_runtime",
+            side_effect=lambda u: rt_caddy if u == "caddy.service" else rt_refl,
+        ):
+            l2_p, _l2_i, l3_p, _l3_i = d._get_authorized_service_direct_cgroups()
+            self.assertEqual(l2_p, {"system.slice/caddy.service"})
+            self.assertEqual(l3_p, set())
+
+            # Test _reconcile_service_cgroups purges stale element and adds authorized one
+            nft_state = {
+                "service_direct_cgroups": ["system.slice/stale.service"],
+                "service_direct_cgroups_l3": [],
+            }
+
+            def fake_run(cmd, check=True, input_text=None, timeout=None):
+                if cmd[0] == "nft" and "list" in cmd and "set" in cmd:
+                    sname = cmd[-1]
+                    return _nft_ok(json.dumps({
+                        "nftables": [{"set": {"name": sname, "type": "cgroupsv2", "elem": list(nft_state[sname])}}]
+                    }))
+                if cmd[:4] == ["nft", "delete", "element", "inet"]:
+                    sname = cmd[5]
+                    raw_el = cmd[6].strip("{} \"")
+                    nft_state[sname] = [x for x in nft_state[sname] if x != raw_el]
+                    return _nft_ok()
+                if cmd[:4] == ["nft", "add", "element", "inet"]:
+                    sname = cmd[5]
+                    raw_el = cmd[6].strip("{} \"")
+                    if raw_el not in nft_state[sname]:
+                        nft_state[sname].append(raw_el)
+                    return _nft_ok()
+                return _nft_ok()
+
+            with mock.patch.object(vpnd, "run_cmd", side_effect=fake_run):
+                changes = d._reconcile_service_cgroups()
+                self.assertEqual(nft_state["service_direct_cgroups"], ["system.slice/caddy.service"])
+                self.assertTrue(any("purged stale" in c for c in changes))
+                self.assertTrue(any("added @service_direct_cgroups" in c for c in changes))
+
+            # Now verify verify_firewall_integrity accepts clean table and rejects stale entry in @service_direct_cgroups_l3
+            base_table = {
+                "nftables": [
+                    {"chain": {"name": "input", "hook": "input", "policy": "drop"}},
+                    {"chain": {"name": "forward", "hook": "forward", "policy": "drop"}},
+                    {"chain": {"name": "output", "hook": "output", "policy": "drop"}},
+                    {"set": {"name": "direct_cgroups", "type": "cgroupsv2", "elem": []}},
+                    {"set": {"name": "service_direct_cgroups", "type": "cgroupsv2", "elem": ["system.slice/caddy.service"]}},
+                    {"set": {"name": "service_direct_cgroups_l3", "type": "cgroupsv2", "elem": []}},
+                    {"set": {"name": "wg_endpoints_v4", "type": "ipv4_addr . inet_service", "elem": [{"concat": ["198.51.100.10", 51820]}]}},
+                    {"set": {"name": "wg_endpoints_v6", "type": "ipv6_addr . inet_service", "elem": []}},
+                    {"set": {"name": "lo_tcp_ports", "type": "inet_service", "elem": []}},
+                    {"set": {"name": "lo_udp_ports", "type": "inet_service", "elem": []}},
+                ]
+            }
+            fake_out_rules = [
+                'oifname "lo" tcp dport @lo_tcp_ports accept',
+                'oifname "lo" udp dport @lo_udp_ports accept',
+                "meta mark 0xca6c ip daddr . udp dport @wg_endpoints_v4 accept",
+                "meta mark 0xca6c ip6 daddr . udp dport @wg_endpoints_v6 accept",
+                "socket cgroupv2 level 2 @direct_cgroups accept",
+                "socket cgroupv2 level 2 @service_direct_cgroups accept",
+                "socket cgroupv2 level 3 @service_direct_cgroups_l3 accept",
+                "reject with icmpx admin-prohibited",
+            ]
+            with (
+                mock.patch.object(vpnd, "run_cmd", side_effect=lambda *a, **kw: _nft_ok(json.dumps(base_table))),
+                mock.patch.object(
+                    d,
+                    "_extract_chain_rules",
+                    side_effect=lambda cname: (
+                        ['iifname "lo" accept', "ct state established,related accept"]
+                        if cname == "input"
+                        else ([] if cname == "forward" else fake_out_rules)
+                    ),
+                ),
+                mock.patch.object(d, "_get_authorized_direct_cgroups", return_value=(set(), set())),
+            ):
+                lvl = d.verify_firewall_integrity(check_sets=True)
+                self.assertEqual(lvl, 2)
+
+                # Tamper: unauthorized element in @service_direct_cgroups_l3 -> must raise RuntimeError!
+                base_table["nftables"][5]["set"]["elem"] = ["system.slice/system-evil.slice/evil@1.service"]
+                with self.assertRaises(RuntimeError):
+                    d.verify_firewall_integrity(check_sets=True)
+
+    def test_vpn_admin_service_policy_write_rollback_and_protections(self):
+        import io
+        import os
+
+        admin = _load_bin_module("vpn-admin")
+        etc_dir = self.tmp / "etc_vpnd"
+        sysd_dir = self.tmp / "systemd_system"
+        prof_dir = etc_dir / "profiles"
+        prof_dir.mkdir(parents=True)
+        (prof_dir / "us_ca.conf").write_text("[Interface]\n", encoding="utf-8")
+        svc_file = etc_dir / "services.json"
+        svc_file.write_text("{}\n", encoding="utf-8")
+        auto_file = etc_dir / "autostart.json"
+        run_dir = self.tmp / "run_vpnd"
+        run_dir.mkdir(parents=True)
+        lock_file = run_dir / "admin.lock"
+        sock_path = run_dir / "vpnd.sock"
+        orig_svc_file = vpnd.SERVICES_FILE
+        orig_prof_dir = vpnd.PROFILES_DIR
+        orig_auto_file = vpnd.AUTOSTART_FILE
+        orig_sysd_dir = vpnd.SYSTEMD_SYSTEM_DIR
+        orig_run_dir = vpnd.RUN_DIR
+        orig_sock_path = vpnd.SOCK_PATH
+        orig_lock_file = vpnd.ADMIN_LOCK_FILE
+
+        try:
+            vpnd.SERVICES_FILE = svc_file
+            vpnd.PROFILES_DIR = prof_dir
+            vpnd.AUTOSTART_FILE = auto_file
+            vpnd.SYSTEMD_SYSTEM_DIR = sysd_dir
+            vpnd.RUN_DIR = run_dir
+            vpnd.SOCK_PATH = sock_path
+            vpnd.ADMIN_LOCK_FILE = lock_file
+            with (
+                mock.patch.object(admin, "_require_root", return_value=None),
+                mock.patch.object(os, "chown", return_value=None),
+                mock.patch.object(os, "fchown", return_value=None),
+                mock.patch.object(admin, "_detect_service_cgroup_depth", return_value=2),
+                mock.patch.object(admin, "_assert_unit_installed_if_needed", return_value=None),
+                mock.patch.object(admin, "_systemd_daemon_reload", return_value=None),
+                mock.patch.object(admin, "_unit_is_active", return_value=False),
+                mock.patch.object(admin, "_try_reload_daemon", return_value=(True, True, {"ok": True}, None)),
+                mock.patch.object(vpnd, "_query_unit_aliases", side_effect=lambda u: [u]),
+            ):
+                # 1) Protected / external units must be rejected without writing files
+                for bad_unit in ("NetworkManager.service", "docker.service", "tailscaled.service", "vpnd.service"):
+                    with self.assertRaises(ValueError):
+                        admin.cmd_set_service_policy(
+                            argparse.Namespace(unit=bad_unit, policy="direct", restart=False, no_reload=False)
+                        )
+
+                # 2) Valid write creates services.json entry & 90-vpnd-route.conf drop-in
+                rc = admin.cmd_set_service_policy(
+                    argparse.Namespace(unit="caddy.service", policy="direct", restart=False, no_reload=False)
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(svc_file.read_text(encoding="utf-8")), {"caddy.service": "direct"})
+                dropin = sysd_dir / "caddy.service.d" / vpnd.SERVICE_DROPIN_NAME
+                self.assertTrue(dropin.is_file())
+                self.assertIn("service_direct_cgroups", dropin.read_text(encoding="utf-8"))
+
+                # 3) Deleting a profile still referenced by services.json succeeds with explicit warning (fail closed to ns-offline)
+                admin.cmd_set_service_policy(
+                    argparse.Namespace(unit="reflector.service", policy="us_ca", restart=False, no_reload=False)
+                )
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc_prof = admin.cmd_remove_profile(argparse.Namespace(name="us_ca", no_reload=False))
+                self.assertEqual(rc_prof, 0)
+                rm_payload = json.loads(buf.getvalue())
+                self.assertTrue(any("reflector.service" in w and "us_ca" in w for w in rm_payload["warnings"]))
+
+                # 4) Failed daemon reload rolls back both services.json and the drop-in
+                with mock.patch.object(
+                    admin,
+                    "_try_reload_daemon",
+                    return_value=(True, False, None, "simulated reload failure"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        admin.cmd_set_service_policy(
+                            argparse.Namespace(unit="caddy.service", policy="global", restart=False, no_reload=False)
+                        )
+                self.assertEqual(json.loads(svc_file.read_text(encoding="utf-8"))["caddy.service"], "direct")
+                self.assertIn("service_direct_cgroups", dropin.read_text(encoding="utf-8"))
+
+                # 5) Removing service policy deletes drop-in and JSON entry
+                rc_rm = admin.cmd_remove_service_policy(
+                    argparse.Namespace(unit="caddy.service", restart=False, no_reload=False)
+                )
+                self.assertEqual(rc_rm, 0)
+                self.assertNotIn("caddy.service", json.loads(svc_file.read_text(encoding="utf-8")))
+                self.assertFalse(dropin.exists())
+        finally:
+            vpnd.SERVICES_FILE = orig_svc_file
+            vpnd.PROFILES_DIR = orig_prof_dir
+            vpnd.AUTOSTART_FILE = orig_auto_file
+            vpnd.SYSTEMD_SYSTEM_DIR = orig_sysd_dir
+            vpnd.RUN_DIR = orig_run_dir
+            vpnd.SOCK_PATH = orig_sock_path
+            vpnd.ADMIN_LOCK_FILE = orig_lock_file
+
+    def test_save_service_history_error_preserves_dirty_flag(self):
+        d = self._make_stub_daemon()
+        bad_parent = self.tmp / "not_a_dir"
+        bad_parent.write_text("x", encoding="utf-8")
+        hist_file = bad_parent / "service-history.json"
+        with mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", hist_file):
+            d.record_service_attempt(
+                "reflector.service",
+                verdict="blocked",
+                dst_ip="1.1.1.1",
+                dport=53,
+                proto=socket.IPPROTO_UDP,
+                ts=1234,
+                resolve_systemd=False,
+            )
+            self.assertTrue(d._service_history_dirty)
+            self.assertTrue(d._service_history_new)
+            d._save_service_history()
+            # Failed write must log and re-mark dirty rather than losing history
+            self.assertTrue(d._service_history_dirty)
+
+    def test_serve_flushes_service_history_synchronously_on_sigterm(self):
+        import grp
+        import os
+        import subprocess
+        import time
+
+        run_dir = self.tmp / "run_vpnd"
+        run_dir.mkdir(parents=True)
+        hist_file = self.tmp / "var_lib_vpnd" / "service-history.json"
+        sock_path = run_dir / "vpnd.sock"
+        ready_flag = self.tmp / "ready"
+        my_gid = os.getgid()
+
+        child_code = f"""
+import grp, os, sys, threading
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, {str(REPO_ROOT / "lib")!r})
+import vpnd
+
+vpnd.RUN_DIR = Path({str(run_dir)!r})
+vpnd.SOCK_PATH = Path({str(sock_path)!r})
+vpnd.SERVICE_HISTORY_FILE = Path({str(hist_file)!r})
+
+d = vpnd.VPNDaemon.__new__(vpnd.VPNDaemon)
+d.lock = threading.RLock()
+d.started_monotonic = 0.0
+d.systemd_version = 262
+d.config = {{}}
+d.state = dict(vpnd.DEFAULT_STATE)
+d.profiles = {{}}
+d.profile_errors = []
+d.netns_meta = {{}}
+d.current_profile_ns = {{}}
+d.active_units = {{}}
+d.service_policies = {{}}
+d.service_history = {{}}
+d._service_history_dirty = False
+d._service_history_new = False
+d._last_history_flush = 0.0
+d._stop_r = None
+d._stop_w = None
+d._ebpf_last_counts = {{}}
+d._ebpf_ringbuf_counts = {{}}
+d._ebpf_last_rb_synced = {{}}
+d._cgroup_inode_cache = {{}}
+d._unit_alias_cache = {{}}
+d._ebpf_monitor = None
+d._ebpf_active = False
+d._ebpf_error = None
+d.external_services_observed = set()
+d.dbus_proxies = {{}}
+d.sets_initialized = True
+d.last_tamper_event = None
+d.running = True
+
+d.record_service_attempt(
+    "selftest-sigterm.service",
+    cgroup="system.slice/selftest-sigterm.service",
+    cgroup_depth=2,
+    verdict="blocked",
+    dst_ip="1.1.1.1",
+    dport=53,
+    proto=17,
+    ts=2000,
+    resolve_systemd=False,
+)
+
+def fake_sd_notify(msg):
+    if msg == "READY=1":
+        Path({str(ready_flag)!r}).write_text("ready", encoding="utf-8")
+
+with (
+    mock.patch.object(vpnd, "check_systemd_version", return_value=262),
+    mock.patch.object(d, "inspect_resolv_target", return_value=None),
+    mock.patch.object(d, "verify_firewall_integrity", return_value=2),
+    mock.patch.object(d, "reload_profiles", return_value={{}}),
+    mock.patch.object(d, "_start_service_ebpf_monitor", return_value=None),
+    mock.patch.object(d, "netlink_watcher", return_value=None),
+    mock.patch.object(d, "watchdog_loop", return_value=None),
+    mock.patch.object(d, "service_cgroup_inotify_watcher", return_value=None),
+    mock.patch.object(vpnd, "sd_notify", side_effect=fake_sd_notify),
+    mock.patch.object(grp, "getgrnam", return_value=mock.Mock(gr_gid={my_gid})),
+    mock.patch.object(os, "chown", return_value=None),
+):
+    d.serve()
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            dl = time.time() + 5.0
+            while time.time() < dl and not ready_flag.exists():
+                time.sleep(0.02)
+            self.assertTrue(ready_flag.exists(), "Daemon child never reached READY=1")
+            # Ensure history has not been flushed by watchdog before SIGTERM
+            self.assertFalse(hist_file.exists())
+
+            proc.terminate()
+            out, err = proc.communicate(timeout=5.0)
+            self.assertEqual(proc.returncode, 0, f"stderr={err!r} stdout={out!r}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+        self.assertTrue(hist_file.is_file(), "service-history.json not flushed on SIGTERM")
+        reloaded = vpnd.VPNDaemon.__new__(vpnd.VPNDaemon)
+        reloaded.lock = threading.RLock()
+        reloaded.service_policies = {}
+        reloaded.external_services_observed = set()
+        reloaded.profiles = {}
+        reloaded.current_profile_ns = {}
+        reloaded.netns_meta = {}
+        reloaded.state = dict(vpnd.DEFAULT_STATE)
+        reloaded.config = {}
+        reloaded._ebpf_monitor = None
+        reloaded._ebpf_active = False
+        reloaded._ebpf_error = None
+        with mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", hist_file):
+            reloaded.service_history = reloaded._load_service_history()
+        self.assertIn("selftest-sigterm.service", reloaded.service_history)
+        self.assertEqual(reloaded.service_history["selftest-sigterm.service"]["blocked_attempts"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

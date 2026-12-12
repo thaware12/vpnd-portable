@@ -2,17 +2,20 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use vpnd_core::{
     AutostartDesktopEntry, ConfigSnapshot, DesktopAppEntry, DetailsBody, DiagnosticsSnapshot,
     ExternalSnapshot, MasterSnapshot, MasterStateKind, ProfileMeta, ProfilesSnapshot,
-    StatusResponse, VpndClient, VpndConfig, discover_autostart_apps, discover_desktop_apps,
-    read_master_snapshot,
+    SYSTEM_CRITICAL_LABEL, ServicePolicyInfo, ServicesSnapshot, StatusResponse,
+    SystemCriticalServiceInfo, VpndClient, VpndConfig, discover_autostart_apps,
+    discover_desktop_apps, read_master_snapshot,
 };
 
 use crate::{
     ActiveAppItem, AppWindow, AutostartItem, ContainerItem, DesktopAppItem,
     DiscoveredAutostartItem, ExternalVpnItem, LogLineItem, ProfileItem, RouteOptionItem,
-    RuntimeStatusItem, TunnelItem,
+    RuntimeStatusItem, ServiceEntryItem, SystemCriticalServiceItem, TunnelItem,
 };
 
 #[derive(Debug, Default)]
@@ -26,6 +29,7 @@ pub struct ControllerState {
     pub config_snap: Option<ConfigSnapshot>,
     pub diagnostics: Option<DiagnosticsSnapshot>,
     pub external: Option<ExternalSnapshot>,
+    pub services: Option<ServicesSnapshot>,
     pub discovered_apps: Vec<DesktopAppEntry>,
     pub discovered_autostart: Vec<AutostartDesktopEntry>,
 
@@ -42,6 +46,8 @@ pub struct ControllerState {
 
     pub apps_search: String,
     pub apps_filter: i32,
+    pub services_search: String,
+    pub services_filter: i32,
     pub diag_log_limit: u16,
     pub diag_log_filter: String,
 }
@@ -55,6 +61,7 @@ pub struct FetchedBundle {
     pub config_snap: Option<ConfigSnapshot>,
     pub diagnostics: Option<DiagnosticsSnapshot>,
     pub external: Option<ExternalSnapshot>,
+    pub services: Option<ServicesSnapshot>,
     pub discovered_apps: Vec<DesktopAppEntry>,
     pub discovered_autostart: Vec<AutostartDesktopEntry>,
 }
@@ -74,6 +81,7 @@ pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool
             config_snap: None,
             diagnostics: None,
             external: None,
+            services: None,
             discovered_apps,
             discovered_autostart,
         };
@@ -82,13 +90,14 @@ pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool
     let details = client.details().ok().and_then(|d| d.details);
     let profiles = client.get_profiles().ok();
     let config_snap = client.get_config().ok();
-    let (diagnostics, external) = if include_heavy {
+    let (diagnostics, external, services) = if include_heavy {
         (
             client.get_diagnostics(log_lines).ok(),
             client.get_external().ok(),
+            client.get_services().ok(),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     FetchedBundle {
@@ -99,6 +108,7 @@ pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool
         config_snap,
         diagnostics,
         external,
+        services,
         discovered_apps,
         discovered_autostart,
     }
@@ -193,6 +203,11 @@ pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
     } else if !st.daemon_online {
         st.external = None;
     }
+    if bundle.services.is_some() {
+        st.services = bundle.services;
+    } else if !st.daemon_online {
+        st.services = None;
+    }
 }
 
 pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
@@ -265,6 +280,28 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
         app_opts.extend(g_opts);
         ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(app_opts))));
 
+        let mut svc_opts = vec![
+            RouteOptionItem {
+                key: SharedString::from("block"),
+                label: SharedString::from("Block"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("global"),
+                label: SharedString::from("Follow Global"),
+            },
+        ];
+        for prof in &status.profiles {
+            svc_opts.push(RouteOptionItem {
+                key: SharedString::from(prof.as_str()),
+                label: SharedString::from(format!("{prof}.conf")),
+            });
+        }
+        ui.set_service_route_options(ModelRc::from(Rc::new(VecModel::from(svc_opts))));
+
         let active_items: Vec<ActiveAppItem> = status
             .active_units
             .iter()
@@ -330,6 +367,22 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             },
         ];
         ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(fallback_opts))));
+
+        let fallback_svc_opts = vec![
+            RouteOptionItem {
+                key: SharedString::from("block"),
+                label: SharedString::from("Block"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("global"),
+                label: SharedString::from("Follow Global"),
+            },
+        ];
+        ui.set_service_route_options(ModelRc::from(Rc::new(VecModel::from(fallback_svc_opts))));
     }
 
     // Tunnels
@@ -391,6 +444,7 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
     sync_autostart_draft_to_ui(ui, st);
     sync_external_to_ui(ui, st);
     sync_diagnostics_to_ui(ui, st);
+    sync_services_to_ui(ui, st);
 }
 
 fn profile_meta_to_item(m: &ProfileMeta) -> ProfileItem {
@@ -972,4 +1026,283 @@ pub fn populate_fallback_dir(ui: &AppWindow, dir: &Path, kind: crate::picker::Pi
         }
     }
     ui.set_fallback_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+}
+
+pub fn fmt_relative_epoch(epoch: u64, now_epoch: u64) -> String {
+    if epoch == 0 {
+        return String::new();
+    }
+    let diff = now_epoch.saturating_sub(epoch);
+    if diff < 5 {
+        "just now".to_owned()
+    } else if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+fn clamp_i32(v: u64) -> i32 {
+    v.min(i32::MAX as u64) as i32
+}
+
+fn service_info_to_item(s: &ServicePolicyInfo, now_epoch: u64) -> ServiceEntryItem {
+    ServiceEntryItem {
+        unit: SharedString::from(s.unit.as_str()),
+        policy: SharedString::from(s.policy.as_str()),
+        effective_target: SharedString::from(s.effective_target.as_str()),
+        active_state: SharedString::from(if s.active_state.is_empty() {
+            "unknown"
+        } else {
+            s.active_state.as_str()
+        }),
+        active_route: SharedString::from(if s.active_route.is_empty() {
+            "block"
+        } else {
+            s.active_route.as_str()
+        }),
+        needs_restart: s.needs_restart,
+        dropin_present: s.dropin_present,
+        profile_missing: s.profile_missing,
+        allowed_attempts: clamp_i32(s.allowed_attempts),
+        blocked_attempts: clamp_i32(s.blocked_attempts),
+        last_seen_text: SharedString::from(fmt_relative_epoch(s.last_seen, now_epoch)),
+        last_dest: SharedString::from(s.last_dest.as_str()),
+        last_proto: SharedString::from(s.last_proto.as_str()),
+        last_verdict: SharedString::from(s.last_verdict.as_str()),
+        source: SharedString::from(if s.source.is_empty() {
+            "ebpf"
+        } else {
+            s.source.as_str()
+        }),
+    }
+}
+
+fn critical_info_to_item(
+    c: &SystemCriticalServiceInfo,
+    now_epoch: u64,
+) -> SystemCriticalServiceItem {
+    SystemCriticalServiceItem {
+        unit: SharedString::from(c.unit.as_str()),
+        label: SharedString::from(if c.label.is_empty() {
+            SYSTEM_CRITICAL_LABEL
+        } else {
+            c.label.as_str()
+        }),
+        active_state: SharedString::from(if c.active_state.is_empty() {
+            "unknown"
+        } else {
+            c.active_state.as_str()
+        }),
+        allowed_attempts: clamp_i32(c.allowed_attempts),
+        blocked_attempts: clamp_i32(c.blocked_attempts),
+        last_seen_text: SharedString::from(fmt_relative_epoch(c.last_seen, now_epoch)),
+        last_dest: SharedString::from(c.last_dest.as_str()),
+        last_proto: SharedString::from(c.last_proto.as_str()),
+    }
+}
+
+pub fn build_service_items(
+    st: &ControllerState,
+    now_epoch: u64,
+) -> (
+    Vec<ServiceEntryItem>,
+    Vec<SystemCriticalServiceItem>,
+    usize,
+    usize,
+) {
+    let Some(ref snap) = st.services else {
+        return (Vec::new(), Vec::new(), 0, 0);
+    };
+
+    let total = snap.services.len();
+    let needs_restart_count = snap.services.iter().filter(|s| s.needs_restart).count();
+    let query = st.services_search.trim().to_ascii_lowercase();
+
+    let mut svc_items = Vec::new();
+    for s in &snap.services {
+        if !query.is_empty()
+            && !s.unit.to_ascii_lowercase().contains(&query)
+            && !s.policy.to_ascii_lowercase().contains(&query)
+            && !s.effective_target.to_ascii_lowercase().contains(&query)
+            && !s.last_dest.to_ascii_lowercase().contains(&query)
+        {
+            continue;
+        }
+        match st.services_filter {
+            1 if s.policy == "block" && !s.dropin_present && !s.source.contains("config") => {
+                continue;
+            }
+            2 if s.allowed_attempts == 0 && s.blocked_attempts == 0 => continue,
+            3 if s.effective_target != "block" && s.blocked_attempts == 0 => continue,
+            4 if !s.needs_restart => continue,
+            _ => {}
+        }
+        svc_items.push(service_info_to_item(s, now_epoch));
+    }
+
+    let crit_items = snap
+        .system_critical
+        .iter()
+        .map(|c| critical_info_to_item(c, now_epoch))
+        .collect();
+
+    (svc_items, crit_items, total, needs_restart_count)
+}
+
+pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if let Some(ref snap) = st.services {
+        ui.set_ebpf_active(snap.ebpf_active);
+        ui.set_ebpf_error(SharedString::from(snap.ebpf_error.as_deref().unwrap_or("")));
+        ui.set_system_critical_label(SharedString::from(
+            if snap.system_critical_label.is_empty() {
+                SYSTEM_CRITICAL_LABEL
+            } else {
+                snap.system_critical_label.as_str()
+            },
+        ));
+        ui.set_external_observed_count(clamp_i32(snap.external_observed_count));
+        ui.set_services_error(SharedString::from(
+            snap.services_error.as_deref().unwrap_or(""),
+        ));
+        let (svc_items, crit_items, total, needs_restart_count) =
+            build_service_items(st, now_epoch);
+        ui.set_total_services_count(total as i32);
+        ui.set_services_needs_restart_count(needs_restart_count as i32);
+        ui.set_service_entries(ModelRc::from(Rc::new(VecModel::from(svc_items))));
+        ui.set_system_critical_services(ModelRc::from(Rc::new(VecModel::from(crit_items))));
+    } else {
+        ui.set_ebpf_active(false);
+        ui.set_ebpf_error(SharedString::from(""));
+        ui.set_system_critical_label(SharedString::from(SYSTEM_CRITICAL_LABEL));
+        ui.set_external_observed_count(0);
+        ui.set_services_error(SharedString::from(""));
+        ui.set_total_services_count(0);
+        ui.set_services_needs_restart_count(0);
+        ui.set_service_entries(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_system_critical_services(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_services_snapshot() -> ServicesSnapshot {
+        ServicesSnapshot {
+            ok: true,
+            ebpf_active: true,
+            ebpf_error: None,
+            system_critical_label: SYSTEM_CRITICAL_LABEL.to_owned(),
+            effective_global: "us_ca".to_owned(),
+            services: vec![
+                ServicePolicyInfo {
+                    unit: "reflector.service".to_owned(),
+                    policy: "global".to_owned(),
+                    effective_target: "us_ca".to_owned(),
+                    active_state: "active".to_owned(),
+                    active_route: "direct".to_owned(),
+                    needs_restart: true,
+                    dropin_present: true,
+                    allowed_attempts: 4,
+                    blocked_attempts: 1,
+                    last_seen: 990,
+                    last_dest: "203.0.113.10:443".to_owned(),
+                    last_proto: "tcp4".to_owned(),
+                    last_verdict: "allowed".to_owned(),
+                    source: "config+ebpf".to_owned(),
+                    ..Default::default()
+                },
+                ServicePolicyInfo {
+                    unit: "unknown-agent.service".to_owned(),
+                    policy: "block".to_owned(),
+                    effective_target: "block".to_owned(),
+                    active_state: "active".to_owned(),
+                    active_route: "block".to_owned(),
+                    needs_restart: false,
+                    dropin_present: false,
+                    allowed_attempts: 0,
+                    blocked_attempts: 7,
+                    last_seen: 950,
+                    last_dest: "198.51.100.2:80".to_owned(),
+                    last_proto: "tcp4".to_owned(),
+                    last_verdict: "blocked".to_owned(),
+                    source: "ebpf".to_owned(),
+                    ..Default::default()
+                },
+                ServicePolicyInfo {
+                    unit: "caddy.service".to_owned(),
+                    policy: "direct".to_owned(),
+                    effective_target: "direct".to_owned(),
+                    active_state: "inactive".to_owned(),
+                    active_route: "block".to_owned(),
+                    needs_restart: false,
+                    dropin_present: true,
+                    allowed_attempts: 0,
+                    blocked_attempts: 0,
+                    source: "config".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            system_critical: vec![SystemCriticalServiceInfo {
+                unit: "NetworkManager.service".to_owned(),
+                label: SYSTEM_CRITICAL_LABEL.to_owned(),
+                active_state: "active".to_owned(),
+                allowed_attempts: 12,
+                last_seen: 999,
+                ..Default::default()
+            }],
+            external_observed_count: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn service_filters_and_needs_restart_counts_work() {
+        let mut st = ControllerState {
+            services: Some(sample_services_snapshot()),
+            ..Default::default()
+        };
+
+        let (all, crit, total, restart_cnt) = build_service_items(&st, 1000);
+        assert_eq!(total, 3);
+        assert_eq!(restart_cnt, 1);
+        assert_eq!(all.len(), 3);
+        assert_eq!(crit.len(), 1);
+        assert_eq!(crit[0].label.as_str(), SYSTEM_CRITICAL_LABEL);
+        assert_eq!(all[0].last_seen_text.as_str(), "10s ago");
+
+        // Filter 1: Configured (reflector + caddy, not unconfigured ebpf-only unknown-agent)
+        st.services_filter = 1;
+        let (cfg, _, _, _) = build_service_items(&st, 1000);
+        assert_eq!(cfg.len(), 2);
+
+        // Filter 4: Needs Restart (only reflector)
+        st.services_filter = 4;
+        let (rst, _, _, _) = build_service_items(&st, 1000);
+        assert_eq!(rst.len(), 1);
+        assert_eq!(rst[0].unit.as_str(), "reflector.service");
+
+        // Filter 3: Blocked (reflector has blocked_attempts=1; unknown-agent has target=block)
+        st.services_filter = 3;
+        let (blk, _, _, _) = build_service_items(&st, 1000);
+        assert_eq!(blk.len(), 2);
+
+        // Search query
+        st.services_filter = 0;
+        st.services_search = "198.51.100".to_owned();
+        let (srch, _, total_kept, _) = build_service_items(&st, 1000);
+        assert_eq!(total_kept, 3);
+        assert_eq!(srch.len(), 1);
+        assert_eq!(srch[0].unit.as_str(), "unknown-agent.service");
+    }
 }

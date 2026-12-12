@@ -24,7 +24,7 @@ def rpc(payload):
 
 
 if len(sys.argv) < 2:
-    print("Usage: vpn-ctl <status|details|profiles|config|diagnostics|external|reload|panel|manager|global-on|global-off|set-global ROUTE>")
+    print("Usage: vpn-ctl <status|details|profiles|config|diagnostics|external|services|reload|panel|manager|global-on|global-off|set-global ROUTE>")
     sys.exit(1)
 
 cmd = sys.argv[1]
@@ -63,6 +63,8 @@ elif cmd == "diagnostics":
     print(json.dumps(rpc(payload), indent=2))
 elif cmd == "external":
     print(json.dumps(rpc({"action": "get_external"}), indent=2))
+elif cmd == "services":
+    print(json.dumps(rpc({"action": "get_services"}), indent=2))
 elif cmd == "reload":
     print(json.dumps(rpc({"action": "reload"}), indent=2))
 elif cmd == "global-on":

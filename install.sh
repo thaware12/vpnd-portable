@@ -141,6 +141,7 @@ pacman -S --needed --noconfirm \
 echo "[2/5] Installing vpnd daemon and CLI/GUI tools..."
 install -Dm755 "$SCRIPT_DIR/lib/vpnd.py" /usr/local/lib/vpnd/vpnd.py
 install -Dm755 "$SCRIPT_DIR/lib/vpnd_dbus_proxy.py" /usr/local/lib/vpnd/vpnd_dbus_proxy.py
+install -Dm755 "$SCRIPT_DIR/lib/vpnd_ebpf.py" /usr/local/lib/vpnd/vpnd_ebpf.py
 for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
   install -Dm755 "$SCRIPT_DIR/bin/$b" "/usr/local/bin/$b"
 done
@@ -236,11 +237,12 @@ install_vpnd_tray
 install_vpnd_manager
 
 echo "[3/5] Installing base configs, vpnd unit, and staged templates..."
-install -d -m755 /etc/vpnd /var/lib/vpnd
-install -d -m700 /etc/vpnd/profiles
+install -d -o root -g root -m755 /etc/vpnd /var/lib/vpnd
+install -d -o root -g root -m700 /etc/vpnd/profiles
 
 [ -f /etc/vpnd/config.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/config.json" /etc/vpnd/config.json
 [ -f /etc/vpnd/autostart.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/autostart.json" /etc/vpnd/autostart.json
+[ -f /etc/vpnd/services.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/services.json" /etc/vpnd/services.json
 install -Dm644 "$SCRIPT_DIR/etc/nftables.conf" /etc/vpnd/nftables.conf.vpnd
 install -Dm644 "$SCRIPT_DIR/etc/systemd/user/vpn-tray.service" /etc/vpnd/vpn-tray.service.vpnd
 install -Dm644 "$SCRIPT_DIR/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf" /etc/vpnd/99-vpnd-connectivity.conf.vpnd

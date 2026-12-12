@@ -8,14 +8,16 @@ pub mod rpc;
 pub mod theme;
 
 pub use admin::{
-    AdminError, ImportProfileResult, MasterCommandResult, RemoveProfileResult, ResyncDesktopResult,
-    ValidateProfileResult, VpndAdmin, WriteAutostartResult, WriteConfigResult,
+    AdminError, ImportProfileResult, MasterCommandResult, RemoveProfileResult,
+    RestartServiceResult, ResyncDesktopResult, ServicePolicyResult, ValidateProfileResult,
+    VpndAdmin, WriteAutostartResult, WriteConfigResult,
 };
 pub use config::{
     ConfigError, DEFAULT_MULTI_INSTANCE_APPS, EmergencyNicScope, RESERVED_ROUTE_NAMES,
-    SKIP_SYSTEM_APP_IDS, SingleInstancePolicy, VpndConfig, validate_app_id, validate_autostart_map,
-    validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
-    validate_profile_name, validate_terminal_spec,
+    SEPARATED_SERVICE_LABEL, SKIP_SYSTEM_APP_IDS, SYSTEM_CRITICAL_LABEL, SingleInstancePolicy,
+    VpndConfig, validate_app_id, validate_autostart_map, validate_direct_dns_entry,
+    validate_multi_instance_app, validate_port_str, validate_profile_name,
+    validate_service_unit_name, validate_terminal_spec,
 };
 pub use desktop::{
     AutostartDesktopEntry, DesktopAppEntry, discover_autostart_apps, discover_autostart_apps_from,
@@ -28,7 +30,8 @@ pub use rpc::{
     ExternalSnapshot, ExternalVpnInfo, ExternalWarning, FirewallDiag, FirewallSetsDiag,
     HostLinkInfo, HostRouteInfo, MasterDiag, MasterDiagState, MissingDirectCgroup, OrphanNetns,
     PeerMeta, ProfileMeta, ProfilesSnapshot, ReloadResponse, RpcError, RuntimeDiag,
-    StateMutationResponse, StatusResponse, TunnelStats, VpndClient,
+    ServicePolicyInfo, ServicesSnapshot, StateMutationResponse, StatusResponse,
+    SystemCriticalServiceInfo, TunnelStats, VpndClient,
 };
 pub use theme::{
     MAX_THEME_TOML_BYTES, RgbaColor, THEME_SCHEMA_VERSION, ThemeAppearance, ThemeColors,

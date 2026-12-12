@@ -1,4 +1,7 @@
-use crate::config::{VpndConfig, validate_app_id, validate_autostart_map, validate_profile_name};
+use crate::config::{
+    VpndConfig, validate_app_id, validate_autostart_map, validate_profile_name,
+    validate_service_unit_name,
+};
 use crate::rpc::ProfileMeta;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -98,6 +101,36 @@ pub struct ResyncDesktopResult {
     pub ok: bool,
     #[serde(default)]
     pub desktop_synced: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServicePolicyResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
+    #[serde(default)]
+    pub restarted: bool,
+    #[serde(default)]
+    pub daemon_active: bool,
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestartServiceResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub restarted: bool,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -271,6 +304,68 @@ impl VpndAdmin {
         parse_admin_json(&output)
     }
 
+    /// Invokes `pkexec /usr/local/bin/vpn-admin set-service-policy --unit <unit> --policy <policy> [--restart]`.
+    pub fn set_service_policy(
+        &self,
+        unit: &str,
+        policy: &str,
+        restart: bool,
+    ) -> Result<ServicePolicyResult, AdminError> {
+        let valid_unit = validate_service_unit_name(unit).map_err(|e| AdminError::Rejected(e.0))?;
+        let pol = policy.trim();
+        if pol.is_empty() {
+            return Err(AdminError::Rejected(
+                "Service policy cannot be empty".to_owned(),
+            ));
+        }
+        let mut args = vec![
+            self.admin_bin.display().to_string(),
+            "set-service-policy".to_owned(),
+            "--unit".to_owned(),
+            valid_unit,
+            "--policy".to_owned(),
+            pol.to_owned(),
+        ];
+        if restart {
+            args.push("--restart".to_owned());
+        }
+        let output = self.run_pkexec(&args, None)?;
+        parse_admin_json(&output)
+    }
+
+    /// Invokes `pkexec /usr/local/bin/vpn-admin remove-service-policy --unit <unit> [--restart]`.
+    pub fn remove_service_policy(
+        &self,
+        unit: &str,
+        restart: bool,
+    ) -> Result<ServicePolicyResult, AdminError> {
+        let valid_unit = validate_service_unit_name(unit).map_err(|e| AdminError::Rejected(e.0))?;
+        let mut args = vec![
+            self.admin_bin.display().to_string(),
+            "remove-service-policy".to_owned(),
+            "--unit".to_owned(),
+            valid_unit,
+        ];
+        if restart {
+            args.push("--restart".to_owned());
+        }
+        let output = self.run_pkexec(&args, None)?;
+        parse_admin_json(&output)
+    }
+
+    /// Invokes `pkexec /usr/local/bin/vpn-admin restart-service --unit <unit>`.
+    pub fn restart_service(&self, unit: &str) -> Result<RestartServiceResult, AdminError> {
+        let valid_unit = validate_service_unit_name(unit).map_err(|e| AdminError::Rejected(e.0))?;
+        let args = vec![
+            self.admin_bin.display().to_string(),
+            "restart-service".to_owned(),
+            "--unit".to_owned(),
+            valid_unit,
+        ];
+        let output = self.run_pkexec(&args, None)?;
+        parse_admin_json(&output)
+    }
+
     /// Invokes `pkexec /usr/local/bin/vpn-master [on|off]`.
     pub fn set_master(&self, enable: bool) -> Result<MasterCommandResult, AdminError> {
         let act = if enable { "on" } else { "off" };
@@ -431,6 +526,24 @@ impl HasAdminOkError for ResyncDesktopResult {
     }
 }
 
+impl HasAdminOkError for ServicePolicyResult {
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+impl HasAdminOkError for RestartServiceResult {
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
 fn parse_admin_json<T>(output: &Output) -> Result<T, AdminError>
 where
     T: serde::de::DeserializeOwned + HasAdminOkError,
@@ -533,6 +646,10 @@ if cmd == "write-config":
     print(json.dumps({"ok": True, "config": data, "daemon_active": True, "reloaded": True}))
 elif cmd == "resync-desktop":
     print(json.dumps({"ok": True, "desktop_synced": True}))
+elif cmd == "set-service-policy":
+    print(json.dumps({"ok": True, "unit": sys.argv[3], "policy": sys.argv[5], "services": {sys.argv[3]: sys.argv[5]}, "restarted": "--restart" in sys.argv, "daemon_active": True, "reloaded": True}))
+elif cmd == "restart-service":
+    print(json.dumps({"ok": True, "unit": sys.argv[3], "restarted": True}))
 else:
     print(json.dumps({"ok": False, "error": f"unexpected {cmd}"}))
     sys.exit(1)
@@ -566,6 +683,20 @@ exit 3
 
         let rres = admin.resync_desktop().unwrap();
         assert!(rres.desktop_synced);
+
+        let sres = admin.set_service_policy("immich", "direct", true).unwrap();
+        assert_eq!(sres.unit, "immich.service");
+        assert_eq!(sres.policy, "direct");
+        assert!(sres.restarted);
+
+        let rsres = admin.restart_service("immich").unwrap();
+        assert!(rsres.restarted);
+
+        assert!(
+            admin
+                .set_service_policy("NetworkManager.service", "direct", false)
+                .is_err()
+        );
 
         let m_on = admin.set_master(true).unwrap();
         assert!(m_on.enabled);

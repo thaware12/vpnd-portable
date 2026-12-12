@@ -110,3 +110,32 @@ export struct FallbackEntry {
 export struct LogLineItem {
     text: string,
 }
+
+export struct ServiceEntryItem {
+    unit: string,
+    policy: string,
+    effective-target: string,
+    active-state: string,
+    active-route: string,
+    needs-restart: bool,
+    dropin-present: bool,
+    profile-missing: bool,
+    allowed-attempts: int,
+    blocked-attempts: int,
+    last-seen-text: string,
+    last-dest: string,
+    last-proto: string,
+    last-verdict: string,
+    source: string,
+}
+
+export struct SystemCriticalServiceItem {
+    unit: string,
+    label: string,
+    active-state: string,
+    allowed-attempts: int,
+    blocked-attempts: int,
+    last-seen-text: string,
+    last-dest: string,
+    last-proto: string,
+}

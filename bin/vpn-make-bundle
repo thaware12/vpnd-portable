@@ -22,9 +22,12 @@ for f in \
   /etc/systemd/system/vpnd.service \
   /etc/vpnd/config.json \
   /etc/vpnd/autostart.json \
+  /etc/vpnd/services.json \
   /var/lib/vpnd/state.json \
+  /var/lib/vpnd/service-history.json \
   /usr/local/lib/vpnd/vpnd.py \
   /usr/local/lib/vpnd/vpnd_dbus_proxy.py \
+  /usr/local/lib/vpnd/vpnd_ebpf.py \
   /usr/local/bin/vpn-run \
   /usr/local/bin/vpn-ctl \
   /usr/local/bin/vpn-master \
@@ -83,6 +86,10 @@ printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====
   vpn-ctl status 2>&1 || true
   echo "--- vpn-ctl details ---"
   vpn-ctl details 2>&1 || true
+  echo "--- vpn-ctl services ---"
+  vpn-ctl services 2>&1 || true
+  echo "--- service drop-ins (90-vpnd-route.conf) ---"
+  find /etc/systemd/system -maxdepth 2 -type f -name '90-vpnd-route.conf' -print -exec cat {} \; 2>/dev/null || true
   echo "--- vpn-selftest (20-point non-root, fresh post-boot) ---"
   cat "$SELFTEST_LOG"
 } >> "$OUT"

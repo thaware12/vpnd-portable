@@ -14,13 +14,13 @@ use vpnd_core::{
     EmergencyNicScope, MasterStateKind, RgbaColor, SingleInstancePolicy, StatusResponse,
     ThemeConfig, ValidatedTheme, VpndAdmin, VpndClient, read_master_snapshot, validate_app_id,
     validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
-    validate_profile_name, validate_terminal_spec,
+    validate_profile_name, validate_service_unit_name, validate_terminal_spec,
 };
 
 use state::{
     ControllerState, apply_state_to_ui, check_profile_collision, default_theme_config_path,
     fetch_all_bundle, fmt_bytes, merge_bundle, populate_fallback_dir, sync_apps_list_to_ui,
-    sync_autostart_draft_to_ui, sync_config_draft_to_ui, sync_logs_to_ui,
+    sync_autostart_draft_to_ui, sync_config_draft_to_ui, sync_logs_to_ui, sync_services_to_ui,
 };
 
 slint::include_modules!();
@@ -1014,7 +1014,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let client_c = client.clone();
         ui.on_tab_changed(move |tab| {
             if let Some(app) = weak.upgrade() {
-                let need_heavy = matches!(tab, 0 | 4 | 5);
+                let need_heavy = matches!(tab, 0 | 4 | 5 | 6);
                 spawn_refresh(&app, &st_c, &client_c, need_heavy);
             }
         });
@@ -1878,6 +1878,183 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Services callbacks (Phase 5)
+    let run_service_admin_op =
+        |weak: slint::Weak<AppWindow>,
+         st_c: Arc<Mutex<ControllerState>>,
+         client_c: VpndClient,
+         pending_msg: String,
+         op: Box<dyn FnOnce() -> Result<String, String> + Send>| {
+            if let Some(app) = weak.upgrade() {
+                app.set_admin_busy(true);
+                app.set_services_status_ok(true);
+                app.set_services_status_text(SharedString::from(pending_msg));
+            }
+            std::thread::spawn(move || {
+                let res = op();
+                let bundle = fetch_all_bundle(&client_c, 100, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_admin_busy(false);
+                        match res {
+                            Ok(msg) => {
+                                app.set_services_status_ok(true);
+                                app.set_services_status_text(SharedString::from(msg));
+                            }
+                            Err(err) => {
+                                app.set_services_status_ok(false);
+                                app.set_services_status_text(SharedString::from(err));
+                            }
+                        }
+                        let mut st = st_c.lock().unwrap();
+                        merge_bundle(&mut st, bundle);
+                        apply_state_to_ui(&app, &st);
+                    }
+                });
+            });
+        };
+
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_set_service_policy(move |raw_unit, raw_policy, restart| {
+            let valid_unit = match validate_service_unit_name(raw_unit.as_str()) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_services_status_ok(false);
+                        app.set_services_status_text(SharedString::from(err.to_string()));
+                    }
+                    return;
+                }
+            };
+            let policy = raw_policy.trim().to_owned();
+            if policy.is_empty() {
+                if let Some(app) = weak.upgrade() {
+                    app.set_services_status_ok(false);
+                    app.set_services_status_text(SharedString::from(
+                        "Service policy cannot be empty.",
+                    ));
+                }
+                return;
+            }
+            let admin_in = admin_c.clone();
+            let u_msg = valid_unit.clone();
+            let p_msg = policy.clone();
+            run_service_admin_op(
+                weak.clone(),
+                Arc::clone(&st_c),
+                client_c.clone(),
+                format!("Applying '{policy}' to {valid_unit} via pkexec vpn-admin…"),
+                Box::new(
+                    move || match admin_in.set_service_policy(&u_msg, &p_msg, restart) {
+                        Ok(r) => {
+                            let rest_note = if r.restarted {
+                                "service restarted"
+                            } else {
+                                "drop-in updated"
+                            };
+                            Ok(format!(
+                                "Updated {} → '{}' ({}; daemon_reloaded={}).",
+                                r.unit, r.policy, rest_note, r.reloaded
+                            ))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
+                ),
+            );
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_remove_service_policy(move |raw_unit, restart| {
+            let valid_unit = match validate_service_unit_name(raw_unit.as_str()) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_services_status_ok(false);
+                        app.set_services_status_text(SharedString::from(err.to_string()));
+                    }
+                    return;
+                }
+            };
+            let admin_in = admin_c.clone();
+            let u_msg = valid_unit.clone();
+            run_service_admin_op(
+                weak.clone(),
+                Arc::clone(&st_c),
+                client_c.clone(),
+                format!("Resetting {valid_unit} to default-deny via pkexec vpn-admin…"),
+                Box::new(
+                    move || match admin_in.remove_service_policy(&u_msg, restart) {
+                        Ok(r) => Ok(format!(
+                            "Reset {} to default-deny (restarted={}; daemon_reloaded={}).",
+                            r.unit, r.restarted, r.reloaded
+                        )),
+                        Err(e) => Err(e.to_string()),
+                    },
+                ),
+            );
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_restart_service(move |raw_unit| {
+            let valid_unit = match validate_service_unit_name(raw_unit.as_str()) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_services_status_ok(false);
+                        app.set_services_status_text(SharedString::from(err.to_string()));
+                    }
+                    return;
+                }
+            };
+            let admin_in = admin_c.clone();
+            let u_msg = valid_unit.clone();
+            run_service_admin_op(
+                weak.clone(),
+                Arc::clone(&st_c),
+                client_c.clone(),
+                format!("Restarting {valid_unit} via pkexec vpn-admin…"),
+                Box::new(move || match admin_in.restart_service(&u_msg) {
+                    Ok(r) => Ok(format!("Restarted {} (restarted={}).", r.unit, r.restarted)),
+                    Err(e) => Err(e.to_string()),
+                }),
+            );
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_services_search_changed(move |query| {
+            let mut st = st_c.lock().unwrap();
+            st.services_search = query.to_string();
+            if let Some(app) = weak.upgrade() {
+                sync_services_to_ui(&app, &st);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        ui.on_services_filter_changed(move |mode| {
+            let mut st = st_c.lock().unwrap();
+            st.services_filter = mode;
+            if let Some(app) = weak.upgrade() {
+                sync_services_to_ui(&app, &st);
+            }
+        });
+    }
+
     // Shared fallback modal state
     let fallback_kind = Arc::new(Mutex::new(PickerKind::OpenConf));
     let fallback_dir = Arc::new(Mutex::new(
@@ -2141,7 +2318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             move || {
                 if let Some(app) = weak.upgrade() {
                     let tab = app.get_active_tab();
-                    let heavy = matches!(tab, 0 | 4 | 5);
+                    let heavy = matches!(tab, 0 | 4 | 5 | 6);
                     spawn_refresh(&app, &st_c, &client_c, heavy);
                 }
             },
@@ -2175,6 +2352,7 @@ mod tests {
             .map(str::to_owned),
         );
         assert_eq!(opts.initial_tab, Some(4));
+        assert_eq!(parse_tab_arg("services"), Some(6));
         assert_eq!(opts.import_path.as_deref(), Some(Path::new("/tmp/wg.conf")));
         assert_eq!(opts.theme_path.as_deref(), Some(Path::new("/tmp/t.toml")));
         assert_eq!(opts.renderer.as_deref(), Some("skia"));

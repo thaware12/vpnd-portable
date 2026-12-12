@@ -11,6 +11,83 @@ pub const SKIP_SYSTEM_APP_IDS: &[&str] = &[
     "vpnd-manager",
 ];
 
+pub const SYSTEM_CRITICAL_LABEL: &str = "System Critical · Uses network outside vpnd";
+pub const SEPARATED_SERVICE_LABEL: &str = "Separated · Not routed by vpnd";
+
+const VPND_INTERNAL_UNIT_PREFIXES: &[&str] = &[
+    "vpnd-direct-",
+    "vpnd-vpn-",
+    "vpnd-offline-",
+    "vpnd-dnsprobe-",
+    "vpnd-master-",
+];
+
+const PROTECTED_SERVICE_EXACT: &[&str] = &[
+    "vpnd.service",
+    "nftables.service",
+    "networkmanager.service",
+    "networkmanager-wait-online.service",
+    "networkmanager-dispatcher.service",
+    "systemd-resolved.service",
+    "systemd-networkd.service",
+    "systemd-networkd-wait-online.service",
+    "dbus.service",
+    "dbus-broker.service",
+    "dbus-daemon.service",
+    "dbus-org.freedesktop.resolve1.service",
+    "dbus-org.freedesktop.network1.service",
+    "dbus-org.freedesktop.nm-dispatcher.service",
+    "polkit.service",
+    "wpa_supplicant.service",
+    "iwd.service",
+    "dhcpcd.service",
+    "dhclient.service",
+    "connman.service",
+    "systemd-udevd.service",
+    "systemd-journald.service",
+    "systemd-logind.service",
+    "systemd-machined.service",
+    "systemd-userdbd.service",
+    "systemd-homed.service",
+    "greetd.service",
+    "sddm.service",
+    "gdm.service",
+    "lightdm.service",
+    "display-manager.service",
+];
+
+const PROTECTED_SERVICE_PREFIXES: &[&str] = &[
+    "networkmanager",
+    "systemd-resolved",
+    "systemd-networkd",
+    "dbus",
+    "wpa_supplicant@",
+    "dhcpcd@",
+    "dhclient@",
+    "user@",
+];
+
+const EXTERNAL_SERVICE_EXACT: &[&str] = &[
+    "docker.service",
+    "docker.socket",
+    "containerd.service",
+    "podman.service",
+    "podman.socket",
+    "crio.service",
+    "libvirtd.service",
+    "virtqemud.service",
+    "lxc.service",
+    "incus.service",
+    "waydroid-container.service",
+    "tailscaled.service",
+    "netbird.service",
+    "mullvad-daemon.service",
+    "nordvpnd.service",
+    "cloudflare-warp.service",
+];
+
+const EXTERNAL_SERVICE_PREFIXES: &[&str] = &["wg-quick@", "openvpn", "protonvpn"];
+
 pub const DEFAULT_MULTI_INSTANCE_APPS: &[&str] = &[
     "kitty",
     "alacritty",
@@ -318,6 +395,72 @@ pub fn validate_autostart_map(
     Ok(out)
 }
 
+pub fn validate_service_unit_name(raw: &str) -> Result<String, ConfigError> {
+    let mut unit = raw.trim().to_owned();
+    if unit.is_empty() {
+        return Err(ConfigError("Service unit name cannot be empty".to_owned()));
+    }
+    if !unit.ends_with(".service") && !unit.contains('@') && !unit.contains('.') {
+        unit.push_str(".service");
+    }
+    if unit.len() > 128 {
+        return Err(ConfigError(
+            "Service unit name exceeds maximum length of 128 characters".to_owned(),
+        ));
+    }
+    if unit.contains('/')
+        || unit.contains("..")
+        || unit.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError(format!("Invalid service unit name '{raw}'")));
+    }
+    let stem = match unit.strip_suffix(".service") {
+        Some(s) if !s.is_empty() && s.len() <= 120 => s,
+        _ => {
+            return Err(ConfigError(format!(
+                "Service unit must end with .service: '{raw}'"
+            )));
+        }
+    };
+    if !stem
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '@' | '-'))
+    {
+        return Err(ConfigError(format!(
+            "Invalid systemd .service unit name '{raw}'"
+        )));
+    }
+
+    let lower = unit.to_ascii_lowercase();
+    if VPND_INTERNAL_UNIT_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return Err(ConfigError(format!(
+            "Service '{unit}' is managed internally by vpnd"
+        )));
+    }
+    if EXTERNAL_SERVICE_EXACT.contains(&lower.as_str())
+        || EXTERNAL_SERVICE_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+    {
+        return Err(ConfigError(format!(
+            "Service '{unit}' is {SEPARATED_SERVICE_LABEL}; manage outside vpnd"
+        )));
+    }
+    if PROTECTED_SERVICE_EXACT.contains(&lower.as_str())
+        || PROTECTED_SERVICE_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+    {
+        return Err(ConfigError(format!(
+            "Service '{unit}' is {SYSTEM_CRITICAL_LABEL} and cannot be routed"
+        )));
+    }
+    Ok(unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +525,35 @@ mod tests {
 
         auto.insert("vpnd-manager".into(), "direct".into());
         assert!(validate_autostart_map(&auto, &["wg1".into()]).is_err());
+    }
+
+    #[test]
+    fn validates_service_unit_names_and_rejects_protected_or_external() {
+        assert_eq!(
+            validate_service_unit_name("immich").unwrap(),
+            "immich.service"
+        );
+        assert_eq!(
+            validate_service_unit_name("syncthing@alice.service").unwrap(),
+            "syncthing@alice.service"
+        );
+        for bad in [
+            "",
+            "bad/unit.service",
+            "../evil.service",
+            "NetworkManager.service",
+            "systemd-resolved.service",
+            "dbus.service",
+            "dbus-broker.service",
+            "vpnd.service",
+            "docker.service",
+            "tailscaled.service",
+            "vpnd-direct-firefox.service",
+        ] {
+            assert!(
+                validate_service_unit_name(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
     }
 }

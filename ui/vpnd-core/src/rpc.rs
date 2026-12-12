@@ -518,6 +518,103 @@ pub struct ExternalSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ServicePolicyInfo {
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub effective_target: String,
+    #[serde(default)]
+    pub active_state: String,
+    #[serde(default)]
+    pub sub_state: String,
+    #[serde(default)]
+    pub active_route: String,
+    #[serde(default)]
+    pub active_netns: String,
+    #[serde(default)]
+    pub needs_restart: bool,
+    #[serde(default)]
+    pub dropin_present: bool,
+    #[serde(default)]
+    pub profile_missing: bool,
+    #[serde(default)]
+    pub cgroup: String,
+    #[serde(default)]
+    pub cgroup_depth: u32,
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub blocked_attempts: u64,
+    #[serde(default)]
+    pub first_seen: u64,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub last_dest: String,
+    #[serde(default)]
+    pub last_proto: String,
+    #[serde(default)]
+    pub last_verdict: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SystemCriticalServiceInfo {
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub active_state: String,
+    #[serde(default)]
+    pub sub_state: String,
+    #[serde(default)]
+    pub cgroup: String,
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub blocked_attempts: u64,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub last_dest: String,
+    #[serde(default)]
+    pub last_proto: String,
+    #[serde(default)]
+    pub last_verdict: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ServicesSnapshot {
+    pub ok: bool,
+    #[serde(default)]
+    pub ebpf_active: bool,
+    #[serde(default)]
+    pub ebpf_error: Option<String>,
+    #[serde(default)]
+    pub system_critical_label: String,
+    #[serde(default)]
+    pub effective_global: String,
+    #[serde(default)]
+    pub services: Vec<ServicePolicyInfo>,
+    #[serde(default)]
+    pub system_critical: Vec<SystemCriticalServiceInfo>,
+    #[serde(default)]
+    pub external_observed_count: u64,
+    #[serde(default)]
+    pub services_path: String,
+    #[serde(default)]
+    pub history_path: String,
+    #[serde(default)]
+    pub services_error: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DetailsBody {
     #[serde(default)]
@@ -634,6 +731,11 @@ impl VpndClient {
         Ok(serde_json::from_value(raw)?)
     }
 
+    pub fn get_services(&self) -> Result<ServicesSnapshot, RpcError> {
+        let raw = self.raw_call(&serde_json::json!({ "action": "get_services" }))?;
+        Ok(serde_json::from_value(raw)?)
+    }
+
     pub fn details(&self) -> Result<DetailsResponse, RpcError> {
         let raw = self.raw_call(&serde_json::json!({ "action": "details" }))?;
         Ok(serde_json::from_value(raw)?)
@@ -710,7 +812,7 @@ mod tests {
 
         let listener = UnixListener::bind(&sock_path).unwrap();
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(6) {
+            for stream in listener.incoming().take(7) {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -803,6 +905,34 @@ mod tests {
                         "runtimes": {"docker": {"installed": true, "active": true, "service_state": "active"}},
                         "veth_count": 1
                     }),
+                    Some("get_services") => serde_json::json!({
+                        "ok": true,
+                        "ebpf_active": true,
+                        "system_critical_label": "System Critical · Uses network outside vpnd",
+                        "effective_global": "wg1",
+                        "services": [{
+                            "unit": "immich.service",
+                            "policy": "global",
+                            "effective_target": "wg1",
+                            "active_state": "active",
+                            "active_route": "direct",
+                            "needs_restart": true,
+                            "allowed_attempts": 5,
+                            "blocked_attempts": 1,
+                            "last_dest": "1.1.1.1:443",
+                            "last_proto": "tcp",
+                            "last_verdict": "allowed",
+                            "source": "both"
+                        }],
+                        "system_critical": [{
+                            "unit": "NetworkManager.service",
+                            "label": "System Critical · Uses network outside vpnd",
+                            "active_state": "active",
+                            "allowed_attempts": 2,
+                            "blocked_attempts": 0
+                        }],
+                        "external_observed_count": 0
+                    }),
                     Some("set_global_route") => serde_json::json!({
                         "ok": true,
                         "state": {
@@ -858,6 +988,12 @@ mod tests {
         assert!(ext.external_vpn_owns_default_route);
         assert!(ext.containers[0].is_gluetun);
         assert_eq!(ext.external_vpns[0].name, "Tailscale");
+
+        let svcs = client.get_services().unwrap();
+        assert!(svcs.ebpf_active);
+        assert_eq!(svcs.services.len(), 1);
+        assert!(svcs.services[0].needs_restart);
+        assert_eq!(svcs.system_critical[0].unit, "NetworkManager.service");
 
         let mutated = client.set_global_route("direct").unwrap();
         assert_eq!(mutated.global_route, "direct");

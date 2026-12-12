@@ -2204,6 +2204,293 @@ out_p.write_text(json.dumps({
             + (f", err={t20_err}" if t20_err else ""),
         )
 
+        # 24 & 25 (Phase 5): Background services eBPF discovery, persistence, routing & protected service isolation
+        svc_file = Path("/etc/vpnd/services.json")
+        hist_file = Path("/var/lib/vpnd/service-history.json")
+        orig_svc_txt = svc_file.read_text(encoding="utf-8") if svc_file.exists() else None
+        orig_hist_txt = hist_file.read_text(encoding="utf-8") if hist_file.exists() else None
+        st_pre_p5 = rpc_as_user(target_user, {"action": "status"}).get("state", {})
+        orig_global_en = bool(st_pre_p5.get("global_enabled", False))
+        orig_global_rt = str(st_pre_p5.get("global_route", "offline"))
+
+        svc_tag = uuid.uuid4().hex[:8]
+        test_unit = f"selftest-svc-{svc_tag}.service"
+        test_unit_path = Path("/etc/systemd/system") / test_unit
+        test_probe_out = work_dir / f"svc-probe-{svc_tag}.json"
+        test_probe_script = work_dir / f"svc-probe-{svc_tag}.py"
+        test_probe_script.write_text(
+            "import json, socket, time\n"
+            "from pathlib import Path\n"
+            f"out_p = Path({str(test_probe_out)!r})\n"
+            "res = {}\n"
+            "for label, addr in (('ext', ('1.1.1.1', 53)), ('stub', ('127.0.0.53', 53))):\n"
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "    s.settimeout(1.5)\n"
+            "    try:\n"
+            "        s.sendto(b'\\xab\\xcd\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01', addr)\n"
+            "        if label == 'ext':\n"
+            "            d, _ = s.recvfrom(512)\n"
+            "            res[label] = 'OK' if len(d) >= 2 else 'BAD'\n"
+            "        else:\n"
+            "            res[label] = 'SENT'\n"
+            "    except OSError as e:\n"
+            "        res[label] = f'ERR:{e.errno}'\n"
+            "    finally:\n"
+            "        s.close()\n"
+            "try:\n"
+            "    res['resolv'] = Path('/etc/resolv.conf').read_text(errors='ignore').strip()\n"
+            "except OSError as e:\n"
+            "    res['resolv'] = str(e)\n"
+            "res['netns'] = Path('/proc/self/ns/net').resolve().name if False else __import__('os').readlink('/proc/self/ns/net')\n"
+            "out_p.write_text(json.dumps(res), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(test_probe_script, 0o755)
+        test_unit_path.write_text(
+            "[Unit]\n"
+            "Description=vpnd selftest background service\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart=/usr/bin/python3 {test_probe_script}\n"
+            "Restart=no\n",
+            encoding="utf-8",
+        )
+        run(["systemctl", "daemon-reload"], check=True)
+
+        p24_ok = False
+        p24_detail = "uninitialized"
+        p25_ok = False
+        p25_detail = "uninitialized"
+        try:
+            sv0 = rpc_as_user(target_user, {"action": "get_services"})
+            ebpf_on = sv0.get("ebpf_active") is True
+            not_prelisted = not any(x.get("unit") == test_unit for x in sv0.get("services", []))
+            sys_crit_ok = (
+                sv0.get("system_critical_label") == "System Critical · Uses network outside vpnd"
+                and len(sv0.get("system_critical", [])) >= 1
+                and all(x.get("label") == "System Critical · Uses network outside vpnd" for x in sv0.get("system_critical", []))
+            )
+
+            test_probe_out.unlink(missing_ok=True)
+            run(["systemctl", "start", test_unit], check=True)
+            dl = time.time() + 6.0
+            while time.time() < dl and not test_probe_out.exists():
+                time.sleep(0.1)
+            probe_blk = json.loads(test_probe_out.read_text()) if test_probe_out.exists() else {}
+            blk_rejected = str(probe_blk.get("ext", "")).startswith("ERR:")
+
+            disc_blk = False
+            dl_d = time.time() + 6.0
+            found_entry = None
+            while time.time() < dl_d:
+                sv1 = rpc_as_user(target_user, {"action": "get_services"})
+                found_entry = next((x for x in sv1.get("services", []) if x.get("unit") == test_unit), None)
+                if found_entry and int(found_entry.get("blocked_attempts", 0)) >= 1:
+                    disc_blk = True
+                    break
+                time.sleep(0.25)
+
+            run(["systemctl", "stop", test_unit], check=False)
+            run(["systemctl", "restart", "vpnd.service"], check=True)
+            dl_s = time.time() + 8.0
+            persisted_ok = False
+            fe2 = None
+            last_sv2_err = ""
+            while time.time() < dl_s:
+                try:
+                    sv2 = rpc_as_user(target_user, {"action": "get_services"})
+                    fe2 = next((x for x in sv2.get("services", []) if x.get("unit") == test_unit), None)
+                    if fe2 and int(fe2.get("blocked_attempts", 0)) >= 1:
+                        persisted_ok = True
+                        break
+                    last_sv2_err = f"fe2={fe2}"
+                except Exception as exc:
+                    last_sv2_err = str(exc)
+                time.sleep(0.3)
+
+            p24_ok = all([ebpf_on, not_prelisted, sys_crit_ok, blk_rejected, disc_blk, persisted_ok])
+            p24_extra = ""
+            if not persisted_ok:
+                hist_exists = hist_file.exists()
+                hist_has_unit = False
+                if hist_exists:
+                    try:
+                        hist_has_unit = test_unit in hist_file.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        pass
+                p24_extra = f" [persist_diag(hist_exists={hist_exists}, hist_has_unit={hist_has_unit}, {last_sv2_err})]"
+            p24_detail = (
+                f"ebpf={ebpf_on}, not_prelisted={not_prelisted}, sys_crit={sys_crit_ok}, "
+                f"blk_rejected={blk_rejected}, discovered={disc_blk}, persisted={persisted_ok}"
+                + p24_extra
+            )
+
+            # Test 25: Protected/external rejection, Direct/VPN/Global/Block routing, Needs Restart, and tamper auto-repair
+            prot_rejected = True
+            for prot_u in (
+                "NetworkManager.service",
+                "systemd-resolved.service",
+                "dbus.service",
+                "vpnd.service",
+                "docker.service",
+                "tailscaled.service",
+            ):
+                rr = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", prot_u, "--policy", "direct"])
+                if rr.returncode == 0:
+                    prot_rejected = False
+                    break
+
+            # Direct policy
+            r_dir = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", "direct"])
+            test_probe_out.unlink(missing_ok=True)
+            run(["systemctl", "start", test_unit], check=True)
+            dl = time.time() + 6.0
+            while time.time() < dl and not test_probe_out.exists():
+                time.sleep(0.1)
+            probe_dir = json.loads(test_probe_out.read_text()) if test_probe_out.exists() else {}
+            ent_dir = {}
+            dl_dir = time.time() + 4.0
+            while time.time() < dl_dir:
+                sv_dir = rpc_as_user(target_user, {"action": "get_services"})
+                ent_dir = next((x for x in sv_dir.get("services", []) if x.get("unit") == test_unit), {})
+                if ent_dir.get("active_route") == "direct" and int(ent_dir.get("allowed_attempts", 0)) >= 1:
+                    break
+                time.sleep(0.2)
+            direct_ok = (
+                r_dir.returncode == 0
+                and probe_dir.get("ext") == "OK"
+                and "nameserver " in str(probe_dir.get("resolv", ""))
+                and ent_dir.get("active_route") == "direct"
+                and ent_dir.get("needs_restart") is False
+                and int(ent_dir.get("allowed_attempts", 0)) >= 1
+            )
+
+            # VPN profile policy (if profile available)
+            vpn_ok = True
+            probe_vpn = {}
+            ent_vpn = {}
+            if ns_map:
+                pname = next(iter(ns_map.keys()))
+                test_probe_out.unlink(missing_ok=True)
+                r_vpn = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", pname, "--restart"])
+                dl = time.time() + 6.0
+                while time.time() < dl and not test_probe_out.exists():
+                    time.sleep(0.1)
+                probe_vpn = json.loads(test_probe_out.read_text()) if test_probe_out.exists() else {}
+                sv_vpn = rpc_as_user(target_user, {"action": "get_services"})
+                ent_vpn = next((x for x in sv_vpn.get("services", []) if x.get("unit") == test_unit), {})
+                host_ns_link = os.readlink("/proc/1/ns/net")
+                vpn_ok = (
+                    r_vpn.returncode == 0
+                    and bool(probe_vpn)
+                    and probe_vpn.get("netns") != host_ns_link
+                    and ent_vpn.get("active_route") == pname
+                    and ent_vpn.get("needs_restart") is False
+                )
+
+            # Global policy transitions (Needs Restart + firewall_ok)
+            rpc_as_user(target_user, {"action": "set_global_enabled", "value": True})
+            rpc_as_user(target_user, {"action": "set_global_route", "route": "direct"})
+            r_glb = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", "global", "--restart"])
+            sv_g1 = rpc_as_user(target_user, {"action": "get_services"})
+            ent_g1 = next((x for x in sv_g1.get("services", []) if x.get("unit") == test_unit), {})
+            rpc_as_user(target_user, {"action": "set_global_route", "route": "offline"})
+            sv_g2 = rpc_as_user(target_user, {"action": "get_services"})
+            ent_g2 = next((x for x in sv_g2.get("services", []) if x.get("unit") == test_unit), {})
+            st_g2 = rpc_as_user(target_user, {"action": "status"})
+            global_switch_ok = (
+                r_glb.returncode == 0
+                and ent_g1.get("active_route") == "direct"
+                and ent_g1.get("needs_restart") is False
+                and ent_g2.get("effective_target") == "offline"
+                and ent_g2.get("active_route") == "block"
+                and ent_g2.get("needs_restart") is True
+                and st_g2.get("firewall_ok") is True
+            )
+
+            # Remove policy -> back to default-deny block & drop-in removed
+            test_probe_out.unlink(missing_ok=True)
+            r_blk = run(["/usr/local/bin/vpn-admin", "remove-service-policy", "--unit", test_unit, "--restart"])
+            dropin_gone = not (Path("/etc/systemd/system") / f"{test_unit}.d" / "90-vpnd-route.conf").exists()
+            dl = time.time() + 6.0
+            while time.time() < dl and not test_probe_out.exists():
+                time.sleep(0.1)
+            probe_reblk = json.loads(test_probe_out.read_text()) if test_probe_out.exists() else {}
+            sv_reblk = rpc_as_user(target_user, {"action": "get_services"})
+            ent_reblk = next((x for x in sv_reblk.get("services", []) if x.get("unit") == test_unit), {})
+            nft_svc_set_txt = run(["nft", "list", "set", "inet", "app_gate", "service_direct_cgroups"]).stdout
+            reblock_ok = (
+                r_blk.returncode == 0
+                and dropin_gone
+                and str(probe_reblk.get("ext", "")).startswith("ERR:")
+                and ent_reblk.get("active_route") == "block"
+                and test_unit not in nft_svc_set_txt
+            )
+
+            # Tamper detection & auto-purge on @service_direct_cgroups
+            run(["nft", "add", "element", "inet", "app_gate", "service_direct_cgroups", '{ "init.scope" }'])
+            st_svc_tamper = rpc_as_user(target_user, {"action": "status"})
+            svc_tamper_caught = st_svc_tamper.get("firewall_ok") is False and "service_direct_cgroups" in (st_svc_tamper.get("firewall_error") or "")
+            svc_tamper_repaired = False
+            dl_t = time.time() + 8.0
+            while time.time() < dl_t:
+                s_chk = rpc_as_user(target_user, {"action": "status"})
+                if s_chk.get("firewall_ok") is True and "init.scope" not in run(["nft", "list", "set", "inet", "app_gate", "service_direct_cgroups"]).stdout:
+                    svc_tamper_repaired = True
+                    break
+                time.sleep(0.3)
+
+            p25_ok = all([prot_rejected, direct_ok, vpn_ok, global_switch_ok, reblock_ok, svc_tamper_caught, svc_tamper_repaired])
+            p25_extra = []
+            if not direct_ok:
+                p25_extra.append(
+                    f"direct_diag(rc={r_dir.returncode},ext={probe_dir.get('ext')},route={ent_dir.get('active_route')},allowed={ent_dir.get('allowed_attempts')})"
+                )
+            if not reblock_ok:
+                p25_extra.append(
+                    f"reblk_diag(rc={r_blk.returncode},dropin_gone={dropin_gone},ext={probe_reblk.get('ext')},route={ent_reblk.get('active_route')})"
+                )
+            p25_detail = (
+                f"prot_rejected={prot_rejected}, direct={direct_ok}, vpn={vpn_ok}, "
+                f"global_needs_restart={global_switch_ok}, reblock={reblock_ok}, "
+                f"tamper=({svc_tamper_caught},{svc_tamper_repaired})"
+                + (f" [{'; '.join(p25_extra)}]" if p25_extra else "")
+            )
+        finally:
+            run(["systemctl", "stop", test_unit], check=False)
+            run(["/usr/local/bin/vpn-admin", "remove-service-policy", "--unit", test_unit, "--no-reload"], check=False)
+            test_unit_path.unlink(missing_ok=True)
+            d_dir = Path("/etc/systemd/system") / f"{test_unit}.d"
+            shutil.rmtree(d_dir, ignore_errors=True)
+            run(["systemctl", "daemon-reload"], check=False)
+            if orig_svc_txt is not None:
+                svc_file.write_text(orig_svc_txt, encoding="utf-8")
+            else:
+                svc_file.write_text("{}\n", encoding="utf-8")
+            if orig_hist_txt is not None:
+                hist_file.write_text(orig_hist_txt, encoding="utf-8")
+            else:
+                hist_file.unlink(missing_ok=True)
+            try:
+                rpc_as_user(target_user, {"action": "set_global_enabled", "value": orig_global_en})
+                rpc_as_user(target_user, {"action": "set_global_route", "route": orig_global_rt})
+                rpc_as_user(target_user, {"action": "reload"})
+            except Exception:
+                pass
+            run(["systemctl", "restart", "vpnd.service"], check=False)
+            dl_fin = time.time() + 8.0
+            while time.time() < dl_fin:
+                try:
+                    if rpc_as_user(target_user, {"action": "status"}).get("ok") is True:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+        ok_all &= report("24. Phase 5 dynamic eBPF service discovery (blocked + allowed) & persistence", p24_ok, p24_detail)
+        ok_all &= report("25. Phase 5 per-service routing, protected isolation & @service_direct_cgroups tamper repair", p25_ok, p25_detail)
+
         # 21. Isolated uninstall.sh pending-NIC recovery regression (daemon stopped + app_gate absent)
         u_candidates = []
         if os.environ.get("VPND_UNINSTALL_SH"):
@@ -2269,6 +2556,10 @@ if (repo_dir / 'lib' / 'vpnd_dbus_proxy.py').is_file():
     Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_dir / 'lib' / 'vpnd_dbus_proxy.py', '/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
     os.chmod('/usr/local/lib/vpnd/vpnd_dbus_proxy.py', 0o755)
+if (repo_dir / 'lib' / 'vpnd_ebpf.py').is_file():
+    Path('/usr/local/lib/vpnd').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_dir / 'lib' / 'vpnd_ebpf.py', '/usr/local/lib/vpnd/vpnd_ebpf.py')
+    os.chmod('/usr/local/lib/vpnd/vpnd_ebpf.py', 0o755)
 
 sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
 sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
@@ -2467,10 +2758,13 @@ repo_dir = uninst_path.parent
 src_master = (repo_dir / 'bin' / 'vpn-master') if (repo_dir / 'bin' / 'vpn-master').is_file() else Path('/usr/local/bin/vpn-master')
 src_vpnd = (repo_dir / 'lib' / 'vpnd.py') if (repo_dir / 'lib' / 'vpnd.py').is_file() else Path('/usr/local/lib/vpnd/vpnd.py')
 src_dbus_proxy = (repo_dir / 'lib' / 'vpnd_dbus_proxy.py') if (repo_dir / 'lib' / 'vpnd_dbus_proxy.py').is_file() else Path('/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
+src_ebpf = (repo_dir / 'lib' / 'vpnd_ebpf.py') if (repo_dir / 'lib' / 'vpnd_ebpf.py').is_file() else Path('/usr/local/lib/vpnd/vpnd_ebpf.py')
 shutil.copy2(src_master, ovl / 'saved' / 'vpn-master')
 shutil.copy2(src_vpnd, ovl / 'saved' / 'vpnd.py')
 if src_dbus_proxy.is_file():
     shutil.copy2(src_dbus_proxy, ovl / 'saved' / 'vpnd_dbus_proxy.py')
+if src_ebpf.is_file():
+    shutil.copy2(src_ebpf, ovl / 'saved' / 'vpnd_ebpf.py')
 
 sc_state_file = ovl / 'sc_state.json'
 fake_sc = ovl / 'fake_bin' / 'systemctl'
@@ -2555,6 +2849,9 @@ def reset_sandbox(active_routed, vpnd_active=True, inject_late="", with_state=Tr
     if (ovl / 'saved' / 'vpnd_dbus_proxy.py').is_file():
         shutil.copy2(ovl / 'saved' / 'vpnd_dbus_proxy.py', '/usr/local/lib/vpnd/vpnd_dbus_proxy.py')
         os.chmod('/usr/local/lib/vpnd/vpnd_dbus_proxy.py', 0o755)
+    if (ovl / 'saved' / 'vpnd_ebpf.py').is_file():
+        shutil.copy2(ovl / 'saved' / 'vpnd_ebpf.py', '/usr/local/lib/vpnd/vpnd_ebpf.py')
+        os.chmod('/usr/local/lib/vpnd/vpnd_ebpf.py', 0o755)
     sync_stub = Path('/usr/local/bin/vpn-sync-all-users')
     sync_stub.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
     os.chmod(sync_stub, 0o755)

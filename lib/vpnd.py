@@ -7,8 +7,10 @@ import json
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -25,7 +27,9 @@ CFG_DIR = Path("/etc/vpnd")
 PROFILES_DIR = CFG_DIR / "profiles"
 CFG_FILE = CFG_DIR / "config.json"
 AUTOSTART_FILE = CFG_DIR / "autostart.json"
+SERVICES_FILE = CFG_DIR / "services.json"
 STATE_FILE = Path("/var/lib/vpnd/state.json")
+SERVICE_HISTORY_FILE = Path("/var/lib/vpnd/service-history.json")
 RUN_DIR = Path("/run/vpnd")
 SOCK_PATH = RUN_DIR / "vpnd.sock"
 ADMIN_LOCK_FILE = RUN_DIR / "admin.lock"
@@ -33,16 +37,102 @@ MASTER_STATE_FILE = RUN_DIR / "master-state"
 BYPASS_FILE = RUN_DIR / "bypass"
 NIC_STATE_FILE = RUN_DIR / "disabled-nics.json"
 DNS_BASE = RUN_DIR / "dns"
+SERVICE_DNS_BASE = RUN_DIR / "service-dns"
+SERVICE_NETNS_BASE = RUN_DIR / "service-netns"
 MIRROR_BASE = RUN_DIR / "dir-mirror"
 DBUS_PROXY_BASE = RUN_DIR / "dbus"
 DBUS_PROXY_SCRIPT = Path(__file__).resolve().parent / "vpnd_dbus_proxy.py"
 NETNS_META_FILE = RUN_DIR / "netns-meta.json"
 NETNS_ETC = Path("/etc/netns")
 NM_CONN_FILE = Path("/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf")
+SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
+SERVICE_DROPIN_NAME = "90-vpnd-route.conf"
+SERVICE_DROPIN_HEADER = "# Managed by vpnd-portable"
 FWMARK = "0xca6c"
 
 MAX_WG_CONF_BYTES = 65536
+MAX_SERVICE_HISTORY_ENTRIES = 512
 SEPARATED_LABEL = "Separated · Not routed by vpnd"
+SYSTEM_CRITICAL_LABEL = "System Critical · Uses network outside vpnd"
+VPND_INTERNAL_PREFIXES = (
+    "vpnd-direct-",
+    "vpnd-vpn-",
+    "vpnd-offline-",
+    "vpnd-dnsprobe-",
+    "vpnd-master-",
+)
+PROTECTED_SERVICE_EXACT = frozenset({
+    "vpnd.service",
+    "nftables.service",
+    "networkmanager.service",
+    "networkmanager-wait-online.service",
+    "networkmanager-dispatcher.service",
+    "systemd-resolved.service",
+    "systemd-networkd.service",
+    "systemd-networkd-wait-online.service",
+    "dbus.service",
+    "dbus-broker.service",
+    "dbus-daemon.service",
+    "dbus-org.freedesktop.resolve1.service",
+    "dbus-org.freedesktop.network1.service",
+    "dbus-org.freedesktop.nm-dispatcher.service",
+    "polkit.service",
+    "wpa_supplicant.service",
+    "iwd.service",
+    "dhcpcd.service",
+    "dhclient.service",
+    "connman.service",
+    "systemd-udevd.service",
+    "systemd-journald.service",
+    "systemd-logind.service",
+    "systemd-machined.service",
+    "systemd-userdbd.service",
+    "systemd-homed.service",
+    "greetd.service",
+    "sddm.service",
+    "gdm.service",
+    "lightdm.service",
+    "display-manager.service",
+})
+PROTECTED_SERVICE_PREFIXES = (
+    "networkmanager",
+    "systemd-resolved",
+    "systemd-networkd",
+    "dbus",
+    "wpa_supplicant@",
+    "dhcpcd@",
+    "dhclient@",
+    "user@",
+)
+CORE_SYSTEM_CRITICAL_UNITS = (
+    "vpnd.service",
+    "NetworkManager.service",
+    "systemd-resolved.service",
+    "dbus.service",
+)
+EXTERNAL_SERVICE_EXACT = frozenset({
+    "docker.service",
+    "docker.socket",
+    "containerd.service",
+    "podman.service",
+    "podman.socket",
+    "crio.service",
+    "libvirtd.service",
+    "virtqemud.service",
+    "lxc.service",
+    "incus.service",
+    "waydroid-container.service",
+    "tailscaled.service",
+    "netbird.service",
+    "mullvad-daemon.service",
+    "nordvpnd.service",
+    "cloudflare-warp.service",
+})
+EXTERNAL_SERVICE_PREFIXES = (
+    "wg-quick@",
+    "openvpn",
+    "protonvpn",
+)
 RESERVED_ROUTE_NAMES = frozenset({"global", "direct", "offline"})
 WG_QUICK_STRIPPED_KEYS = frozenset({
     "fwmark", "table", "preup", "postup", "predown", "postdown", "saveconfig",
@@ -92,6 +182,8 @@ ALLOWED_OUT_ICMPV6 = {
 EMERGENCY_LOCKDOWN_NFT = """
 table inet app_gate {
     set direct_cgroups { type cgroupsv2; }
+    set service_direct_cgroups { type cgroupsv2; }
+    set service_direct_cgroups_l3 { type cgroupsv2; }
     set wg_endpoints_v4 { type ipv4_addr . inet_service; }
     set wg_endpoints_v6 { type ipv6_addr . inet_service; }
     set lo_tcp_ports { type inet_service; }
@@ -104,6 +196,8 @@ flush chain inet app_gate input
 flush chain inet app_gate forward
 flush chain inet app_gate output
 flush set inet app_gate direct_cgroups
+flush set inet app_gate service_direct_cgroups
+flush set inet app_gate service_direct_cgroups_l3
 flush set inet app_gate wg_endpoints_v4
 flush set inet app_gate wg_endpoints_v6
 flush set inet app_gate lo_tcp_ports
@@ -745,6 +839,147 @@ def validate_autostart_payload(data: dict, available_profiles) -> dict:
     return out
 
 
+def validate_service_unit_name(name: str) -> str:
+    """Validate a systemd system service unit name (<name>.service)."""
+    if not isinstance(name, str):
+        raise ValueError("Service unit name must be a string")
+    unit = name.strip()
+    if not unit:
+        raise ValueError("Service unit name cannot be empty")
+    if not unit.endswith(".service") and "@" not in unit and "." not in unit:
+        unit = f"{unit}.service"
+    if len(unit) > 128:
+        raise ValueError("Service unit name exceeds maximum length of 128 characters")
+    if "/" in unit or ".." in unit or any(c.isspace() or ord(c) < 32 for c in unit):
+        raise ValueError(f"Invalid service unit name: {name!r}")
+    if not re.fullmatch(r"[a-zA-Z0-9:_.@-]{1,120}\.service", unit):
+        raise ValueError(f"Invalid systemd .service unit name: {name!r}")
+    return unit
+
+
+def _query_unit_aliases(unit: str) -> list[str]:
+    """Query canonical Id and Names aliases from systemd for a unit."""
+    aliases = [unit]
+    res = _run_probe(["systemctl", "show", "-p", "Id", "-p", "Names", unit], timeout=1.5)
+    if res is not None and res.returncode == 0:
+        for ln in res.stdout.splitlines():
+            if ln.startswith("Id="):
+                val = ln[3:].strip()
+                if val and val not in aliases:
+                    aliases.append(val)
+            elif ln.startswith("Names="):
+                for tok in ln[6:].split():
+                    if tok and tok not in aliases:
+                        aliases.append(tok)
+    return aliases
+
+
+def _classify_single_unit_name(unit_l: str) -> str:
+    if unit_l.startswith(VPND_INTERNAL_PREFIXES):
+        return "vpnd_internal"
+    if unit_l in EXTERNAL_SERVICE_EXACT or unit_l.startswith(EXTERNAL_SERVICE_PREFIXES):
+        return "external_separated"
+    if unit_l in PROTECTED_SERVICE_EXACT or unit_l.startswith(PROTECTED_SERVICE_PREFIXES):
+        return "system_critical"
+    return "controllable"
+
+
+def classify_service_unit(unit: str, *, resolve_systemd: bool = True) -> str:
+    """Classify a systemd unit into vpnd_internal | external_separated | system_critical | controllable."""
+    norm = validate_service_unit_name(unit)
+    candidates = _query_unit_aliases(norm) if resolve_systemd else [norm]
+    classes = {_classify_single_unit_name(c.lower()) for c in candidates}
+    for prio in ("vpnd_internal", "external_separated", "system_critical"):
+        if prio in classes:
+            return prio
+    return "controllable"
+
+
+def extract_system_service_from_cgroup(cg_rel: str) -> tuple[str, str, int] | None:
+    """Extract (unit_name, service_cgroup_rel, depth) from a cgroup v2 relative path.
+
+    Only returns system-level .service cgroups (excluding user.slice, .scope, and
+    vpnd transient app/probe/master units).
+    """
+    clean = (cg_rel or "").strip().lstrip("/")
+    if not clean:
+        return None
+    parts = [p for p in clean.split("/") if p]
+    if not parts or parts[0] == "user.slice":
+        return None
+    for idx, seg in enumerate(parts):
+        if seg.endswith(".service"):
+            if seg.startswith(VPND_INTERNAL_PREFIXES):
+                return None
+            svc_cg = "/".join(parts[: idx + 1])
+            return seg, svc_cg, idx + 1
+    return None
+
+
+def validate_services_payload(
+    data: dict,
+    available_profiles,
+    *,
+    resolve_systemd: bool = True,
+) -> dict:
+    """Validate structured /etc/vpnd/services.json mapping (unit.service -> policy)."""
+    if not isinstance(data, dict):
+        raise ValueError("Services payload must be a JSON object")
+    if len(data) > 256:
+        raise ValueError("Services payload exceeds maximum of 256 entries")
+    allowed_policies = {"block", "direct", "global", *set(available_profiles)}
+    out = {}
+    for raw_unit, raw_policy in sorted(data.items(), key=lambda kv: str(kv[0])):
+        unit = validate_service_unit_name(raw_unit)
+        cls = classify_service_unit(unit, resolve_systemd=resolve_systemd)
+        if cls == "system_critical":
+            raise ValueError(f"Service '{unit}' is {SYSTEM_CRITICAL_LABEL} and cannot be routed")
+        if cls == "external_separated":
+            raise ValueError(f"Service '{unit}' is {SEPARATED_LABEL}; manage outside vpnd")
+        if cls != "controllable":
+            raise ValueError(f"Service '{unit}' is managed internally by vpnd")
+        if not isinstance(raw_policy, str) or raw_policy not in allowed_policies:
+            raise ValueError(f"Invalid service policy '{raw_policy}' for '{unit}'")
+        out[unit] = raw_policy
+    return out
+
+
+def render_service_dropin(unit: str, policy: str, cgroup_depth: int = 2) -> str | None:
+    """Render systemd drop-in 90-vpnd-route.conf content, or None to remove drop-in."""
+    validate_service_unit_name(unit)
+    if policy == "block":
+        return None
+
+    lines = [
+        SERVICE_DROPIN_HEADER,
+        "[Unit]",
+        "After=vpnd.service",
+        "",
+        "[Service]",
+    ]
+    if policy == "direct":
+        if cgroup_depth > 3:
+            lines.append("Slice=vpndsvc.slice")
+            set_name = "service_direct_cgroups"
+        elif cgroup_depth == 3:
+            set_name = "service_direct_cgroups_l3"
+        else:
+            set_name = "service_direct_cgroups"
+        lines.append(f"NFTSet=cgroup:inet:app_gate:{set_name}")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/direct/resolv.conf:/etc/resolv.conf")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/direct/nsswitch.conf:/etc/nsswitch.conf")
+    elif policy == "global":
+        lines.append(f"NetworkNamespacePath={SERVICE_NETNS_BASE}/global")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/global/resolv.conf:/etc/resolv.conf")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/global/nsswitch.conf:/etc/nsswitch.conf")
+    else:
+        validate_profile_name(policy)
+        lines.append(f"NetworkNamespacePath={SERVICE_NETNS_BASE}/{policy}")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/{policy}/resolv.conf:/etc/resolv.conf")
+        lines.append(f"BindReadOnlyPaths=-{SERVICE_DNS_BASE}/{policy}/nsswitch.conf:/etc/nsswitch.conf")
+    return "\n".join(lines) + "\n"
+
+
 def _read_root_json_file(path: Path):
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
@@ -847,6 +1082,22 @@ class VPNDaemon:
         self.netns_meta = self._load_netns_meta()
         self.current_profile_ns = {}
         self.active_units = {}
+        self.service_policies = self._load_service_policies()
+        self.service_history = self._load_service_history()
+        self._service_history_dirty = False
+        self._service_history_new = False
+        self._last_history_flush = 0.0
+        self._stop_r = None
+        self._stop_w = None
+        self._ebpf_last_counts = {}
+        self._ebpf_ringbuf_counts = {}
+        self._ebpf_last_rb_synced = {}
+        self._cgroup_inode_cache = {}
+        self._unit_alias_cache = {}
+        self._ebpf_monitor = None
+        self._ebpf_active = False
+        self._ebpf_error = None
+        self.external_services_observed = set()
         self.dns_gen = self._init_dns_gen_counter()
         self.direct_cgroup_level = None
         self.resolv_mode = None
@@ -887,6 +1138,94 @@ class VPNDaemon:
         tmp.write_text(json.dumps(self.state, indent=2))
         os.chmod(tmp, 0o640)
         tmp.replace(STATE_FILE)
+
+    def _load_service_policies(self) -> dict:
+        if SERVICES_FILE.exists():
+            try:
+                raw = json.loads(SERVICES_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    out = {}
+                    for k, v in raw.items():
+                        try:
+                            unit = validate_service_unit_name(str(k))
+                            if classify_service_unit(unit, resolve_systemd=False) == "controllable" and isinstance(v, str):
+                                out[unit] = v
+                        except Exception:
+                            continue
+                    return out
+            except Exception:
+                pass
+        return {}
+
+    def _load_service_history(self) -> dict:
+        if SERVICE_HISTORY_FILE.exists():
+            try:
+                raw = json.loads(SERVICE_HISTORY_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("services"), dict):
+                    out = {}
+                    for unit, entry in raw["services"].items():
+                        if isinstance(unit, str) and isinstance(entry, dict):
+                            out[unit] = dict(entry)
+                    return out
+            except Exception as exc:
+                print(
+                    f"[vpnd] Failed to load service history from {SERVICE_HISTORY_FILE}: {exc}",
+                    flush=True,
+                )
+        return {}
+
+    def _save_service_history(self, force: bool = False) -> None:
+        with self.lock:
+            if not force and not self._service_history_dirty:
+                return
+            if len(self.service_history) > MAX_SERVICE_HISTORY_ENTRIES:
+                # Keep configured services and System Critical entries first, then most recently seen
+                ranked = sorted(
+                    self.service_history.items(),
+                    key=lambda kv: (
+                        kv[0] in self.service_policies or kv[1].get("category") == "system_critical",
+                        int(kv[1].get("last_seen", 0)),
+                        int(kv[1].get("allowed_attempts", 0)) + int(kv[1].get("blocked_attempts", 0)),
+                    ),
+                    reverse=True,
+                )[:MAX_SERVICE_HISTORY_ENTRIES]
+                self.service_history = dict(ranked)
+            payload = json.dumps({"version": 1, "services": self.service_history}, indent=2, sort_keys=True) + "\n"
+            self._service_history_dirty = False
+            self._service_history_new = False
+            self._last_history_flush = time.monotonic()
+
+        try:
+            SERVICE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(SERVICE_HISTORY_FILE.parent, 0o755)
+            if SERVICE_HISTORY_FILE.exists():
+                try:
+                    if SERVICE_HISTORY_FILE.read_text(encoding="utf-8") == payload:
+                        return
+                except OSError:
+                    pass
+            tmp = SERVICE_HISTORY_FILE.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o640)
+            tmp.replace(SERVICE_HISTORY_FILE)
+            try:
+                dfd = os.open(str(SERVICE_HISTORY_FILE.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except OSError as exc:
+            with self.lock:
+                self._service_history_dirty = True
+            print(
+                f"[vpnd] Failed to persist service history to {SERVICE_HISTORY_FILE}: {exc}",
+                flush=True,
+            )
 
     def _load_netns_meta(self):
         if NETNS_META_FILE.exists():
@@ -984,6 +1323,9 @@ class VPNDaemon:
 
         if "direct_cgroups" not in sets or sets["direct_cgroups"].get("type") != "cgroupsv2":
             raise RuntimeError("Set 'direct_cgroups' (type cgroupsv2) missing")
+        for cg_set in ("service_direct_cgroups", "service_direct_cgroups_l3"):
+            if cg_set not in sets or sets[cg_set].get("type") != "cgroupsv2":
+                raise RuntimeError(f"Set '{cg_set}' (type cgroupsv2) missing")
         for sname in ("wg_endpoints_v4", "wg_endpoints_v6", "lo_tcp_ports", "lo_udp_ports"):
             if sname not in sets:
                 raise RuntimeError(f"Set '{sname}' missing")
@@ -1052,6 +1394,10 @@ class VPNDaemon:
                 m = re.fullmatch(r"socket cgroupv2 level (\d+) @direct_cgroups accept", norm)
                 level = int(m.group(1))
                 key = "direct_cgroup"
+            elif re.fullmatch(r"socket cgroupv2 level 2 @service_direct_cgroups accept", norm):
+                key = "service_direct_l2"
+            elif re.fullmatch(r"socket cgroupv2 level 3 @service_direct_cgroups_l3 accept", norm):
+                key = "service_direct_l3"
             elif re.fullmatch(r"reject with icmpx(?: type)? admin-prohibited", norm):
                 reject_idx = idx
                 key = "reject_tail"
@@ -1062,7 +1408,16 @@ class VPNDaemon:
                 raise RuntimeError(f"Duplicate rule in output chain: {raw}")
             out_seen.add(key)
 
-        for req_key in ("lo_tcp", "lo_udp", "wg_v4", "wg_v6", "direct_cgroup", "reject_tail"):
+        for req_key in (
+            "lo_tcp",
+            "lo_udp",
+            "wg_v4",
+            "wg_v6",
+            "direct_cgroup",
+            "service_direct_l2",
+            "service_direct_l3",
+            "reject_tail",
+        ):
             if req_key not in out_seen:
                 raise RuntimeError(f"Required rule '{req_key}' missing in output chain")
 
@@ -1092,6 +1447,20 @@ class VPNDaemon:
                     unauth_cg.append(val_str)
             if unauth_cg:
                 raise RuntimeError(f"Unauthorized @direct_cgroups entry detected: {sorted(unauth_cg)}")
+
+            auth_l2_p, auth_l2_i, auth_l3_p, auth_l3_i = self._get_authorized_service_direct_cgroups()
+            for set_name, apaths, ainos in (
+                ("service_direct_cgroups", auth_l2_p, auth_l2_i),
+                ("service_direct_cgroups_l3", auth_l3_p, auth_l3_i),
+            ):
+                unauth_svc = []
+                for e in sets[set_name].get("elem", []):
+                    val = e["elem"]["val"] if isinstance(e, dict) and "elem" in e else e
+                    val_str = str(val).lstrip("/")
+                    if val_str not in apaths and val_str not in ainos:
+                        unauth_svc.append(val_str)
+                if unauth_svc:
+                    raise RuntimeError(f"Unauthorized @{set_name} entry detected: {sorted(unauth_svc)}")
 
         self.direct_cgroup_level = level
         return level
@@ -1505,30 +1874,33 @@ class VPNDaemon:
                     shutil.rmtree(d, ignore_errors=True)
         self._cleanup_unused_dir_mirrors(bool(in_use))
 
-    def _get_nft_direct_elems(self):
+    def _get_nft_set_elems(self, set_name: str):
         elems = set()
         parsed_any = False
         for cmd in (
-            ["nft", "-j", "list", "set", "inet", "app_gate", "direct_cgroups"],
-            ["nft", "-n", "-j", "list", "set", "inet", "app_gate", "direct_cgroups"],
+            ["nft", "-j", "list", "set", "inet", "app_gate", set_name],
+            ["nft", "-n", "-j", "list", "set", "inet", "app_gate", set_name],
         ):
             res = run_cmd(cmd, check=False)
             if res.returncode != 0:
-                raise RuntimeError(f"Failed to read @direct_cgroups: {res.stderr.strip()}")
+                raise RuntimeError(f"Failed to read @{set_name}: {res.stderr.strip()}")
             try:
                 data = json.loads(res.stdout)
             except Exception as e:
-                raise RuntimeError(f"Failed to parse @direct_cgroups JSON: {e}") from e
+                raise RuntimeError(f"Failed to parse @{set_name} JSON: {e}") from e
             parsed_any = True
             for item in data.get("nftables", []):
                 s = item.get("set")
-                if s and s.get("name") == "direct_cgroups":
+                if s and s.get("name") == set_name:
                     for e in s.get("elem", []):
                         val = e["elem"]["val"] if isinstance(e, dict) and "elem" in e else e
                         elems.add(str(val).lstrip("/"))
         if not parsed_any:
-            raise RuntimeError("Could not inspect @direct_cgroups")
+            raise RuntimeError(f"Could not inspect @{set_name}")
         return elems
+
+    def _get_nft_direct_elems(self):
+        return self._get_nft_set_elems("direct_cgroups")
 
     def _verify_direct_unit(self, unit_name: str, allow_resync: bool = False):
         level = self.verify_firewall_integrity()
@@ -1680,6 +2052,307 @@ class VPNDaemon:
             if leftovers:
                 raise RuntimeError(f"Stale @direct_cgroups entries persisted after eviction: {leftovers}")
         return purged
+
+    @staticmethod
+    def _netns_id_for_path(path_str: str):
+        try:
+            st = os.stat(path_str)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
+    def _detect_pid_netns_name(self, pid: int) -> tuple[bool, str | None]:
+        """Return (is_host_netns, vpnd_netns_name_or_None) for a running MainPID."""
+        if not pid or pid <= 0:
+            return True, None
+        pid_id = self._netns_id_for_path(f"/proc/{pid}/ns/net")
+        if pid_id is None:
+            return True, None
+        host_id = self._netns_id_for_path("/proc/1/ns/net")
+        if host_id is not None and pid_id == host_id:
+            return True, None
+        off_id = self._netns_id_for_path("/run/netns/ns-offline")
+        if off_id is not None and pid_id == off_id:
+            return False, "ns-offline"
+        for ns in set(self.current_profile_ns.values()) | set(self.netns_meta.keys()):
+            ns_id = self._netns_id_for_path(f"/run/netns/{ns}")
+            if ns_id is not None and pid_id == ns_id:
+                return False, ns
+        for p in Path("/run/netns").glob("ns-*") if Path("/run/netns").is_dir() else []:
+            ns_id = self._netns_id_for_path(str(p))
+            if ns_id is not None and pid_id == ns_id:
+                return False, p.name
+        return False, "external-netns"
+
+    def _inspect_unit_runtime(self, unit: str) -> dict:
+        res = _run_probe([
+            "systemctl", "show",
+            "-p", "Id",
+            "-p", "LoadState",
+            "-p", "ActiveState",
+            "-p", "SubState",
+            "-p", "MainPID",
+            "-p", "ControlGroup",
+            "-p", "BindReadOnlyPaths",
+            "-p", "NetworkNamespacePath",
+            unit,
+        ], timeout=2.0)
+        props = {}
+        if res is not None and res.returncode == 0:
+            for ln in res.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    props[k] = v
+        active_state = props.get("ActiveState", "unknown") or "unknown"
+        sub_state = props.get("SubState", "") or ""
+        try:
+            main_pid = int(props.get("MainPID", "0") or "0")
+        except ValueError:
+            main_pid = 0
+        cg_raw = (props.get("ControlGroup", "") or "").lstrip("/")
+        svc_info = extract_system_service_from_cgroup(cg_raw)
+        if svc_info is not None:
+            _u, svc_cg, cg_depth = svc_info
+        else:
+            svc_cg = cg_raw
+            cg_depth = len([p for p in cg_raw.split("/") if p]) if cg_raw else 0
+
+        is_host_ns, live_ns = self._detect_pid_netns_name(main_pid) if main_pid > 0 else (True, None)
+        bp = props.get("BindReadOnlyPaths", "")
+        has_dns_bind = "/run/vpnd/service-dns/" in bp
+        dropin_path = SYSTEMD_SYSTEM_DIR / f"{unit}.d" / SERVICE_DROPIN_NAME
+        dropin_present = False
+        try:
+            if dropin_path.is_file():
+                dropin_present = SERVICE_DROPIN_HEADER in dropin_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            dropin_present = False
+
+        return {
+            "id": props.get("Id") or unit,
+            "load_state": props.get("LoadState", "unknown") or "unknown",
+            "active_state": active_state,
+            "sub_state": sub_state,
+            "main_pid": main_pid,
+            "cgroup": svc_cg,
+            "cgroup_depth": cg_depth,
+            "is_host_netns": is_host_ns,
+            "live_netns": live_ns,
+            "has_dns_bind": has_dns_bind,
+            "dropin_present": dropin_present,
+        }
+
+    def _get_authorized_service_direct_cgroups(self):
+        l2_paths, l2_inos = set(), set()
+        l3_paths, l3_inos = set(), set()
+        for unit, policy in list(self.service_policies.items()):
+            if classify_service_unit(unit, resolve_systemd=False) != "controllable":
+                continue
+            if self.resolve_effective_route(policy) != "direct":
+                continue
+            rt = self._inspect_unit_runtime(unit)
+            if rt["active_state"] not in ("active", "activating", "deactivating", "reloading"):
+                continue
+            if rt["main_pid"] > 0 and not rt["is_host_netns"]:
+                continue
+            cg_rel = rt["cgroup"]
+            depth = rt["cgroup_depth"]
+            if not cg_rel or depth not in (2, 3):
+                continue
+            cg_fs = Path("/sys/fs/cgroup") / cg_rel
+            ino_s = None
+            if cg_fs.exists():
+                try:
+                    ino_s = str(cg_fs.stat().st_ino)
+                except OSError:
+                    ino_s = None
+            if depth == 2:
+                l2_paths.add(cg_rel)
+                if ino_s:
+                    l2_inos.add(ino_s)
+            else:
+                l3_paths.add(cg_rel)
+                if ino_s:
+                    l3_inos.add(ino_s)
+        return l2_paths, l2_inos, l3_paths, l3_inos
+
+    def _is_configured_service_cgroup(self, val_str: str) -> bool:
+        info = extract_system_service_from_cgroup(val_str)
+        if info is None:
+            return False
+        unit, _cg, _depth = info
+        return unit in self.service_policies
+
+    def _purge_stale_service_direct_cgroups(self, configured_only: bool = False):
+        l2_p, l2_i, l3_p, l3_i = self._get_authorized_service_direct_cgroups()
+        purged = []
+        for set_name, apaths, ainos in (
+            ("service_direct_cgroups", l2_p, l2_i),
+            ("service_direct_cgroups_l3", l3_p, l3_i),
+        ):
+            nft_res = run_cmd(["nft", "-j", "list", "set", "inet", "app_gate", set_name], check=False)
+            if nft_res.returncode != 0:
+                raise RuntimeError(f"Failed to inspect @{set_name}: {nft_res.stderr.strip()}")
+            data = json.loads(nft_res.stdout)
+            to_verify_absent = []
+            for item in data.get("nftables", []):
+                s = item.get("set")
+                if not s or s.get("name") != set_name:
+                    continue
+                for e in s.get("elem", []):
+                    val = e["elem"]["val"] if isinstance(e, dict) and "elem" in e else e
+                    val_str = str(val).lstrip("/")
+                    if val_str in apaths or val_str in ainos:
+                        continue
+                    if configured_only:
+                        if isinstance(val, str) and not self._is_configured_service_cgroup(val_str):
+                            continue
+                        if not isinstance(val, (str, int)):
+                            continue
+                    elem_expr = f"{{ {val} }}" if (isinstance(val, int) or val_str.isdigit()) else f'{{ "{val}" }}'
+                    del_res = run_cmd(
+                        ["nft", "delete", "element", "inet", "app_gate", set_name, elem_expr],
+                        check=False,
+                    )
+                    if del_res.returncode != 0:
+                        rem = self._get_nft_set_elems(set_name)
+                        if val_str not in rem:
+                            continue
+                        raise RuntimeError(
+                            f"Failed to evict stale @{set_name} entry '{val}': {del_res.stderr.strip()}"
+                        )
+                    purged.append(f"purged stale @{set_name} entry: {val}")
+                    to_verify_absent.append(val_str)
+            if to_verify_absent:
+                rem = self._get_nft_set_elems(set_name)
+                left = [v for v in to_verify_absent if v in rem]
+                if left:
+                    raise RuntimeError(f"Stale @{set_name} entries persisted: {left}")
+        return purged
+
+    def _reconcile_service_cgroups(self):
+        l2_p, l2_i, l3_p, l3_i = self._get_authorized_service_direct_cgroups()
+        changes = []
+        changes.extend(self._purge_stale_service_direct_cgroups(configured_only=False))
+        for set_name, apaths, ainos in (
+            ("service_direct_cgroups", l2_p, l2_i),
+            ("service_direct_cgroups_l3", l3_p, l3_i),
+        ):
+            cur_elems = self._get_nft_set_elems(set_name)
+            for cg_rel in sorted(apaths):
+                cg_fs = Path("/sys/fs/cgroup") / cg_rel
+                ino_s = None
+                if cg_fs.exists():
+                    try:
+                        ino_s = str(cg_fs.stat().st_ino)
+                    except OSError:
+                        pass
+                if cg_rel not in cur_elems and (ino_s is None or ino_s not in cur_elems):
+                    add_res = run_cmd(
+                        ["nft", "add", "element", "inet", "app_gate", set_name, f'{{ "{cg_rel}" }}'],
+                        check=False,
+                    )
+                    if add_res.returncode == 0:
+                        changes.append(f"added @{set_name} entry: {cg_rel}")
+        return changes
+
+    @staticmethod
+    def _write_file_if_changed(path: Path, text: str, mode: int = 0o644):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            try:
+                if path.read_text(encoding="utf-8") == text:
+                    os.chmod(path, mode)
+                    return
+            except OSError:
+                pass
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.chmod(tmp, mode)
+        tmp.replace(path)
+
+    @staticmethod
+    def _update_symlink_atomic(link_path: Path, target: str):
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if link_path.is_symlink():
+            try:
+                if os.readlink(link_path) == target:
+                    return
+            except OSError:
+                pass
+        tmp = link_path.with_name(f".{link_path.name}.{os.getpid()}.tmp")
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink(missing_ok=True)
+        os.symlink(target, tmp)
+        tmp.replace(link_path)
+
+    def _write_service_dns_dir(self, dir_path: Path, servers: list[str] | None):
+        dir_path.mkdir(parents=True, exist_ok=True)
+        os.chmod(dir_path, 0o755)
+        if servers:
+            resolv_body = "".join(f"nameserver {s}\n" for s in servers)
+            nss_body = "passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\nshadow: files systemd\nhosts: files dns\n"
+            orig_nss = Path("/etc/nsswitch.conf")
+            if orig_nss.exists():
+                nss_lines = []
+                replaced = False
+                for ln in orig_nss.read_text(errors="ignore").splitlines():
+                    if re.match(r"^\s*hosts\s*:", ln):
+                        nss_lines.append("hosts: files dns")
+                        replaced = True
+                    else:
+                        nss_lines.append(ln)
+                if not replaced:
+                    nss_lines.append("hosts: files dns")
+                nss_body = "\n".join(nss_lines) + "\n"
+        else:
+            resolv_body = "# No Internet\n"
+            nss_body = "hosts: files\n"
+        self._write_file_if_changed(dir_path / "resolv.conf", resolv_body, 0o644)
+        self._write_file_if_changed(dir_path / "nsswitch.conf", nss_body, 0o644)
+
+    def _sync_service_runtime_links(self):
+        SERVICE_DNS_BASE.mkdir(parents=True, exist_ok=True)
+        os.chmod(SERVICE_DNS_BASE, 0o755)
+        SERVICE_NETNS_BASE.mkdir(parents=True, exist_ok=True)
+        os.chmod(SERVICE_NETNS_BASE, 0o755)
+
+        direct_servers = [s.strip() for s in self.config.get("direct_dns", []) if s.strip()]
+        if direct_servers:
+            try:
+                direct_servers = self._check_direct_dns_reachability(direct_servers) or direct_servers
+            except Exception:
+                pass
+        self._write_service_dns_dir(SERVICE_DNS_BASE / "direct", direct_servers or ["1.1.1.1"])
+        self._write_service_dns_dir(SERVICE_DNS_BASE / "offline", None)
+        self._update_symlink_atomic(SERVICE_NETNS_BASE / "offline", "/run/netns/ns-offline")
+
+        for name, prof in self.profiles.items():
+            ns = self.current_profile_ns.get(name)
+            if ns:
+                self._update_symlink_atomic(SERVICE_NETNS_BASE / name, f"/run/netns/{ns}")
+            self._write_service_dns_dir(SERVICE_DNS_BASE / name, list(prof.get("dns", ["1.1.1.1"])))
+
+        # Fail closed to ns-offline for any policy referencing a deleted/missing profile
+        for policy in set(self.service_policies.values()):
+            if policy not in ("block", "direct", "global") and policy not in self.profiles:
+                self._update_symlink_atomic(SERVICE_NETNS_BASE / policy, "/run/netns/ns-offline")
+                self._write_service_dns_dir(SERVICE_DNS_BASE / policy, None)
+
+        eff_global = self.resolve_effective_route("global")
+        if eff_global == "direct":
+            self._update_symlink_atomic(SERVICE_NETNS_BASE / "global", "/proc/1/ns/net")
+            self._write_service_dns_dir(SERVICE_DNS_BASE / "global", direct_servers or ["1.1.1.1"])
+        elif eff_global in self.current_profile_ns:
+            self._update_symlink_atomic(
+                SERVICE_NETNS_BASE / "global", f"/run/netns/{self.current_profile_ns[eff_global]}"
+            )
+            self._write_service_dns_dir(
+                SERVICE_DNS_BASE / "global", list(self.profiles[eff_global].get("dns", ["1.1.1.1"]))
+            )
+        else:
+            self._update_symlink_atomic(SERVICE_NETNS_BASE / "global", "/run/netns/ns-offline")
+            self._write_service_dns_dir(SERVICE_DNS_BASE / "global", None)
 
     def _verify_emergency_lockdown_active(self) -> bool:
         res = run_cmd(["nft", "-n", "-j", "list", "table", "inet", "app_gate"], check=False)
@@ -1843,8 +2516,11 @@ class VPNDaemon:
         self._cleanup_unused_dns_gens()
         if self._cleanup_unused_vpn_netns():
             self._ensure_nft_endpoints()
+        self._sync_service_runtime_links()
+        issues.extend(self._reconcile_service_cgroups())
         # Sweep any legitimate vpnd-direct/dnsprobe unit entries that exited during reconcile
         issues.extend(self._purge_stale_direct_cgroups(managed_service_only=True))
+        issues.extend(self._purge_stale_service_direct_cgroups(configured_only=True))
         self.verify_firewall_integrity(check_sets=True)
         return issues
 
@@ -1925,6 +2601,7 @@ class VPNDaemon:
             self.inspect_resolv_target()
             self.reconstruct_active_units()
             self.config = self._load_config()
+            self.service_policies = self._load_service_policies()
             self.dns_probe_cache = (None, 0.0)
             self._ensure_offline_netns()
 
@@ -2336,6 +3013,18 @@ class VPNDaemon:
                 direct_elems = sorted(self._get_nft_direct_elems())
             except Exception:
                 direct_elems = []
+            try:
+                svc_direct_l2 = sorted(self._get_nft_set_elems("service_direct_cgroups"))
+            except Exception:
+                svc_direct_l2 = []
+            try:
+                svc_direct_l3 = sorted(self._get_nft_set_elems("service_direct_cgroups_l3"))
+            except Exception:
+                svc_direct_l3 = []
+            ebpf_ok = self._ebpf_active
+            ebpf_err = self._ebpf_error
+            svc_policies_cnt = len(self.service_policies)
+            svc_hist_cnt = len(self.service_history)
             all_netns = self._list_netns()
             cur_ns = dict(self.current_profile_ns)
             profs = dict(self.profiles)
@@ -2434,8 +3123,16 @@ class VPNDaemon:
                         "lo_udp_ports": sorted(exp_lo_udp),
                         "direct_cgroups_count": len(direct_elems),
                         "direct_cgroups": direct_elems,
+                        "service_direct_cgroups_count": len(svc_direct_l2),
+                        "service_direct_cgroups_l3_count": len(svc_direct_l3),
                     },
                     "last_tamper_event": last_tamper,
+                },
+                "services": {
+                    "ebpf_active": ebpf_ok,
+                    "ebpf_error": ebpf_err,
+                    "configured_policies_count": svc_policies_cnt,
+                    "discovered_history_count": svc_hist_cnt,
                 },
                 "dns": {
                     "resolv_mode": resolv_mode,
@@ -2831,6 +3528,458 @@ class VPNDaemon:
             "veth_count": net_info["veth_count"],
         }
 
+    def _refresh_cgroup_inode_cache(self) -> None:
+        cg_root = Path("/sys/fs/cgroup")
+        if not cg_root.is_dir():
+            return
+        cache = {}
+        try:
+            for top in cg_root.iterdir():
+                if not top.is_dir() or top.name == "user.slice":
+                    continue
+                try:
+                    st1 = top.stat()
+                    rel1 = top.name
+                    cache[st1.st_ino] = rel1
+                except OSError:
+                    continue
+                for sub in top.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    try:
+                        st2 = sub.stat()
+                        rel2 = f"{rel1}/{sub.name}"
+                        cache[st2.st_ino] = rel2
+                    except OSError:
+                        continue
+                    if sub.name.endswith(".slice"):
+                        try:
+                            for leaf in sub.iterdir():
+                                if not leaf.is_dir():
+                                    continue
+                                try:
+                                    st3 = leaf.stat()
+                                    cache[st3.st_ino] = f"{rel2}/{leaf.name}"
+                                except OSError:
+                                    continue
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        with self.lock:
+            self._cgroup_inode_cache = cache
+
+    def _resolve_cgroup_rel_for_event(self, ev) -> str | None:
+        for cid in (ev.cgroup_id, ev.ancestor_l3, ev.ancestor_l2):
+            if cid and cid in self._cgroup_inode_cache:
+                return self._cgroup_inode_cache[cid]
+        if ev.pid and ev.pid > 0:
+            try:
+                cg_txt = Path(f"/proc/{ev.pid}/cgroup").read_text(encoding="utf-8", errors="ignore")
+                for ln in cg_txt.splitlines():
+                    if ln.startswith("0::"):
+                        rel = ln[3:].strip().lstrip("/")
+                        if rel:
+                            return rel
+            except OSError:
+                pass
+        self._refresh_cgroup_inode_cache()
+        for cid in (ev.cgroup_id, ev.ancestor_l3, ev.ancestor_l2):
+            if cid and cid in self._cgroup_inode_cache:
+                return self._cgroup_inode_cache[cid]
+        return None
+
+    def _evaluate_unit_verdict(self, unit: str, svc_cg: str, depth: int, proto: int, dport: int) -> str:
+        if proto == socket.IPPROTO_UDP and dport in (67, 547):
+            return "allowed"
+        rt = self._inspect_unit_runtime(unit)
+        if not rt["is_host_netns"]:
+            return "blocked" if rt["live_netns"] == "ns-offline" else "allowed"
+        if depth == 2 or depth == 3:
+            set_name = "service_direct_cgroups" if depth == 2 else "service_direct_cgroups_l3"
+            try:
+                elems = self._get_nft_set_elems(set_name)
+                cg_fs = Path("/sys/fs/cgroup") / svc_cg
+                ino_s = str(cg_fs.stat().st_ino) if cg_fs.exists() else None
+                if svc_cg in elems or (ino_s is not None and ino_s in elems):
+                    return "allowed"
+            except Exception:
+                pass
+        return "blocked"
+
+    def record_service_attempt(
+        self,
+        unit: str,
+        *,
+        cgroup: str = "",
+        cgroup_depth: int = 2,
+        verdict: str = "blocked",
+        dst_ip: str = "",
+        dport: int = 0,
+        proto: int = 0,
+        comm: str = "",
+        ts: int | None = None,
+        count: int = 1,
+        resolve_systemd: bool = True,
+    ) -> str:
+        norm_unit = validate_service_unit_name(unit)
+        cls = classify_service_unit(norm_unit, resolve_systemd=resolve_systemd)
+        if cls == "vpnd_internal":
+            return cls
+        if cls == "external_separated":
+            with self.lock:
+                self.external_services_observed.add(norm_unit)
+            return cls
+
+        proto_name = {
+            socket.IPPROTO_TCP: "tcp",
+            socket.IPPROTO_UDP: "udp",
+            socket.IPPROTO_ICMP: "icmp",
+            58: "icmpv6",
+        }.get(int(proto), str(proto) if proto else "ip")
+        dest_str = f"[{dst_ip}]:{dport}" if (":" in dst_ip and dport) else (
+            f"{dst_ip}:{dport}" if (dst_ip and dport) else dst_ip
+        )
+        now_ts = int(time.time()) if ts is None else int(ts)
+        inc = max(1, int(count))
+
+        with self.lock:
+            entry = self.service_history.get(norm_unit)
+            is_new_unit = entry is None
+            if entry is None:
+                entry = {
+                    "unit": norm_unit,
+                    "category": cls,
+                    "first_seen": now_ts,
+                    "last_seen": now_ts,
+                    "allowed_attempts": 0,
+                    "blocked_attempts": 0,
+                    "last_dest": dest_str,
+                    "last_proto": proto_name,
+                    "last_verdict": verdict,
+                    "last_comm": comm,
+                    "cgroup": cgroup,
+                    "cgroup_depth": int(cgroup_depth),
+                }
+                self.service_history[norm_unit] = entry
+            entry["category"] = cls
+            entry["last_seen"] = max(int(entry.get("last_seen", 0)), now_ts)
+            if verdict == "allowed":
+                entry["allowed_attempts"] = int(entry.get("allowed_attempts", 0)) + inc
+            else:
+                entry["blocked_attempts"] = int(entry.get("blocked_attempts", 0)) + inc
+            if dest_str:
+                entry["last_dest"] = dest_str
+            entry["last_proto"] = proto_name
+            entry["last_verdict"] = verdict
+            if comm:
+                entry["last_comm"] = comm
+            if cgroup:
+                entry["cgroup"] = cgroup
+                entry["cgroup_depth"] = int(cgroup_depth)
+            self._service_history_dirty = True
+            if is_new_unit:
+                self._service_history_new = True
+        return cls
+
+    def _on_ebpf_event(self, ev) -> None:
+        cg_rel = self._resolve_cgroup_rel_for_event(ev)
+        if not cg_rel:
+            return
+        extracted = extract_system_service_from_cgroup(cg_rel)
+        if extracted is None:
+            return
+        unit, svc_cg, depth = extracted
+        verdict = self._evaluate_unit_verdict(unit, svc_cg, depth, ev.proto, ev.dport)
+        cls = self.record_service_attempt(
+            unit,
+            cgroup=svc_cg,
+            cgroup_depth=depth,
+            verdict=verdict,
+            dst_ip=ev.dst_ip,
+            dport=ev.dport,
+            proto=ev.proto,
+            comm=ev.comm,
+            count=1,
+            resolve_systemd=True,
+        )
+        if cls in ("controllable", "system_critical") and getattr(ev, "hook", 0) != 5:
+            with self.lock:
+                self._ebpf_ringbuf_counts[ev.cgroup_id] = self._ebpf_ringbuf_counts.get(ev.cgroup_id, 0) + 1
+
+    def _sync_ebpf_stats_deltas(self) -> None:
+        if self._ebpf_monitor is None or not self._ebpf_active:
+            return
+        self._ebpf_monitor.drain_once()
+        stats = self._ebpf_monitor.read_stats()
+        for cid, (attempts, egress, _ln, _ls) in stats.items():
+            prev_att, prev_egr = self._ebpf_last_counts.get(cid, (0, 0))
+            self._ebpf_last_counts[cid] = (attempts, egress)
+            d_att = max(0, attempts - prev_att)
+            with self.lock:
+                cur_rb = self._ebpf_ringbuf_counts.get(cid, 0)
+                prev_rb = self._ebpf_last_rb_synced.get(cid, 0)
+                self._ebpf_last_rb_synced[cid] = cur_rb
+            d_rb = max(0, cur_rb - prev_rb)
+            excess = max(0, d_att - d_rb)
+            if excess <= 0:
+                continue
+            cg_rel = self._cgroup_inode_cache.get(cid)
+            if not cg_rel:
+                self._refresh_cgroup_inode_cache()
+                cg_rel = self._cgroup_inode_cache.get(cid)
+            if not cg_rel:
+                continue
+            extracted = extract_system_service_from_cgroup(cg_rel)
+            if extracted is None:
+                continue
+            unit, svc_cg, depth = extracted
+            with self.lock:
+                if unit in self.service_history:
+                    verdict = self._evaluate_unit_verdict(unit, svc_cg, depth, 0, 0)
+                    key = "allowed_attempts" if verdict == "allowed" else "blocked_attempts"
+                    self.service_history[unit][key] = int(self.service_history[unit].get(key, 0)) + excess
+                    self.service_history[unit]["last_seen"] = int(time.time())
+                    self._service_history_dirty = True
+
+    def _start_service_ebpf_monitor(self) -> None:
+        self._refresh_cgroup_inode_cache()
+        try:
+            lib_dir = str(Path(__file__).resolve().parent)
+            if lib_dir not in sys.path:
+                sys.path.insert(0, lib_dir)
+            import vpnd_ebpf
+            mon = vpnd_ebpf.ServiceEBPFMonitor(on_event=self._on_ebpf_event)
+            if mon.start():
+                self._ebpf_monitor = mon
+                self._ebpf_active = True
+                self._ebpf_error = None
+            else:
+                self._ebpf_monitor = None
+                self._ebpf_active = False
+                self._ebpf_error = mon.error or "Failed to initialize eBPF cgroup monitor"
+        except Exception as exc:
+            self._ebpf_monitor = None
+            self._ebpf_active = False
+            self._ebpf_error = str(exc)
+
+    def _stop_service_ebpf_monitor(self) -> None:
+        if self._ebpf_monitor is not None:
+            try:
+                self._ebpf_monitor.drain_once()
+                self._sync_ebpf_stats_deltas()
+                self._ebpf_monitor.stop()
+            except Exception as exc:
+                print(f"[vpnd] Error stopping eBPF monitor: {exc}", flush=True)
+            self._ebpf_monitor = None
+        self._ebpf_active = False
+
+    def service_cgroup_inotify_watcher(self) -> None:
+        """Watch /sys/fs/cgroup/system.slice for service starts/stops to reconcile cgroups promptly."""
+        try:
+            import ctypes
+            import ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+            IN_CREATE = 0x00000100
+            IN_DELETE = 0x00000200
+            IN_CLOEXEC = 0x00080000
+            IN_NONBLOCK = 0x00000800
+            ifd = libc.inotify_init1(IN_CLOEXEC | IN_NONBLOCK)
+            if ifd < 0:
+                return
+            watch_dirs = ["/sys/fs/cgroup/system.slice"]
+            for p in Path("/sys/fs/cgroup/system.slice").glob("system-*.slice"):
+                if p.is_dir():
+                    watch_dirs.append(str(p))
+            for wd_path in watch_dirs:
+                if os.path.isdir(wd_path):
+                    libc.inotify_add_watch(ifd, wd_path.encode(), IN_CREATE | IN_DELETE)
+        except Exception:
+            return
+
+        poller = select.poll()
+        poller.register(ifd, select.POLLIN)
+        try:
+            while self.running:
+                evts = poller.poll(1000)
+                if not evts:
+                    continue
+                try:
+                    os.read(ifd, 4096)
+                except OSError:
+                    pass
+                self._refresh_cgroup_inode_cache()
+                with self.lock:
+                    if self.sets_initialized:
+                        try:
+                            self._reconcile_service_cgroups()
+                        except Exception:
+                            pass
+        finally:
+            try:
+                os.close(ifd)
+            except OSError:
+                pass
+
+    def get_services_snapshot(self) -> dict:
+        self._sync_ebpf_stats_deltas()
+        with self.lock:
+            policies = dict(self.service_policies)
+            history = {k: dict(v) for k, v in self.service_history.items()}
+            profs = dict(self.profiles)
+            cur_ns = dict(self.current_profile_ns)
+            eff_global = self.resolve_effective_route("global")
+            ebpf_ok = self._ebpf_active
+            ebpf_err = self._ebpf_error
+            ext_count = len(self.external_services_observed)
+
+        # Refresh policies from disk so Manager sees recent vpn-admin writes immediately
+        disk_err = None
+        disk_policies = {}
+        if SERVICES_FILE.exists():
+            try:
+                raw = json.loads(SERVICES_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        disk_policies[str(k)] = str(v)
+                else:
+                    disk_err = "services.json is not a JSON object"
+            except Exception as exc:
+                disk_err = redact_secrets(str(exc))
+        else:
+            disk_policies = policies
+
+        all_ctrl_units = sorted(
+            {
+                u for u, h in history.items()
+                if h.get("category", classify_service_unit(u, resolve_systemd=False)) == "controllable"
+            }
+            | set(disk_policies.keys())
+        )
+
+        controllable_items = []
+        for unit in all_ctrl_units:
+            if classify_service_unit(unit, resolve_systemd=False) != "controllable":
+                continue
+            hist = history.get(unit, {})
+            policy = disk_policies.get(unit, "block")
+            eff_target = self.resolve_effective_route(policy) if policy in ("global", "direct", "offline") else policy
+            profile_missing = eff_target not in ("block", "direct", "offline") and eff_target not in profs
+
+            rt = self._inspect_unit_runtime(unit)
+            is_running = rt["active_state"] in ("active", "activating", "reloading")
+            active_route = ""
+            if is_running:
+                if not rt["is_host_netns"]:
+                    ns_name = rt["live_netns"] or ""
+                    if ns_name == "ns-offline":
+                        active_route = "offline"
+                    else:
+                        matched_prof = None
+                        for p_name, meta in self.netns_meta.items():
+                            if p_name == ns_name:
+                                matched_prof = meta.get("profile")
+                                break
+                        if not matched_prof:
+                            m_ns = re.match(r"^ns-([a-zA-Z0-9_-]+)-g\d+$", ns_name)
+                            matched_prof = m_ns.group(1) if m_ns else ns_name
+                        active_route = matched_prof or ns_name
+                else:
+                    # Check whether host cgroup is in @service_direct_cgroups*
+                    in_direct = False
+                    if rt["cgroup"] and rt["cgroup_depth"] in (2, 3):
+                        sname = "service_direct_cgroups" if rt["cgroup_depth"] == 2 else "service_direct_cgroups_l3"
+                        try:
+                            elems = self._get_nft_set_elems(sname)
+                            cg_fs = Path("/sys/fs/cgroup") / rt["cgroup"]
+                            ino_s = str(cg_fs.stat().st_ino) if cg_fs.exists() else None
+                            in_direct = rt["cgroup"] in elems or (ino_s is not None and ino_s in elems)
+                        except Exception:
+                            in_direct = False
+                    active_route = "direct" if in_direct else "block"
+
+            needs_restart = False
+            if is_running:
+                if eff_target == "block":
+                    needs_restart = (not rt["is_host_netns"]) or rt["dropin_present"] or rt["has_dns_bind"]
+                elif eff_target == "direct":
+                    needs_restart = (not rt["is_host_netns"]) or (not rt["has_dns_bind"]) or (not rt["dropin_present"])
+                elif eff_target == "offline":
+                    needs_restart = (rt["live_netns"] != "ns-offline") or (not rt["dropin_present"])
+                else:
+                    expected_ns = "ns-offline" if profile_missing else cur_ns.get(eff_target)
+                    needs_restart = (rt["live_netns"] != expected_ns) or (not rt["dropin_present"])
+
+            source = "enrolled" if (unit in disk_policies and not hist) else (
+                "both" if (unit in disk_policies and hist) else "discovered"
+            )
+            controllable_items.append({
+                "unit": unit,
+                "policy": policy,
+                "effective_target": eff_target,
+                "active_state": rt["active_state"],
+                "sub_state": rt["sub_state"],
+                "active_route": active_route,
+                "active_netns": rt["live_netns"] or "",
+                "needs_restart": needs_restart,
+                "dropin_present": rt["dropin_present"],
+                "profile_missing": profile_missing,
+                "cgroup": rt["cgroup"] or hist.get("cgroup", ""),
+                "cgroup_depth": rt["cgroup_depth"] or int(hist.get("cgroup_depth", 2)),
+                "allowed_attempts": int(hist.get("allowed_attempts", 0)),
+                "blocked_attempts": int(hist.get("blocked_attempts", 0)),
+                "first_seen": int(hist.get("first_seen", 0)),
+                "last_seen": int(hist.get("last_seen", 0)),
+                "last_dest": str(hist.get("last_dest", "")),
+                "last_proto": str(hist.get("last_proto", "")),
+                "last_verdict": str(hist.get("last_verdict", "")),
+                "source": source,
+            })
+
+        # System Critical section: active core networking units + any observed protected services
+        sys_units_seen = {}
+        for u, h in history.items():
+            if h.get("category") == "system_critical" or classify_service_unit(u, resolve_systemd=False) == "system_critical":
+                sys_units_seen[u] = h
+        for core_u in CORE_SYSTEM_CRITICAL_UNITS:
+            rt_core = self._inspect_unit_runtime(core_u)
+            canon = rt_core["id"] or core_u
+            if rt_core["active_state"] in ("active", "activating", "reloading"):
+                if canon not in sys_units_seen and core_u not in sys_units_seen:
+                    sys_units_seen[canon] = {"unit": canon, "cgroup": rt_core["cgroup"]}
+
+        system_critical_items = []
+        for u in sorted(sys_units_seen.keys()):
+            h = sys_units_seen[u]
+            rt = self._inspect_unit_runtime(u)
+            system_critical_items.append({
+                "unit": u,
+                "label": SYSTEM_CRITICAL_LABEL,
+                "active_state": rt["active_state"],
+                "sub_state": rt["sub_state"],
+                "cgroup": rt["cgroup"] or str(h.get("cgroup", "")),
+                "allowed_attempts": int(h.get("allowed_attempts", 0)),
+                "blocked_attempts": int(h.get("blocked_attempts", 0)),
+                "last_seen": int(h.get("last_seen", 0)),
+                "last_dest": str(h.get("last_dest", "")),
+                "last_proto": str(h.get("last_proto", "")),
+                "last_verdict": str(h.get("last_verdict", "")),
+            })
+
+        return {
+            "ok": True,
+            "ebpf_active": ebpf_ok,
+            "ebpf_error": ebpf_err,
+            "system_critical_label": SYSTEM_CRITICAL_LABEL,
+            "effective_global": eff_global,
+            "services": controllable_items,
+            "system_critical": system_critical_items,
+            "external_observed_count": ext_count,
+            "services_path": str(SERVICES_FILE),
+            "history_path": str(SERVICE_HISTORY_FILE),
+            "services_error": disk_err,
+        }
+
     def handle_request(self, uid: int, req: dict):
         act = req.get("action")
         if act == "get_profiles":
@@ -2841,6 +3990,8 @@ class VPNDaemon:
             return self.get_diagnostics_snapshot(log_lines=req.get("log_lines", 50))
         if act == "get_external":
             return self.get_external_snapshot()
+        if act == "get_services":
+            return self.get_services_snapshot()
 
         with self.lock:
             if act == "status":
@@ -2870,6 +4021,9 @@ class VPNDaemon:
             if act == "set_global_enabled":
                 self.state["global_enabled"] = bool(req["value"])
                 self._save_state()
+                if self.sets_initialized:
+                    self._sync_service_runtime_links()
+                    self._reconcile_service_cgroups()
                 return {"ok": True, "state": self.state}
             if act == "set_global_route":
                 r = req["route"]
@@ -2877,6 +4031,9 @@ class VPNDaemon:
                     return {"ok": False, "error": f"Invalid global route: {r}"}
                 self.state["global_route"] = r
                 self._save_state()
+                if self.sets_initialized:
+                    self._sync_service_runtime_links()
+                    self._reconcile_service_cgroups()
                 return {"ok": True, "state": self.state}
             if act == "set_follow_global":
                 v = bool(req["value"])
@@ -2959,10 +4116,17 @@ class VPNDaemon:
                         try:
                             self.verify_firewall_integrity()
                         except Exception as fw_err:
-                            # If only exited vpnd-direct/dnsprobe unit handles remain in @direct_cgroups,
+                            err_s = str(fw_err)
+                            # If only exited vpnd-direct/dnsprobe or configured direct-service handles remain,
                             # sweep those first before escalating to a full ruleset restore.
-                            if "Unauthorized @direct_cgroups entry detected:" in str(fw_err):
+                            swept = False
+                            if "Unauthorized @direct_cgroups entry detected:" in err_s:
                                 self._purge_stale_direct_cgroups(managed_service_only=True)
+                                swept = True
+                            if "Unauthorized @service_direct_cgroups" in err_s:
+                                self._purge_stale_service_direct_cgroups(configured_only=True)
+                                swept = True
+                            if swept:
                                 self.verify_firewall_integrity()
                             else:
                                 raise
@@ -2997,11 +4161,27 @@ class VPNDaemon:
                                     missing_since.pop(u, None)
                     else:
                         missing_since.clear()
+                    if self._ebpf_active and tick % 2 == 0:
+                        self._sync_ebpf_stats_deltas()
+                    if self._service_history_dirty and (
+                        self._service_history_new or (time.monotonic() - self._last_history_flush >= 6.0)
+                    ):
+                        self._save_service_history()
                     sd_notify("WATCHDOG=1")
                 except Exception as e:
                     print(f"[vpnd] Critical firewall/runtime integrity failure: {e}", flush=True)
             tick += 1
             time.sleep(3)
+
+    def request_shutdown(self, _signum=None, _frame=None) -> None:
+        """Async-signal-safe shutdown wakeup so serve() flushes state/history cleanly."""
+        self.running = False
+        wfd = self._stop_w
+        if wfd is not None:
+            try:
+                os.write(wfd, b"q")
+            except OSError:
+                pass
 
     def serve(self):
         self.systemd_version = check_systemd_version()
@@ -3032,16 +4212,75 @@ class VPNDaemon:
         os.chown(SOCK_PATH, 0, gid)
         os.chmod(SOCK_PATH, 0o660)
         srv.listen(32)
+        srv.setblocking(False)
 
+        self._stop_r, self._stop_w = os.pipe()
+        for pfd in (self._stop_r, self._stop_w):
+            os.set_blocking(pfd, False)
+            os.set_inheritable(pfd, False)
+
+        prev_handlers = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, self.request_shutdown)
+
+        self._start_service_ebpf_monitor()
         threading.Thread(target=self.netlink_watcher, daemon=True).start()
         threading.Thread(target=self.watchdog_loop, daemon=True).start()
+        threading.Thread(target=self.service_cgroup_inotify_watcher, daemon=True).start()
         sd_notify("READY=1")
+
+        poller = select.poll()
+        poller.register(srv.fileno(), select.POLLIN)
+        poller.register(self._stop_r, select.POLLIN)
 
         try:
             while self.running:
-                conn, _ = srv.accept()
-                threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+                try:
+                    ready = poller.poll(1000)
+                except InterruptedError:
+                    continue
+                if any(fd == self._stop_r for fd, _ in ready) or not self.running:
+                    break
+                if any(fd == srv.fileno() for fd, _ in ready):
+                    while self.running:
+                        try:
+                            conn, _ = srv.accept()
+                        except BlockingIOError:
+                            break
+                        conn.setblocking(True)
+                        threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
         finally:
+            sd_notify("STOPPING=1")
+            if threading.current_thread() is threading.main_thread():
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except Exception:
+                        pass
+            try:
+                poller.unregister(srv.fileno())
+            except Exception:
+                pass
+            try:
+                poller.unregister(self._stop_r)
+            except Exception:
+                pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            for p_attr in ("_stop_r", "_stop_w"):
+                pfd = getattr(self, p_attr, None)
+                setattr(self, p_attr, None)
+                if pfd is not None:
+                    try:
+                        os.close(pfd)
+                    except OSError:
+                        pass
+            self._stop_service_ebpf_monitor()
+            self._save_service_history(force=True)
             self._stop_dbus_proxies()
 
     def _handle_conn(self, conn):

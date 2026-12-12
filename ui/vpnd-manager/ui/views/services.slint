@@ -1,20 +1,383 @@
 import { Theme } from "../theme.slint";
 import {
+    RouteOptionItem,
+    ServiceEntryItem,
+    SystemCriticalServiceItem,
+} from "../types.slint";
+import {
     AlertBanner,
     GlassCard,
-    KeyValueRow,
+    GlassInput,
+    MacButton,
+    MacSwitch,
+    SectionHeader,
     StatusPill,
 } from "../components.slint";
 
 export component ServicesView inherits VerticalLayout {
+    in property <bool> daemon-online: false;
+    in property <bool> ebpf-active: false;
+    in property <string> ebpf-error: "";
+    in property <string> system-critical-label: "System Critical · Uses network outside vpnd";
+    in property <string> effective-global: "direct";
+    in property <int> external-observed-count: 0;
+    in property <string> services-error: "";
+    in property <bool> admin-busy: false;
+    in property <string> services-status-text: "";
+    in property <bool> services-status-ok: true;
+
+    in-out property <string> search-query: "";
+    in-out property <int> filter-mode: 0; // 0=All, 1=Configured, 2=Observed, 3=Blocked, 4=Needs Restart
+    in-out property <string> manual-unit-name: "";
+    in-out property <bool> auto-restart-on-change: true;
+
+    in property <[ServiceEntryItem]> services: [];
+    in property <[SystemCriticalServiceItem]> system-critical: [];
+    in property <[RouteOptionItem]> service-route-options: []; // block, direct, global, <profiles>
+    in property <int> total-services-count: 0;
+    in property <int> needs-restart-count: 0;
+
+    callback set-service-policy(string, string, bool); // (unit, policy, restart)
+    callback remove-service-policy(string, bool);       // (unit, restart)
+    callback restart-service(string);
+    callback search-changed(string);
+    callback filter-changed(int);
+    callback open-external-tab();
+
     spacing: 14px;
 
-    AlertBanner {
-        severity: "info";
-        title: "Background Services Routing — Planned for Phase 5";
-        body: "Dynamic outbound-attempt discovery and per-service routing are scheduled for Phase 5 after Phase 4 completes the Rust tray and route picker migration.";
+    if root.services-error != "" : AlertBanner {
+        severity: "err";
+        title: "Service Discovery Unavailable";
+        body: root.services-error;
     }
 
+    if !root.ebpf-active && root.ebpf-error != "" : AlertBanner {
+        severity: "warn";
+        title: "Cgroup eBPF Monitor Inactive";
+        body: root.ebpf-error + " (Configured service policies and persisted outbound history remain active.)";
+    }
+
+    if root.needs-restart-count > 0 : AlertBanner {
+        severity: "warn";
+        title: root.needs-restart-count + " service(s) require a restart to switch namespaces";
+        body: "Active service processes remain in their launch network namespace until restarted. Use Restart Service below or enable auto-restart.";
+    }
+
+    if root.external-observed-count > 0 : AlertBanner {
+        severity: "info";
+        title: root.external-observed-count + " external/container service(s) observed outside vpnd";
+        body: "Docker, Podman, Tailscale, NetBird, and host VPN services remain separated from vpnd routing.";
+        action-label: "View External / Separated";
+        action-clicked => { root.open-external-tab(); }
+    }
+
+    // Header & Telemetry Summary
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                alignment: space-between;
+                spacing: 8px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Background Services Routing";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 0.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Dynamically discovers systemd services attempting outbound connections (allowed or blocked). Unconfigured services are default-deny; Global currently resolves to '" + root.effective-global + "'.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                StatusPill {
+                    text: !root.daemon-online
+                        ? "Daemon Offline"
+                        : (root.ebpf-active ? "eBPF Discovery Active" : "eBPF Monitor Fallback");
+                    dot-color: !root.daemon-online
+                        ? Theme.status-err
+                        : (root.ebpf-active ? Theme.status-ok : Theme.status-warn);
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 16px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    MacSwitch {
+                        checked: root.auto-restart-on-change;
+                        enabled: root.daemon-online && !root.admin-busy;
+                        toggled(val) => { root.auto-restart-on-change = val; }
+                    }
+                    Text {
+                        text: "Restart unit automatically when changing policy";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.services-status-text != "" : Text {
+                text: root.services-status-text;
+                color: root.services-status-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Manual Service Enrollment
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            SectionHeader { text: "ENROLL SYSTEMD SERVICE MANUALLY"; }
+
+            Text {
+                text: "Pre-configure a controllable systemd unit (e.g. reflector.service or syncthing@user.service). System-critical and external/container units are rejected.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 1.5px;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 270px;
+                    text <=> root.manual-unit-name;
+                    placeholder: "e.g. reflector.service, caddy";
+                    monospace: true;
+                    enabled: !root.admin-busy;
+                }
+
+                for opt in root.service-route-options : MacButton {
+                    label: "Enroll → " + opt.label;
+                    compact: true;
+                    enabled: root.daemon-online && !root.admin-busy && root.manual-unit-name != "";
+                    clicked => {
+                        root.set-service-policy(root.manual-unit-name, opt.key, root.auto-restart-on-change);
+                        root.manual-unit-name = "";
+                    }
+                }
+            }
+        }
+    }
+
+    // Discovered & Configured Controllable Services
+    GlassCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Controllable Services (" + root.services.length + " shown / " + root.total-services-count + " discovered or configured)";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+
+                MacButton {
+                    label: "All";
+                    compact: true;
+                    active-pill: root.filter-mode == 0;
+                    clicked => { root.filter-changed(0); }
+                }
+                MacButton {
+                    label: "Configured";
+                    compact: true;
+                    active-pill: root.filter-mode == 1;
+                    clicked => { root.filter-changed(1); }
+                }
+                MacButton {
+                    label: "Observed";
+                    compact: true;
+                    active-pill: root.filter-mode == 2;
+                    clicked => { root.filter-changed(2); }
+                }
+                MacButton {
+                    label: "Blocked";
+                    compact: true;
+                    active-pill: root.filter-mode == 3;
+                    clicked => { root.filter-changed(3); }
+                }
+                MacButton {
+                    label: "Needs Restart";
+                    compact: true;
+                    active-pill: root.filter-mode == 4;
+                    clicked => { root.filter-changed(4); }
+                }
+            }
+
+            GlassInput {
+                text <=> root.search-query;
+                placeholder: "Filter services by unit name, policy, target, or last destination…";
+                edited(txt) => { root.search-changed(txt); }
+            }
+
+            if root.services.length == 0 : Text {
+                text: root.total-services-count == 0
+                    ? "No background services have attempted outbound connections yet. Services appear here automatically once detected or manually enrolled."
+                    : "No services match your current filter.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for svc in root.services : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: (svc.needs-restart || svc.profile-missing)
+                    ? Theme.status-warn.with-alpha(0.6)
+                    : Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: svc.unit;
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size;
+                                font-weight: 600;
+                                font-family: "monospace";
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Unit: " + svc.active-state
+                                    + "  ·  Active Route: " + svc.active-route
+                                    + (svc.dropin-present ? "  ·  90-vpnd-route.conf" : "  ·  Default-Deny");
+                                color: Theme.text-muted;
+                                font-size: Theme.base-font-size - 1.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            StatusPill {
+                                text: svc.policy == "global"
+                                    ? ("Policy: global → " + svc.effective-target)
+                                    : ("Policy: " + svc.policy);
+                                dot-color: svc.effective-target == "block"
+                                    ? Theme.status-err
+                                    : (svc.effective-target == "direct" ? Theme.accent : Theme.status-ok);
+                            }
+                            if svc.needs-restart : StatusPill {
+                                text: "Needs Restart";
+                                dot-color: Theme.status-warn;
+                            }
+                            if svc.profile-missing : StatusPill {
+                                text: "Profile Missing (Blocked)";
+                                dot-color: Theme.status-err;
+                            }
+                            if svc.allowed-attempts > 0 : StatusPill {
+                                text: "Allowed: " + svc.allowed-attempts;
+                                dot-color: Theme.status-ok;
+                            }
+                            if svc.blocked-attempts > 0 : StatusPill {
+                                text: "Blocked: " + svc.blocked-attempts;
+                                dot-color: Theme.status-err;
+                            }
+                        }
+                    }
+
+                    if svc.last-dest != "" || svc.last-seen-text != "" : Text {
+                        text: "Last Outbound (" + svc.source + "): "
+                            + (svc.last-verdict != "" ? svc.last-verdict : "unknown")
+                            + (svc.last-proto != "" ? (" · " + svc.last-proto) : "")
+                            + (svc.last-dest != "" ? (" " + svc.last-dest) : "")
+                            + (svc.last-seen-text != "" ? (" · " + svc.last-seen-text) : "");
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1.5px;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                    }
+
+                    if svc.needs-restart : Text {
+                        text: "Needs Restart: active processes remain on '" + svc.active-route + "' until restarted to move to '" + svc.effective-target + "'.";
+                        color: Theme.status-warn;
+                        font-size: Theme.base-font-size - 1.5px;
+                        wrap: word-wrap;
+                    }
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        spacing: 6px;
+                        alignment: start;
+
+                        for opt in root.service-route-options : MacButton {
+                            label: opt.label;
+                            compact: true;
+                            active-pill: svc.policy == opt.key;
+                            enabled: root.daemon-online && !root.admin-busy;
+                            clicked => {
+                                root.set-service-policy(svc.unit, opt.key, root.auto-restart-on-change);
+                            }
+                        }
+
+                        if svc.active-state == "active" || svc.needs-restart : MacButton {
+                            label: "Restart Service";
+                            compact: true;
+                            primary: svc.needs-restart;
+                            enabled: root.daemon-online && !root.admin-busy;
+                            clicked => { root.restart-service(svc.unit); }
+                        }
+
+                        if svc.policy != "block" || svc.dropin-present : MacButton {
+                            label: "Reset to Default";
+                            compact: true;
+                            danger: true;
+                            enabled: root.daemon-online && !root.admin-busy;
+                            clicked => {
+                                root.remove-service-policy(svc.unit, root.auto-restart-on-change);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Read-Only System Critical Services
     GlassCard {
         VerticalLayout {
             padding: 16px;
@@ -27,28 +390,93 @@ export component ServicesView inherits VerticalLayout {
                 spacing: 8px;
 
                 Text {
-                    text: "Phase 5 Architecture Preview";
+                    text: "Protected Host & Core Networking Services";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
                 }
+
                 StatusPill {
-                    text: "Coming in Phase 5";
-                    dot-color: Theme.accent;
+                    text: root.system-critical-label;
+                    dot-color: Theme.status-ok;
                 }
             }
 
-            KeyValueRow {
-                label: "Discovery Model";
-                value: "Dynamic persistent history of systemd cgroups attempting outbound connections (allowed or blocked via cgroup/eBPF tracking) — never pre-listed.";
+            Text {
+                text: "Read-only: NetworkManager, systemd-resolved, D-Bus, and vpnd are excluded from service routing so host connectivity cannot be disrupted.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
             }
-            KeyValueRow {
-                label: "Controllable Policies";
-                value: "Block · Direct Internet · Follow Global · Specific WireGuard Profile";
+
+            if root.system-critical.length == 0 : Text {
+                text: root.daemon-online
+                    ? "No outbound attempts recorded for system-critical services yet."
+                    : "Daemon is offline; system-critical service telemetry unavailable.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
             }
-            KeyValueRow {
-                label: "Protected Services";
-                value: "NetworkManager, systemd-resolved, dbus, and vpnd will appear in a dedicated read-only section labeled 'System Critical · Uses network outside vpnd'.";
+
+            for crit in root.system-critical : Rectangle {
+                border-radius: 8px;
+                background: Theme.window-bg.with-alpha(0.55);
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: crit.unit;
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                            font-family: "monospace";
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 6px;
+
+                            StatusPill {
+                                text: crit.label;
+                                dot-color: Theme.status-ok;
+                            }
+                            StatusPill {
+                                text: crit.active-state;
+                                dot-color: crit.active-state == "active" ? Theme.status-ok : Theme.text-muted;
+                            }
+                            if crit.allowed-attempts > 0 : StatusPill {
+                                text: "Allowed: " + crit.allowed-attempts;
+                                dot-color: Theme.status-ok;
+                            }
+                            if crit.blocked-attempts > 0 : StatusPill {
+                                text: "Blocked: " + crit.blocked-attempts;
+                                dot-color: Theme.status-err;
+                            }
+                        }
+                    }
+
+                    if crit.last-dest != "" || crit.last-seen-text != "" : Text {
+                        text: "Last Outbound: "
+                            + (crit.last-proto != "" ? (crit.last-proto + " ") : "")
+                            + crit.last-dest
+                            + (crit.last-seen-text != "" ? (" · " + crit.last-seen-text) : "");
+                        color: Theme.text-muted;
+                        font-size: Theme.base-font-size - 1.5px;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
     }

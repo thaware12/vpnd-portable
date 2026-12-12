@@ -375,6 +375,17 @@ def cmd_remove_profile(args) -> int:
                     )
         except Exception:
             pass
+    if vpnd.SERVICES_FILE.is_file():
+        try:
+            svc_data = json.loads(vpnd.SERVICES_FILE.read_text(encoding="utf-8"))
+            if isinstance(svc_data, dict):
+                srefs = sorted(u for u, pol in svc_data.items() if pol == name)
+                if srefs:
+                    warnings.append(
+                        f"Service policy still references removed profile '{name}' for: {', '.join(srefs)} (failing closed to ns-offline)"
+                    )
+        except Exception:
+            pass
 
     return _emit({
         "ok": True,
@@ -476,6 +487,374 @@ def cmd_resync_desktop(_args) -> int:
     })
 
 
+def _service_dropin_path(unit: str) -> Path:
+    vpnd.validate_service_unit_name(unit)
+    d = vpnd.SYSTEMD_SYSTEM_DIR / f"{unit}.d"
+    p = d / vpnd.SERVICE_DROPIN_NAME
+    if d.parent != vpnd.SYSTEMD_SYSTEM_DIR:
+        raise ValueError("Invalid systemd drop-in target directory")
+    return p
+
+
+def _detect_service_cgroup_depth(unit: str) -> int:
+    res = subprocess.run(
+        ["systemctl", "show", "-p", "ControlGroup", "-p", "Slice", unit],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=3.0,
+    )
+    props = {}
+    if res.returncode == 0:
+        for ln in res.stdout.splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                props[k] = v.strip()
+    cg = props.get("ControlGroup", "").lstrip("/")
+    if cg:
+        info = vpnd.extract_system_service_from_cgroup(cg)
+        if info is not None:
+            return info[2]
+    sl = props.get("Slice", "")
+    if sl and sl != "system.slice" and sl.startswith("system-") and sl.endswith(".slice"):
+        return 3
+    if "@" in unit:
+        return 3
+    return 2
+
+
+def _read_existing_services_map() -> dict:
+    if not vpnd.SERVICES_FILE.exists():
+        return {}
+    if vpnd.SERVICES_FILE.is_symlink():
+        raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
+    raw = json.loads(vpnd.SERVICES_FILE.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Existing /etc/vpnd/services.json is not a JSON object")
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _apply_service_dropin(unit: str, policy: str) -> tuple[bool, Path, bytes | None]:
+    p = _service_dropin_path(unit)
+    if p.parent.is_symlink() or p.is_symlink():
+        raise ValueError(f"Refusing symlink drop-in path: {p}")
+    prior = p.read_bytes() if p.exists() else None
+    depth = _detect_service_cgroup_depth(unit) if policy == "direct" else 2
+    rendered = vpnd.render_service_dropin(unit, policy, cgroup_depth=depth)
+    if rendered is None:
+        if p.exists():
+            p.unlink()
+            _fsync_dir(p.parent)
+            try:
+                p.parent.rmdir()
+            except OSError:
+                pass
+            return True, p, prior
+        return False, p, prior
+    _atomic_write_bytes(p, rendered.encode("utf-8"), 0o644, dir_mode=0o755)
+    return True, p, prior
+
+
+def _restore_service_dropin(p: Path, prior_bytes: bytes | None) -> None:
+    if prior_bytes is None:
+        p.unlink(missing_ok=True)
+        try:
+            p.parent.rmdir()
+        except OSError:
+            pass
+    else:
+        _atomic_write_bytes(p, prior_bytes, 0o644, dir_mode=0o755)
+
+
+def _systemd_daemon_reload() -> None:
+    res = subprocess.run(
+        ["systemctl", "daemon-reload"],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15.0,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"systemctl daemon-reload failed: {(res.stderr or res.stdout).strip()}")
+
+
+def _unit_is_active(unit: str) -> bool:
+    res = subprocess.run(
+        ["systemctl", "is-active", "--quiet", unit],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=3.0,
+    )
+    return res.returncode == 0
+
+
+def _ensure_controllable_unit(unit_raw: str) -> str:
+    unit = vpnd.validate_service_unit_name(unit_raw)
+    cls = vpnd.classify_service_unit(unit, resolve_systemd=True)
+    if cls == "system_critical":
+        raise ValueError(f"Service '{unit}' is {vpnd.SYSTEM_CRITICAL_LABEL} and cannot be modified")
+    if cls == "external_separated":
+        raise ValueError(f"Service '{unit}' is {vpnd.SEPARATED_LABEL}; manage outside vpnd")
+    if cls != "controllable":
+        raise ValueError(f"Service '{unit}' is managed internally by vpnd")
+    return unit
+
+
+def _assert_unit_installed_if_needed(unit: str, policy: str) -> None:
+    if policy == "block":
+        return
+    res = subprocess.run(
+        ["systemctl", "show", "-p", "LoadState", "--value", unit],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=3.0,
+    )
+    load_state = res.stdout.strip() if res.returncode == 0 else ""
+    if load_state in ("not-found", "error", ""):
+        raise ValueError(f"Systemd service '{unit}' was not found on this host (LoadState={load_state or 'unknown'})")
+
+
+def _allowed_profiles_for_mutation(existing_map: dict, exclude_unit: str | None = None) -> set[str]:
+    avail = set(_existing_profile_names())
+    for k, v in existing_map.items():
+        if k != exclude_unit and isinstance(v, str) and v not in ("block", "direct", "global"):
+            try:
+                avail.add(vpnd.validate_profile_name(v))
+            except ValueError:
+                pass
+    return avail
+
+
+def cmd_set_service_policy(args) -> int:
+    _require_root("set-service-policy")
+    unit = _ensure_controllable_unit(args.unit)
+    policy = str(args.policy).strip()
+    _assert_unit_installed_if_needed(unit, policy)
+
+    with admin_lock():
+        if vpnd.SERVICES_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
+        existing_map = _read_existing_services_map()
+        prior_bytes = vpnd.SERVICES_FILE.read_bytes() if vpnd.SERVICES_FILE.exists() else None
+        vpnd.validate_services_payload({unit: policy}, _existing_profile_names(), resolve_systemd=True)
+        next_map = dict(existing_map)
+        next_map[unit] = policy
+        validated = vpnd.validate_services_payload(
+            next_map,
+            _allowed_profiles_for_mutation(existing_map, exclude_unit=unit),
+            resolve_systemd=True,
+        )
+        serialized = (json.dumps(validated, indent=2) + "\n").encode("utf-8")
+
+        changed_dropin, dropin_path, prior_dropin = _apply_service_dropin(unit, policy)
+        try:
+            _atomic_write_bytes(vpnd.SERVICES_FILE, serialized, 0o644, dir_mode=0o755)
+            if changed_dropin:
+                _systemd_daemon_reload()
+            daemon_active, reloaded = False, False
+            if not args.no_reload:
+                daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
+                if daemon_active and not reloaded:
+                    raise RuntimeError(f"Service policy saved but daemon reload failed (rolled back): {reload_err}")
+        except Exception:
+            if prior_bytes is not None:
+                _atomic_write_bytes(vpnd.SERVICES_FILE, prior_bytes, 0o644, dir_mode=0o755)
+            else:
+                vpnd.SERVICES_FILE.unlink(missing_ok=True)
+                _fsync_dir(vpnd.SERVICES_FILE.parent)
+            if changed_dropin:
+                _restore_service_dropin(dropin_path, prior_dropin)
+                try:
+                    _systemd_daemon_reload()
+                except Exception:
+                    pass
+            raise
+
+        restarted = False
+        if args.restart and _unit_is_active(unit):
+            r_res = subprocess.run(
+                ["systemctl", "restart", unit],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=30.0,
+            )
+            if r_res.returncode != 0:
+                raise RuntimeError(
+                    f"Policy saved but failed to restart {unit}: {(r_res.stderr or r_res.stdout).strip()}"
+                )
+            restarted = True
+            if not args.no_reload:
+                _try_reload_daemon()
+
+    return _emit({
+        "ok": True,
+        "action": "set-service-policy",
+        "unit": unit,
+        "policy": policy,
+        "services": validated,
+        "dropin_path": str(dropin_path) if policy != "block" else None,
+        "restarted": restarted,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_remove_service_policy(args) -> int:
+    _require_root("remove-service-policy")
+    unit = _ensure_controllable_unit(args.unit)
+
+    with admin_lock():
+        if vpnd.SERVICES_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
+        existing_map = _read_existing_services_map()
+        prior_bytes = vpnd.SERVICES_FILE.read_bytes() if vpnd.SERVICES_FILE.exists() else None
+        next_map = dict(existing_map)
+        next_map.pop(unit, None)
+        validated = vpnd.validate_services_payload(
+            next_map,
+            _allowed_profiles_for_mutation(existing_map, exclude_unit=unit),
+            resolve_systemd=True,
+        )
+        serialized = (json.dumps(validated, indent=2) + "\n").encode("utf-8")
+
+        changed_dropin, dropin_path, prior_dropin = _apply_service_dropin(unit, "block")
+        try:
+            _atomic_write_bytes(vpnd.SERVICES_FILE, serialized, 0o644, dir_mode=0o755)
+            if changed_dropin:
+                _systemd_daemon_reload()
+            daemon_active, reloaded = False, False
+            if not args.no_reload:
+                daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
+                if daemon_active and not reloaded:
+                    raise RuntimeError(f"Service policy removed but daemon reload failed (rolled back): {reload_err}")
+        except Exception:
+            if prior_bytes is not None:
+                _atomic_write_bytes(vpnd.SERVICES_FILE, prior_bytes, 0o644, dir_mode=0o755)
+            else:
+                vpnd.SERVICES_FILE.unlink(missing_ok=True)
+                _fsync_dir(vpnd.SERVICES_FILE.parent)
+            if changed_dropin:
+                _restore_service_dropin(dropin_path, prior_dropin)
+                try:
+                    _systemd_daemon_reload()
+                except Exception:
+                    pass
+            raise
+
+        restarted = False
+        if args.restart and _unit_is_active(unit):
+            r_res = subprocess.run(
+                ["systemctl", "restart", unit],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=30.0,
+            )
+            if r_res.returncode != 0:
+                raise RuntimeError(
+                    f"Policy removed but failed to restart {unit}: {(r_res.stderr or r_res.stdout).strip()}"
+                )
+            restarted = True
+            if not args.no_reload:
+                _try_reload_daemon()
+
+    return _emit({
+        "ok": True,
+        "action": "remove-service-policy",
+        "unit": unit,
+        "removed": True,
+        "services": validated,
+        "restarted": restarted,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_write_services(args) -> int:
+    _require_root("write-services")
+    text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
+    try:
+        raw_obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON services payload: {exc}") from exc
+
+    with admin_lock():
+        if vpnd.SERVICES_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
+        existing_map = _read_existing_services_map()
+        prior_bytes = vpnd.SERVICES_FILE.read_bytes() if vpnd.SERVICES_FILE.exists() else None
+        validated = vpnd.validate_services_payload(raw_obj, _existing_profile_names(), resolve_systemd=True)
+        for unit, policy in validated.items():
+            _assert_unit_installed_if_needed(unit, policy)
+        serialized = (json.dumps(validated, indent=2) + "\n").encode("utf-8")
+
+        changed_dropins: list[tuple[Path, bytes | None]] = []
+        try:
+            for unit, policy in validated.items():
+                ch, dp, pr = _apply_service_dropin(unit, policy)
+                if ch:
+                    changed_dropins.append((dp, pr))
+            for removed_u in sorted(set(existing_map.keys()) - set(validated.keys())):
+                ch, dp, pr = _apply_service_dropin(removed_u, "block")
+                if ch:
+                    changed_dropins.append((dp, pr))
+            _atomic_write_bytes(vpnd.SERVICES_FILE, serialized, 0o644, dir_mode=0o755)
+            if changed_dropins:
+                _systemd_daemon_reload()
+            daemon_active, reloaded = False, False
+            if not args.no_reload:
+                daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
+                if daemon_active and not reloaded:
+                    raise RuntimeError(f"Services saved but daemon reload failed (rolled back): {reload_err}")
+        except Exception:
+            if prior_bytes is not None:
+                _atomic_write_bytes(vpnd.SERVICES_FILE, prior_bytes, 0o644, dir_mode=0o755)
+            else:
+                vpnd.SERVICES_FILE.unlink(missing_ok=True)
+                _fsync_dir(vpnd.SERVICES_FILE.parent)
+            if changed_dropins:
+                for dp, pr in reversed(changed_dropins):
+                    _restore_service_dropin(dp, pr)
+                try:
+                    _systemd_daemon_reload()
+                except Exception:
+                    pass
+            raise
+
+    return _emit({
+        "ok": True,
+        "action": "write-services",
+        "services": validated,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_restart_service(args) -> int:
+    _require_root("restart-service")
+    unit = _ensure_controllable_unit(args.unit)
+    with admin_lock():
+        res = subprocess.run(
+            ["systemctl", "restart", unit],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30.0,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to restart {unit}: {(res.stderr or res.stdout).strip()}")
+        _try_reload_daemon()
+    return _emit({
+        "ok": True,
+        "action": "restart-service",
+        "unit": unit,
+        "restarted": True,
+    })
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vpn-admin",
@@ -511,6 +890,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--no-sync", action="store_true", help="Skip vpn-sync-all-users after writing")
 
     sub.add_parser("resync-desktop", help="Run vpn-sync-all-users to update wrapped desktop launchers")
+
+    p_svc = sub.add_parser("set-service-policy", help="Set persistent routing policy and systemd drop-in for a service")
+    p_svc.add_argument("--unit", required=True, help="Target systemd .service unit name")
+    p_svc.add_argument("--policy", required=True, help="Policy: block | direct | global | <profile>")
+    p_svc.add_argument("--restart", action="store_true", help="Restart the service if currently active")
+    p_svc.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_svcrm = sub.add_parser("remove-service-policy", help="Reset a service to default-deny and remove its drop-in")
+    p_svcrm.add_argument("--unit", required=True, help="Target systemd .service unit name")
+    p_svcrm.add_argument("--restart", action="store_true", help="Restart the service if currently active")
+    p_svcrm.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_svcs = sub.add_parser("write-services", help="Validate and atomically write /etc/vpnd/services.json")
+    _add_input_flags(p_svcs)
+    p_svcs.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_svcr = sub.add_parser("restart-service", help="Restart a controllable systemd service unit")
+    p_svcr.add_argument("--unit", required=True, help="Target systemd .service unit name")
     return p
 
 
@@ -528,6 +925,10 @@ def main(argv=None) -> int:
         "write-config": cmd_write_config,
         "write-autostart": cmd_write_autostart,
         "resync-desktop": cmd_resync_desktop,
+        "set-service-policy": cmd_set_service_policy,
+        "remove-service-policy": cmd_remove_service_policy,
+        "write-services": cmd_write_services,
+        "restart-service": cmd_restart_service,
     }
     try:
         return dispatch[args.command](args)

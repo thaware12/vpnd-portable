@@ -356,6 +356,9 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
   if [ ! -L "$NM_CONF_PATH" ] && [ -f "$NM_CONF_PATH" ] && grep -q "Managed by vpnd-portable" "$NM_CONF_PATH"; then
     LEGACY_REASONS+=("$NM_CONF_PATH is a vpnd-managed NetworkManager connectivity drop-in")
   fi
+  if find /etc/systemd/system -maxdepth 2 -type f -name '90-vpnd-route.conf' -exec grep -q "Managed by vpnd-portable" {} + 2>/dev/null; then
+    LEGACY_REASONS+=("vpnd-managed service routing drop-ins (90-vpnd-route.conf) exist under /etc/systemd/system")
+  fi
 
   if [ "${#LEGACY_REASONS[@]}" -gt 0 ]; then
     {
@@ -475,6 +478,16 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
     fi
     rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true
   fi
+
+  # Remove any vpnd-managed background service routing drop-ins
+  while IFS= read -r svc_dropin; do
+    [ -n "$svc_dropin" ] || continue
+    if [ ! -L "$svc_dropin" ] && [ -f "$svc_dropin" ] && grep -q "Managed by vpnd-portable" "$svc_dropin"; then
+      rm -f "$svc_dropin"
+      rmdir "$(dirname "$svc_dropin")" 2>/dev/null || true
+      echo "Removed service routing drop-in: $svc_dropin"
+    fi
+  done < <(find /etc/systemd/system -maxdepth 2 -type f -name '90-vpnd-route.conf' 2>/dev/null | sort)
 
   if [ "$NM_CONN_MANAGED" = "yes" ]; then
     if [ "$NM_CONN_EXISTED" = "yes" ]; then

@@ -13,6 +13,8 @@ import {
     ProfileItem,
     RouteOptionItem,
     RuntimeStatusItem,
+    ServiceEntryItem,
+    SystemCriticalServiceItem,
     TunnelItem,
 } from "types.slint";
 import {
@@ -47,6 +49,8 @@ export {
     ProfileItem,
     RouteOptionItem,
     RuntimeStatusItem,
+    ServiceEntryItem,
+    SystemCriticalServiceItem,
     TunnelItem,
     RoutePickerWindow,
     PanelWindow,
@@ -189,6 +193,22 @@ export component AppWindow inherits Window {
     in-out property <string> diag-log-filter: "";
     in-out property <[LogLineItem]> diag-logs: [];
 
+    // Services tab (Phase 5)
+    in-out property <bool> ebpf-active: false;
+    in-out property <string> ebpf-error: "";
+    in-out property <string> system-critical-label: "System Critical · Uses network outside vpnd";
+    in-out property <int> external-observed-count: 0;
+    in-out property <string> services-error: "";
+    in-out property <string> services-status-text: "";
+    in-out property <bool> services-status-ok: true;
+    in-out property <string> services-search-query: "";
+    in-out property <int> services-filter-mode: 0;
+    in-out property <[ServiceEntryItem]> service-entries: [];
+    in-out property <[SystemCriticalServiceItem]> system-critical-services: [];
+    in-out property <[RouteOptionItem]> service-route-options: [];
+    in-out property <int> total-services-count: 0;
+    in-out property <int> services-needs-restart-count: 0;
+
     // Pure-Slint fallback file modal state
     in-out property <bool> fallback-visible: false;
     in-out property <bool> fallback-save-mode: false;
@@ -253,6 +273,13 @@ export component AppWindow inherits Window {
     // Diagnostics callbacks
     callback refresh-diagnostics(int);
     callback diag-log-filter-changed(string);
+
+    // Services callbacks
+    callback set-service-policy(string, string, bool);
+    callback remove-service-policy(string, bool);
+    callback restart-service(string);
+    callback services-search-changed(string);
+    callback services-filter-changed(int);
 
     // Fallback modal callbacks
     callback fallback-up();
@@ -377,8 +404,10 @@ export component AppWindow inherits Window {
                     }
                     SidebarNavItem {
                         title: "Services";
-                        badge: "Phase 5";
-                        badge-color: Theme.text-muted;
+                        badge: root.services-needs-restart-count > 0
+                            ? "!"
+                            : (root.total-services-count > 0 ? root.total-services-count + "" : "");
+                        badge-color: root.services-needs-restart-count > 0 ? Theme.status-warn : Theme.accent-hover;
                         active: root.active-tab == 6;
                         clicked => {
                             root.active-tab = 6;
@@ -721,7 +750,35 @@ export component AppWindow inherits Window {
                             log-filter-changed(f) => { root.diag-log-filter-changed(f); }
                         }
 
-                        if root.active-tab == 6 : ServicesView { }
+                        if root.active-tab == 6 : ServicesView {
+                            daemon-online: root.daemon-online;
+                            ebpf-active: root.ebpf-active;
+                            ebpf-error: root.ebpf-error;
+                            system-critical-label: root.system-critical-label;
+                            effective-global: root.effective-global;
+                            external-observed-count: root.external-observed-count;
+                            services-error: root.services-error;
+                            admin-busy: root.admin-busy;
+                            services-status-text: root.services-status-text;
+                            services-status-ok: root.services-status-ok;
+                            search-query <=> root.services-search-query;
+                            filter-mode <=> root.services-filter-mode;
+                            services: root.service-entries;
+                            system-critical: root.system-critical-services;
+                            service-route-options: root.service-route-options;
+                            total-services-count: root.total-services-count;
+                            needs-restart-count: root.services-needs-restart-count;
+
+                            set-service-policy(unit, pol, restart) => { root.set-service-policy(unit, pol, restart); }
+                            remove-service-policy(unit, restart) => { root.remove-service-policy(unit, restart); }
+                            restart-service(unit) => { root.restart-service(unit); }
+                            search-changed(q) => { root.services-search-changed(q); }
+                            filter-changed(m) => { root.services-filter-changed(m); }
+                            open-external-tab => {
+                                root.active-tab = 4;
+                                root.tab-changed(4);
+                            }
+                        }
                     }
                 }
             }
