@@ -19,6 +19,82 @@ from pathlib import Path
 
 SOCK = "/run/vpnd/vpnd.sock"
 REJECT_ERRNOS = {errno.EPERM, errno.EACCES, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ECONNREFUSED}
+TRUSTED_BIN_DIRS = ("/usr/local/bin", "/usr/bin")
+TRUSTED_LIB_DIRS = ("/usr/local/lib/vpnd", "/usr/lib/vpnd")
+
+
+def _trusted_root_dir_chain(dir_path: str) -> bool:
+    cur = os.path.abspath(dir_path)
+    while True:
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        if cur == "/":
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _is_trusted_system_path(path: str, allowed_dirs: tuple[str, ...], *, require_exec: bool = False) -> bool:
+    if not os.path.isabs(path):
+        return False
+    norm = os.path.abspath(path)
+    if os.path.dirname(norm) not in allowed_dirs or not _trusted_root_dir_chain(os.path.dirname(norm)):
+        return False
+    try:
+        st_raw = os.lstat(norm)
+    except OSError:
+        return False
+    if st_raw.st_uid != 0:
+        return False
+    resolved = os.path.realpath(norm)
+    if os.path.dirname(resolved) not in allowed_dirs or not _trusted_root_dir_chain(os.path.dirname(resolved)):
+        return False
+    try:
+        st_res = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st_res.st_mode) or st_res.st_uid != 0 or (st_res.st_mode & 0o022) != 0:
+        return False
+    if require_exec and not ((st_res.st_mode & 0o111) != 0 and os.access(resolved, os.X_OK)):
+        return False
+    return True
+
+
+def _resolve_install_prefix() -> str:
+    self_real = os.path.realpath(__file__)
+    if self_real.startswith("/usr/bin/"):
+        order = ("/usr", "/usr/local")
+        default_pfx = "/usr"
+    elif self_real.startswith("/usr/local/bin/"):
+        order = ("/usr/local", "/usr")
+        default_pfx = "/usr/local"
+    else:
+        order = ("/usr/local", "/usr")
+        default_pfx = "/usr/local"
+    for pfx in order:
+        if _is_trusted_system_path(f"{pfx}/bin/vpn-master", TRUSTED_BIN_DIRS, require_exec=True) and _is_trusted_system_path(
+            f"{pfx}/lib/vpnd/vpnd.py", TRUSTED_LIB_DIRS, require_exec=False
+        ):
+            return pfx
+    return default_pfx
+
+
+INSTALL_PREFIX = _resolve_install_prefix()
+BIN_DIR = f"{INSTALL_PREFIX}/bin"
+LIB_DIR = f"{INSTALL_PREFIX}/lib/vpnd"
+VPN_RUN_BIN = f"{BIN_DIR}/vpn-run"
+VPN_MASTER_BIN = f"{BIN_DIR}/vpn-master"
+VPN_ADMIN_BIN = f"{BIN_DIR}/vpn-admin"
+VPN_SYNC_DESKTOP_BIN = f"{BIN_DIR}/vpn-sync-desktop"
+VPND_PICKER_BIN = f"{BIN_DIR}/vpnd-picker"
+VPND_MANAGER_BIN = f"{BIN_DIR}/vpnd-manager"
+VPN_SELFTEST_BIN = f"{BIN_DIR}/vpn-selftest"
 
 
 def run(cmd, check=False, env=None):
@@ -351,7 +427,7 @@ def _reexec_in_host_system_slice(reason: str):
 
 def main():
     if os.geteuid() != 0:
-        print("Run via sudo from your desktop user: sudo /usr/local/bin/vpn-selftest")
+        print(f"Run via sudo from your desktop user: sudo {VPN_SELFTEST_BIN}")
         sys.exit(2)
     target_user = os.environ.get("SUDO_USER")
     if not target_user or target_user == "root":
@@ -780,13 +856,13 @@ def main():
         real_auto_before = sorted(fp.name for fp in real_auto_dir.glob("*.desktop")) if real_auto_dir.exists() else []
 
         subprocess.run(
-            ["/usr/local/bin/vpn-sync-desktop"],
+            [VPN_SYNC_DESKTOP_BIN],
             user=pw.pw_uid, group=pw.pw_gid,
-            env={"HOME": str(tmp_home), "USER": target_user, "PATH": "/usr/local/bin:/usr/bin"},
+            env={"HOME": str(tmp_home), "USER": target_user, "PATH": f"{BIN_DIR}:/usr/local/bin:/usr/bin"},
             check=True,
         )
-        user_wrapped = "/usr/local/bin/vpn-run" in user_app_test.read_text()
-        override_wrapped = bool(override_dst and "/usr/local/bin/vpn-run" in override_dst.read_text(errors="ignore"))
+        user_wrapped = VPN_RUN_BIN in user_app_test.read_text()
+        override_wrapped = bool(override_dst and VPN_RUN_BIN in override_dst.read_text(errors="ignore"))
         auto_ok = all(
             (user_auto_dir / sa.name).exists()
             and "Hidden=true" in (user_auto_dir / sa.name).read_text(errors="ignore")
@@ -800,14 +876,14 @@ def main():
             )
         )
         subprocess.run(
-            ["/usr/local/bin/vpn-sync-desktop", "--restore"],
+            [VPN_SYNC_DESKTOP_BIN, "--restore"],
             user=pw.pw_uid, group=pw.pw_gid,
-            env={"HOME": str(tmp_home), "USER": target_user, "PATH": "/usr/local/bin:/usr/bin"},
+            env={"HOME": str(tmp_home), "USER": target_user, "PATH": f"{BIN_DIR}:/usr/local/bin:/usr/bin"},
             check=True,
         )
         restore_ok = (
             user_app_test.read_text() == orig_user_app_txt
-            and (not override_dst or "/usr/local/bin/vpn-run" not in override_dst.read_text(errors="ignore"))
+            and (not override_dst or VPN_RUN_BIN not in override_dst.read_text(errors="ignore"))
             and (not auto_override_dst or (auto_override_dst.is_file() and auto_override_dst.read_text() == orig_auto_override_txt))
             and all(not (user_auto_dir / sa.name).exists() for sa in sys_auto[1:])
         )
@@ -836,20 +912,20 @@ def main():
         concurrent_pick_ok = False
         pick_detail = "no wayland or X11 display found"
         picker_cmd_prefix = None
-        if os.access("/usr/local/bin/vpnd-picker", os.X_OK):
-            picker_cmd_prefix = ["/usr/local/bin/vpnd-picker"]
-        elif os.access("/usr/local/bin/vpnd-manager", os.X_OK):
-            picker_cmd_prefix = ["/usr/local/bin/vpnd-manager", "--pick"]
+        if os.access(VPND_PICKER_BIN, os.X_OK):
+            picker_cmd_prefix = [VPND_PICKER_BIN]
+        elif os.access(VPND_MANAGER_BIN, os.X_OK):
+            picker_cmd_prefix = [VPND_MANAGER_BIN, "--pick"]
 
         if picker_cmd_prefix is None:
-            pick_detail = "neither /usr/local/bin/vpnd-picker nor /usr/local/bin/vpnd-manager installed"
+            pick_detail = f"neither {VPND_PICKER_BIN} nor {VPND_MANAGER_BIN} installed"
         elif wl_socks or x11_disp:
             p_env = {
                 "HOME": str(user_home),
                 "USER": target_user,
                 "XDG_RUNTIME_DIR": xdg_rt,
                 "DBUS_SESSION_BUS_ADDRESS": f"unix:path={xdg_rt}/bus",
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "PATH": f"{BIN_DIR}:/usr/local/bin:/usr/bin:/bin",
             }
             if wl_socks:
                 p_env["WAYLAND_DISPLAY"] = wl_socks[0]
@@ -1169,7 +1245,7 @@ def main():
          emg_iso_script = (
              "import json, subprocess, sys, uuid\n"
              "from pathlib import Path\n"
-             "sys.path.insert(0, '/usr/local/lib/vpnd')\n"
+             f"sys.path.insert(0, {LIB_DIR!r})\n"
              "import vpnd\n"
              "out_p, wdir = Path(sys.argv[1]), Path(sys.argv[2])\n"
              "ovl = wdir / f'emg-ovl-{uuid.uuid4().hex[:8]}'\n"
@@ -1355,7 +1431,7 @@ def main():
         outer_mntns_script = (
             "import json, os, subprocess, sys, time, uuid\n"
             "from pathlib import Path\n"
-            "sys.path.insert(0, '/usr/local/lib/vpnd')\n"
+            f"sys.path.insert(0, {LIB_DIR!r})\n"
             "import vpnd\n"
             "out_p = Path(sys.argv[1])\n"
             "wdir = Path(sys.argv[2])\n"
@@ -1492,7 +1568,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import spec_from_loader, module_from_spec
 from pathlib import Path
 
-out_p, wdir = Path(sys.argv[1]), Path(sys.argv[2])
+out_p, wdir, vpnd_lib_dir, vpnd_bin_dir = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 ovl = wdir / f'm-ovl-{uuid.uuid4().hex[:8]}'
 ovl.mkdir(mode=0o755)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
@@ -1504,7 +1580,7 @@ Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/netns'], check=True)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/vpnd'], check=True)
 
-sys.path.insert(0, '/usr/local/lib/vpnd')
+sys.path.insert(0, vpnd_lib_dir)
 import vpnd
 vpnd.RUN_DIR = Path('/run/vpnd')
 vpnd.DNS_BASE = vpnd.RUN_DIR / 'dns'
@@ -1512,7 +1588,7 @@ vpnd.MIRROR_BASE = vpnd.RUN_DIR / 'dir-mirror'
 vpnd.NETNS_META_FILE = vpnd.RUN_DIR / 'netns-meta.json'
 vpnd.STATE_FILE = ovl / 'var_vpnd' / 'state.json'
 
-loader = SourceFileLoader('vpn_master', '/usr/local/bin/vpn-master')
+loader = SourceFileLoader('vpn_master', os.path.join(vpnd_bin_dir, 'vpn-master'))
 spec = spec_from_loader('vpn_master', loader)
 vm = module_from_spec(spec)
 loader.exec_module(vm)
@@ -1598,7 +1674,7 @@ def _check_emg_active():
         vpnd.run_cmd = orig
 
 def _vpn_run_rc():
-    return subprocess.run(['/usr/local/bin/vpn-run', '--autostart', '--', '/bin/true'], capture_output=True).returncode
+    return subprocess.run([os.path.join(vpnd_bin_dir, 'vpn-run'), '--autostart', '--', '/bin/true'], capture_output=True).returncode
 
 # 1. System-wide flock serialization: concurrent invocation returns rc=4 without mutating state
 r1, w1 = os.pipe()
@@ -1734,7 +1810,7 @@ pid_run = os.fork()
 if pid_run == 0:
     os.close(vr_r1)
     os.close(vr_w2)
-    r_loader = SourceFileLoader('vpn_run_mod', '/usr/local/bin/vpn-run')
+    r_loader = SourceFileLoader('vpn_run_mod', os.path.join(vpnd_bin_dir, 'vpn-run'))
     r_spec = spec_from_loader('vpn_run_mod', r_loader)
     vr = module_from_spec(r_spec)
     r_loader.exec_module(vr)
@@ -1867,7 +1943,7 @@ pid_to_run = os.fork()
 if pid_to_run == 0:
     os.close(to_r1)
     os.close(to_w2)
-    r_loader = SourceFileLoader('vpn_run_to', '/usr/local/bin/vpn-run')
+    r_loader = SourceFileLoader('vpn_run_to', os.path.join(vpnd_bin_dir, 'vpn-run'))
     r_spec = spec_from_loader('vpn_run_to', r_loader)
     vr = module_from_spec(r_spec)
     r_loader.exec_module(vr)
@@ -2070,7 +2146,7 @@ out_p.write_text(json.dumps({
             m_run = run([
                 "ip", "netns", "exec", m_ns,
                 "/usr/bin/unshare", "--mount", "--propagation", "private",
-                "/usr/bin/python3", "-c", m_iso_script, str(m_res_json), str(work_dir),
+                "/usr/bin/python3", "-c", m_iso_script, str(m_res_json), str(work_dir), LIB_DIR, BIN_DIR,
             ])
         finally:
             if created_m_ns:
@@ -2136,7 +2212,7 @@ out_p.write_text(json.dumps({
         t20_err = ""
         t20_user = target_user
         try:
-            r20_off = run(["/usr/local/bin/vpn-master", "off"])
+            r20_off = run([VPN_MASTER_BIN, "off"])
             act_off = run(["systemctl", "is-active", "vpnd.service"])
             tbl_off = run(["nft", "list", "tables"])
             ms_off = json.loads(Path("/run/vpnd/master-state").read_text()) if Path("/run/vpnd/master-state").exists() else {}
@@ -2150,14 +2226,14 @@ out_p.write_text(json.dumps({
                 and Path("/run/vpnd/bypass").exists()
                 and Path("/run/vpnd/transition.lock").exists()
             )
-            r20_byp = run(["runuser", "-u", t20_user, "--", "/usr/local/bin/vpn-run", "--autostart", "--", "/bin/true"])
+            r20_byp = run(["runuser", "-u", t20_user, "--", VPN_RUN_BIN, "--autostart", "--", "/bin/true"])
             t20_bypass_ok = (r20_byp.returncode == 0)
             if r20_off.returncode != 0:
                 t20_err = f"off_rc={r20_off.returncode}({r20_off.stderr.strip()})"
         except Exception as e:
             t20_err = f"off_exc={e}"
         finally:
-            r20_on = run(["/usr/local/bin/vpn-master", "on"])
+            r20_on = run([VPN_MASTER_BIN, "on"])
             act_nft = run(["systemctl", "is-active", "nftables.service"])
             act_vpnd = run(["systemctl", "is-active", "vpnd.service"])
             tbl_on = run(["nft", "list", "chain", "inet", "app_gate", "output"])
@@ -2336,13 +2412,13 @@ out_p.write_text(json.dumps({
                 "docker.service",
                 "tailscaled.service",
             ):
-                rr = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", prot_u, "--policy", "direct"])
+                rr = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", prot_u, "--policy", "direct"])
                 if rr.returncode == 0:
                     prot_rejected = False
                     break
 
             # Direct policy
-            r_dir = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", "direct"])
+            r_dir = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", test_unit, "--policy", "direct"])
             test_probe_out.unlink(missing_ok=True)
             run(["systemctl", "start", test_unit], check=True)
             dl = time.time() + 6.0
@@ -2373,7 +2449,7 @@ out_p.write_text(json.dumps({
             if ns_map:
                 pname = next(iter(ns_map.keys()))
                 test_probe_out.unlink(missing_ok=True)
-                r_vpn = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", pname, "--restart"])
+                r_vpn = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", test_unit, "--policy", pname, "--restart"])
                 dl = time.time() + 6.0
                 while time.time() < dl and not test_probe_out.exists():
                     time.sleep(0.1)
@@ -2392,7 +2468,7 @@ out_p.write_text(json.dumps({
             # Global policy transitions (Needs Restart + firewall_ok)
             rpc_as_user(target_user, {"action": "set_global_enabled", "value": True})
             rpc_as_user(target_user, {"action": "set_global_route", "route": "direct"})
-            r_glb = run(["/usr/local/bin/vpn-admin", "set-service-policy", "--unit", test_unit, "--policy", "global", "--restart"])
+            r_glb = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", test_unit, "--policy", "global", "--restart"])
             sv_g1 = rpc_as_user(target_user, {"action": "get_services"})
             ent_g1 = next((x for x in sv_g1.get("services", []) if x.get("unit") == test_unit), {})
             rpc_as_user(target_user, {"action": "set_global_route", "route": "offline"})
@@ -2411,7 +2487,7 @@ out_p.write_text(json.dumps({
 
             # Remove policy -> back to default-deny block & drop-in removed
             test_probe_out.unlink(missing_ok=True)
-            r_blk = run(["/usr/local/bin/vpn-admin", "remove-service-policy", "--unit", test_unit, "--restart"])
+            r_blk = run([VPN_ADMIN_BIN, "remove-service-policy", "--unit", test_unit, "--restart"])
             dropin_gone = not (Path("/etc/systemd/system") / f"{test_unit}.d" / "90-vpnd-route.conf").exists()
             dl = time.time() + 6.0
             while time.time() < dl and not test_probe_out.exists():
@@ -2459,7 +2535,7 @@ out_p.write_text(json.dumps({
             )
         finally:
             run(["systemctl", "stop", test_unit], check=False)
-            run(["/usr/local/bin/vpn-admin", "remove-service-policy", "--unit", test_unit, "--no-reload"], check=False)
+            run([VPN_ADMIN_BIN, "remove-service-policy", "--unit", test_unit, "--no-reload"], check=False)
             test_unit_path.unlink(missing_ok=True)
             d_dir = Path("/etc/systemd/system") / f"{test_unit}.d"
             shutil.rmtree(d_dir, ignore_errors=True)
@@ -2510,6 +2586,7 @@ out_p.write_text(json.dumps({
             u_nft_before = _file_sig(Path("/etc/nftables.conf"))
             u_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
             u_master_before = _file_sig(Path("/usr/local/bin/vpn-master"))
+            u_active_master_before = _file_sig(Path(VPN_MASTER_BIN))
             u_state_before = _file_sig(Path("/var/lib/vpnd/pre-install-state"))
             u_ns = f"vpnd-uninst-{uuid.uuid4().hex[:8]}"
             created_u_ns = False
@@ -2693,6 +2770,7 @@ out_p.write_text(json.dumps({
                 _file_sig(Path("/etc/nftables.conf")) == u_nft_before,
                 _file_sig(Path("/run/vpnd/disabled-nics.json")) == u_nic_before,
                 _file_sig(Path("/usr/local/bin/vpn-master")) == u_master_before,
+                _file_sig(Path(VPN_MASTER_BIN)) == u_active_master_before,
                 _file_sig(Path("/var/lib/vpnd/pre-install-state")) == u_state_before,
             ])
             if u_run.returncode == 0 and u_res_json.exists():
@@ -2723,6 +2801,7 @@ out_p.write_text(json.dumps({
             u2_nft_before = _file_sig(Path("/etc/nftables.conf"))
             u2_nic_before = _file_sig(Path("/run/vpnd/disabled-nics.json"))
             u2_master_before = _file_sig(Path("/usr/local/bin/vpn-master"))
+            u2_active_master_before = _file_sig(Path(VPN_MASTER_BIN))
             u2_state_before = _file_sig(Path("/var/lib/vpnd/pre-install-state"))
             u2_ns = f"vpnd-uninst-app-{uuid.uuid4().hex[:8]}"
             created_u2_ns = False
@@ -3018,6 +3097,7 @@ out_p.write_text(json.dumps({
                 _file_sig(Path("/etc/nftables.conf")) == u2_nft_before,
                 _file_sig(Path("/run/vpnd/disabled-nics.json")) == u2_nic_before,
                 _file_sig(Path("/usr/local/bin/vpn-master")) == u2_master_before,
+                _file_sig(Path(VPN_MASTER_BIN)) == u2_active_master_before,
                 _file_sig(Path("/var/lib/vpnd/pre-install-state")) == u2_state_before,
             ])
             if u2_run.returncode == 0 and u2_res_json.exists():

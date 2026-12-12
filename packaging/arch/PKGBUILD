@@ -1,0 +1,92 @@
+# Maintainer: thaware12 <https://github.com/thaware12/vpnd-portable>
+pkgname=vpnd-portable-bin
+pkgver=3.1.0
+pkgrel=1
+pkgdesc="Fail-closed, default-deny per-app & service WireGuard VPN controller with Rust/Slint GUI and ksni tray"
+arch=('x86_64')
+url="https://github.com/thaware12/vpnd-portable"
+license=('GPL-3.0-or-later')
+depends=(
+  'nftables'
+  'wireguard-tools'
+  'iproute2'
+  'iputils'
+  'polkit'
+  'libnotify'
+  'curl'
+  'freetype2'
+  'fontconfig'
+  'python'
+  'python-pyroute2'
+)
+optdepends=(
+  'networkmanager: NetworkManager connectivity check override during activation'
+  'xdg-desktop-portal: native file picker dialog support'
+  'zenity: fallback file picker dialog'
+)
+provides=('vpnd-portable')
+conflicts=('vpnd-portable')
+backup=(
+  'etc/vpnd/config.json'
+  'etc/vpnd/autostart.json'
+  'etc/vpnd/services.json'
+)
+options=('!strip' '!debug')
+install=vpnd-portable-bin.install
+source=("vpnd-portable-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/vpnd-portable-v${pkgver}-linux-x86_64.tar.gz")
+# Update via updpkgsums once the v${pkgver} GitHub Release tarball is published.
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/vpnd-portable-v${pkgver}"
+
+  install -Dm755 lib/vpnd.py "$pkgdir/usr/lib/vpnd/vpnd.py"
+  install -Dm755 lib/vpnd_dbus_proxy.py "$pkgdir/usr/lib/vpnd/vpnd_dbus_proxy.py"
+  install -Dm755 lib/vpnd_ebpf.py "$pkgdir/usr/lib/vpnd/vpnd_ebpf.py"
+
+  for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-setup vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
+    install -Dm755 "bin/$b" "$pkgdir/usr/bin/$b"
+  done
+
+  install -Dm755 dist/vpnd-manager "$pkgdir/usr/bin/vpnd-manager"
+  install -Dm755 dist/vpnd-tray "$pkgdir/usr/bin/vpnd-tray"
+  ln -s vpnd-manager "$pkgdir/usr/bin/vpnd-picker"
+
+  install -Dm644 etc/applications/vpnd-manager.desktop "$pkgdir/usr/share/applications/vpnd-manager.desktop"
+  sed -i 's|^Exec=/usr/local/bin/vpnd-manager$|Exec=/usr/bin/vpnd-manager|' "$pkgdir/usr/share/applications/vpnd-manager.desktop"
+  grep -Fq 'Exec=/usr/bin/vpnd-manager' "$pkgdir/usr/share/applications/vpnd-manager.desktop"
+
+  install -Dm644 etc/systemd/system/vpnd.service "$pkgdir/usr/lib/systemd/system/vpnd.service"
+  sed -i 's|^ExecStart=/usr/bin/python3 /usr/local/lib/vpnd/vpnd.py$|ExecStart=/usr/bin/python3 /usr/lib/vpnd/vpnd.py|' "$pkgdir/usr/lib/systemd/system/vpnd.service"
+  grep -Fq 'ExecStart=/usr/bin/python3 /usr/lib/vpnd/vpnd.py' "$pkgdir/usr/lib/systemd/system/vpnd.service"
+
+  install -Dm644 etc/polkit-1/rules.d/50-vpnd-admin.rules "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-admin.rules"
+  sed -i 's|"/usr/local/bin/vpn-admin"|"/usr/bin/vpn-admin"|' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-admin.rules"
+  grep -Fq '"/usr/bin/vpn-admin"' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-admin.rules"
+
+  install -Dm644 etc/polkit-1/rules.d/50-vpnd-master.rules "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
+  sed -i 's|"/usr/local/bin/vpn-master"|"/usr/bin/vpn-master"|' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
+  grep -Fq '"/usr/bin/vpn-master"' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
+
+  install -Dm644 etc/nftables.conf "$pkgdir/usr/share/vpnd/templates/nftables.conf.vpnd"
+  install -Dm644 etc/NetworkManager/conf.d/99-vpnd-connectivity.conf "$pkgdir/usr/share/vpnd/templates/99-vpnd-connectivity.conf.vpnd"
+  install -Dm644 etc/systemd/system/nftables.service.d/vpnd.conf "$pkgdir/usr/share/vpnd/templates/nftables-vpnd.conf"
+
+  install -Dm644 etc/systemd/user/vpn-tray.service "$pkgdir/usr/share/vpnd/templates/vpn-tray.service.vpnd"
+  sed -i 's|^ExecStart=/usr/local/bin/vpnd-tray$|ExecStart=/usr/bin/vpnd-tray|' "$pkgdir/usr/share/vpnd/templates/vpn-tray.service.vpnd"
+  grep -Fq 'ExecStart=/usr/bin/vpnd-tray' "$pkgdir/usr/share/vpnd/templates/vpn-tray.service.vpnd"
+
+  install -Dm644 etc/pacman.d/hooks/95-vpnd-desktop-sync.hook "$pkgdir/usr/share/vpnd/templates/95-vpnd-desktop-sync.hook"
+  sed -i 's|^Exec = /usr/local/bin/vpn-sync-all-users$|Exec = /usr/bin/vpn-sync-all-users|' "$pkgdir/usr/share/vpnd/templates/95-vpnd-desktop-sync.hook"
+  grep -Fq 'Exec = /usr/bin/vpn-sync-all-users' "$pkgdir/usr/share/vpnd/templates/95-vpnd-desktop-sync.hook"
+
+  install -Dm644 ui/themes/macos-light-sample.toml "$pkgdir/usr/share/vpnd/themes/macos-light-sample.toml"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+
+  install -d -m755 "$pkgdir/etc/vpnd" "$pkgdir/var/lib/vpnd"
+  install -d -m700 "$pkgdir/etc/vpnd/profiles"
+  install -Dm644 etc/vpnd/config.json "$pkgdir/etc/vpnd/config.json"
+  install -Dm644 etc/vpnd/autostart.json "$pkgdir/etc/vpnd/autostart.json"
+  install -Dm644 etc/vpnd/services.json "$pkgdir/etc/vpnd/services.json"
+}

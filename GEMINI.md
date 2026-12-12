@@ -1,12 +1,12 @@
 # vpnd-portable — v3 Architecture & Development Rules
 
 ## Hard Invariants (Never Violate)
-1. Branch discipline: Develop exclusively on `v3-manager`. Keep `main` (`v2.2.6`) untouched and keep existing `sudo /usr/local/bin/vpn-selftest` passing 23/23.
+1. Branch discipline: Develop on `main` (preserving `v2.2.6` / `v3.0.0` release tags) and keep `sudo vpn-selftest` passing (under either `/usr/bin/vpn-selftest` or `/usr/local/bin/vpn-selftest`).
 2. Python backend stays authoritative: Keep all routing, WireGuard namespaces, DNS isolation, and `nftables` enforcement in `lib/vpnd.py`. Never rewrite the networking/firewall backend in Rust.
 3. Table isolation: All host firewall rules live strictly inside `table inet app_gate`. NEVER execute a global `nft flush ruleset` anywhere.
 4. Security boundary:
    - `/run/vpnd/vpnd.sock` is strictly for runtime routing + read-only Manager queries (strip `PrivateKey` from all profile responses and logs).
-   - All persistent privileged writes (import/validate/remove WireGuard `.conf` at `0600`, structured `/etc/vpnd/config.json` & `autostart.json` writes, desktop resync) MUST go through a narrow root helper `/usr/local/bin/vpn-admin` invoked via Polkit (`pkexec`). Never run the GUI as root.
+   - All persistent privileged writes (import/validate/remove WireGuard `.conf` at `0600`, structured `/etc/vpnd/config.json` & `autostart.json` writes, desktop resync) MUST go through a narrow root helper `vpn-admin` (`/usr/bin/vpn-admin` for `pacman` or `/usr/local/bin/vpn-admin` for `install.sh`) invoked via Polkit (`pkexec`). Never run the GUI as root.
 5. No built-in raw text or JSON editor anywhere in the Manager.
 6. 100% portable: Zero hardcoded personal IPs, hostnames, ports, or WM-specific dependencies.
 7. Never claim a feature works until compiled and verified live on this machine.
@@ -17,7 +17,7 @@
   - Default theme: polished macOS-inspired Light/Dark v2 design with opaque layered surfaces (`window_opacity = 1.0` default) and selective Liquid Glass accents (custom vpnd Slint controls bound to a runtime `Theme` global so themes switch immediately without rebuilding).
   - Appearance settings: Instant Light/Dark toggle in the top utility bar and Settings, structured `theme.toml` v2 controls (`Mode`, `Accent`, `Density`, `Glass Accents`, `Corner Radius`, `Font Size`, `Window Opacity`), plus `Import Theme Config`, `Export Theme Config`, and `Reset Default` (`theme.toml` kept strictly separate from WireGuard `.conf` and `config.json`, zero raw text/JSON editor).
   - File picker: `rfd` (`xdg-portal`) with minimal-WM fallback + CLI `--import <path>` support.
-- `ui/vpnd-tray` (bin): Lightweight Rust daemon using `ksni` `0.3.8` (no Slint/GPU deps) preserving native bar-rendered `StatusNotifierItem` + `DBusMenu` (`shoji-bar-4` etc.), plus `/usr/local/bin/vpnd-picker` (`vpnd-manager --pick` symlink).
+- `ui/vpnd-tray` (bin): Lightweight Rust daemon using `ksni` `0.3.8` (no Slint/GPU deps) preserving native bar-rendered `StatusNotifierItem` + `DBusMenu` (`shoji-bar-4` etc.), plus `vpnd-picker` (`vpnd-manager --pick` symlink in the active prefix).
 
 ## Workload Rules
 - Desktop apps, Flatpaks, AppImages, Terminals: Keep existing desktop wrapper + terminal route-inheritance model. Already-running apps must be closed and reopened to change routes. Leave D-Bus/portals unrouted.

@@ -14,8 +14,8 @@ use vpnd_core::theme::{ThemeAccent, ThemeDensity};
 use vpnd_core::{
     EmergencyNicScope, MasterStateKind, RgbaColor, SingleInstancePolicy, StatusResponse,
     ThemeAppearance, ThemeConfig, ValidatedTheme, VpndAdmin, VpndClient, read_master_snapshot,
-    validate_app_id, validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
-    validate_profile_name, validate_service_unit_name, validate_terminal_spec,
+    resolve_system_bin, validate_app_id, validate_direct_dns_entry, validate_multi_instance_app,
+    validate_port_str, validate_profile_name, validate_service_unit_name, validate_terminal_spec,
 };
 
 use state::{
@@ -935,10 +935,7 @@ fn run_compact_panel(
     {
         let weak = panel.as_weak();
         panel.on_open_full_manager(move || {
-            let exe = std::env::current_exe()
-                .ok()
-                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("vpnd-manager"))
-                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/vpnd-manager"));
+            let exe = resolve_system_bin("vpnd-manager");
             let _ = Command::new(exe)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

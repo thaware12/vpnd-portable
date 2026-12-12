@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -13,6 +14,100 @@ USER_MARKER = "# Managed-by: vpnd-desktop-sync-user"
 AUTO_DIS_MARKER = "# Managed-by: vpnd-autostart-disabled"
 USER_AUTO_DIS_MARKER = "# Managed-by: vpnd-user-autostart-disabled"
 ALL_MARKERS = (MARKER, USER_MARKER, AUTO_DIS_MARKER, USER_AUTO_DIS_MARKER)
+
+TRUSTED_BIN_DIRS = ("/usr/local/bin", "/usr/bin")
+VPN_RUN_PREFIXES = ("/usr/local/bin/vpn-run", "/usr/bin/vpn-run")
+
+
+def _trusted_root_dir_chain(dir_path: str) -> bool:
+    cur = os.path.abspath(dir_path)
+    while True:
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        if cur == "/":
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _is_trusted_system_bin(path: str) -> bool:
+    if not os.path.isabs(path):
+        return False
+    norm = os.path.abspath(path)
+    if os.path.dirname(norm) not in TRUSTED_BIN_DIRS or not _trusted_root_dir_chain(os.path.dirname(norm)):
+        return False
+    try:
+        st_raw = os.lstat(norm)
+    except OSError:
+        return False
+    if st_raw.st_uid != 0:
+        return False
+    resolved = os.path.realpath(norm)
+    if os.path.dirname(resolved) not in TRUSTED_BIN_DIRS or not _trusted_root_dir_chain(os.path.dirname(resolved)):
+        return False
+    try:
+        st_res = os.stat(resolved)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(st_res.st_mode)
+        and st_res.st_uid == 0
+        and (st_res.st_mode & 0o022) == 0
+        and (st_res.st_mode & 0o111) != 0
+        and os.access(resolved, os.X_OK)
+    )
+
+
+def resolve_vpn_run_bin() -> str:
+    self_real = os.path.realpath(__file__)
+    if self_real.startswith("/usr/bin/"):
+        order = ("/usr/bin/vpn-run", "/usr/local/bin/vpn-run")
+        default_bin = "/usr/bin/vpn-run"
+    elif self_real.startswith("/usr/local/bin/"):
+        order = ("/usr/local/bin/vpn-run", "/usr/bin/vpn-run")
+        default_bin = "/usr/local/bin/vpn-run"
+    else:
+        order = ("/usr/local/bin/vpn-run", "/usr/bin/vpn-run")
+        default_bin = "/usr/local/bin/vpn-run"
+    for cand in order:
+        if _is_trusted_system_bin(cand):
+            return cand
+    return default_bin
+
+
+VPN_RUN_BIN = resolve_vpn_run_bin()
+
+
+def _is_wrapped_exec_val(orig: str) -> bool:
+    return any(orig == p or orig.startswith(p + " ") for p in VPN_RUN_PREFIXES)
+
+
+def _has_wrapped_exec_line(text: str) -> bool:
+    return any(f"Exec={p} " in text for p in VPN_RUN_PREFIXES)
+
+
+def _rewrite_wrapped_exec_prefix(text: str, target_vpn_run: str | None = None) -> str:
+    if target_vpn_run is None:
+        target_vpn_run = VPN_RUN_BIN
+    out_lines = []
+    changed = False
+    for line in text.splitlines():
+        replaced = line
+        if line.startswith("Exec="):
+            for p in VPN_RUN_PREFIXES:
+                prefix = f"Exec={p} "
+                if line.startswith(prefix) and p != target_vpn_run:
+                    replaced = f"Exec={target_vpn_run} " + line[len(prefix):]
+                    changed = True
+                    break
+        out_lines.append(replaced)
+    return ("\n".join(out_lines) + "\n") if changed else text
 
 VPND_CFG = Path("/etc/vpnd/config.json")
 AUTOSTART_CFG = Path("/etc/vpnd/autostart.json")
@@ -125,11 +220,11 @@ def wrap_desktop(text: str, app_id: str, extra_args: str, marker: str = MARKER) 
             line = "Terminal=false"
         if line.startswith("Exec="):
             orig = line[5:].strip()
-            if not orig.startswith("/usr/local/bin/vpn-run"):
+            if not _is_wrapped_exec_val(orig):
                 safe_name = app_name.replace('"', '\\"')
                 wrapped = f"{term_prefix} {orig}" if (is_term and term_prefix) else orig
                 line = (
-                    f'Exec=/usr/local/bin/vpn-run --app-id "{app_id}" '
+                    f'Exec={VPN_RUN_BIN} --app-id "{app_id}" '
                     f'--app-name "{safe_name}" {extra_args}-- {wrapped}'
                 )
         out_lines.append(line)
@@ -157,10 +252,14 @@ def sync_apps():
         dst = USER_APP_DIR / fname
         if dst.exists():
             existing_txt = dst.read_text(errors="ignore")
-            if MARKER not in existing_txt:
-                if "Exec=/usr/local/bin/vpn-run " not in existing_txt:
+            if MARKER not in existing_txt.splitlines():
+                if not _has_wrapped_exec_line(existing_txt):
                     _backup_user_file("applications", dst, existing_txt)
                     dst.write_text(wrap_desktop(existing_txt, app_id, "", USER_MARKER))
+                else:
+                    migrated = _rewrite_wrapped_exec_prefix(existing_txt)
+                    if migrated != existing_txt:
+                        dst.write_text(migrated)
                 continue
         dst.write_text(wrap_desktop(text, app_id, "", MARKER))
 
@@ -169,15 +268,19 @@ def sync_apps():
             txt = dst.read_text(errors="ignore")
         except OSError:
             continue
-        if dst.name not in valid_sys and MARKER in txt:
+        if dst.name not in valid_sys and MARKER in txt.splitlines():
             dst.unlink(missing_ok=True)
             continue
         if dst.name not in valid_sys and dst.stem not in SKIP_IDS:
             if "NoDisplay=true" in txt or "Type=Application" not in txt:
                 continue
-            if "Exec=/usr/local/bin/vpn-run " not in txt:
+            if not _has_wrapped_exec_line(txt):
                 _backup_user_file("applications", dst, txt)
                 dst.write_text(wrap_desktop(txt, dst.stem, "", USER_MARKER))
+            else:
+                migrated = _rewrite_wrapped_exec_prefix(txt)
+                if migrated != txt:
+                    dst.write_text(migrated)
 
 
 def _set_hidden_inplace(text: str, hidden: bool) -> str:
@@ -221,7 +324,8 @@ def sync_autostart():
         dst = USER_AUTO_DIR / src.name
         if dst.exists():
             existing_txt = dst.read_text(errors="ignore")
-            if MARKER not in existing_txt and AUTO_DIS_MARKER not in existing_txt:
+            existing_lines = existing_txt.splitlines()
+            if MARKER not in existing_lines and AUTO_DIS_MARKER not in existing_lines:
                 _backup_user_file("autostart", dst, existing_txt)
                 if app_id in policy:
                     route = policy[app_id]
@@ -230,7 +334,7 @@ def sync_autostart():
                         wrap_desktop(cleaned, app_id, f'--autostart --route "{route}" ', USER_MARKER)
                     )
                 else:
-                    if USER_AUTO_DIS_MARKER not in existing_txt or not re.search(
+                    if USER_AUTO_DIS_MARKER not in existing_lines or not re.search(
                         r"^Hidden\s*=\s*true\s*$", existing_txt, re.M
                     ):
                         dst.write_text(_set_hidden_inplace(existing_txt, hidden=True))
@@ -251,7 +355,7 @@ def sync_autostart():
             continue
         if dst.name in valid_sys_files or dst.stem in SKIP_IDS:
             continue
-        if MARKER in txt or AUTO_DIS_MARKER in txt:
+        if MARKER in txt.splitlines() or AUTO_DIS_MARKER in txt.splitlines():
             dst.unlink(missing_ok=True)
             continue
         if dst.stem in policy:
@@ -272,7 +376,7 @@ def _fallback_unwrap_text(txt: str, was_auto_dis: bool) -> str:
             continue
         if was_auto_dis and re.match(r"^Hidden\s*=\s*true\s*$", line):
             continue
-        if line.startswith("Exec=/usr/local/bin/vpn-run ") and " -- " in line:
+        if any(line.startswith(f"Exec={p} ") for p in VPN_RUN_PREFIXES) and " -- " in line:
             line = "Exec=" + line.split(" -- ", 1)[1]
         out.append(line)
     return "\n".join(out) + "\n"

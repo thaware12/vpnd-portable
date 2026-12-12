@@ -1,0 +1,1258 @@
+#!/usr/bin/python3 -I
+import argparse
+import grp
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _bootstrap_vpnd_lib() -> None:
+    if "vpnd" in sys.modules:
+        return
+    self_real = os.path.realpath(__file__)
+    if self_real.startswith("/usr/local/bin/"):
+        candidates = ("/usr/local/lib/vpnd", "/usr/lib/vpnd")
+    elif self_real.startswith("/usr/bin/"):
+        candidates = ("/usr/lib/vpnd", "/usr/local/lib/vpnd")
+    else:
+        candidates = ("/usr/local/lib/vpnd", "/usr/lib/vpnd")
+    for cand in candidates:
+        vpnd_py = os.path.join(cand, "vpnd.py")
+        try:
+            cur = cand
+            chain_ok = True
+            while True:
+                st_d = os.stat(cur)
+                if not stat.S_ISDIR(st_d.st_mode) or st_d.st_uid != 0 or (st_d.st_mode & 0o022) != 0:
+                    chain_ok = False
+                    break
+                if cur == "/":
+                    break
+                cur = os.path.dirname(cur)
+            if not chain_ok:
+                continue
+            st_raw = os.lstat(vpnd_py)
+            resolved = os.path.realpath(vpnd_py)
+            st_res = os.stat(resolved)
+        except OSError:
+            continue
+        if (
+            os.path.dirname(resolved) == cand
+            and st_raw.st_uid == 0
+            and stat.S_ISREG(st_res.st_mode)
+            and st_res.st_uid == 0
+            and (st_res.st_mode & 0o022) == 0
+        ):
+            sys.path.insert(0, cand)
+            return
+
+
+_bootstrap_vpnd_lib()
+import vpnd  # noqa: E402
+
+STATE_FILE = Path("/var/lib/vpnd/pre-install-state")
+BACKUPS_DIR = Path("/var/lib/vpnd/backups")
+RUN_DIR = Path("/run/vpnd")
+NIC_STATE_FILE = RUN_DIR / "disabled-nics.json"
+PROFILES_DIR = Path("/etc/vpnd/profiles")
+
+NFT_CONF_PATH = Path("/etc/nftables.conf")
+NFT_DROPIN_PATH = Path("/etc/systemd/system/nftables.service.d/vpnd.conf")
+NM_CONF_PATH = Path("/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf")
+TRAY_UNIT_PATH = Path("/etc/systemd/user/vpn-tray.service")
+SYSTEMD_USER_DIR = Path("/etc/systemd/user")
+SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
+PACMAN_HOOK_PATH = Path("/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook")
+VPND_SERVICE = "vpnd.service"
+
+TERMINAL_CANDIDATES = (
+    "xdg-terminal-exec",
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "ptyxis",
+    "lxterminal",
+    "mate-terminal",
+    "tilix",
+    "sakura",
+    "rio",
+    "st",
+    "urxvt",
+    "xterm",
+)
+
+
+def _own_prefix() -> str:
+    return vpnd.prefix_from_path(__file__) or "/usr/local"
+
+
+def _run(cmd: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, text=True, capture_output=True, check=False, env=env)
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, content: bytes, mode: int, *, dir_mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None:
+        os.chown(path.parent, 0, 0)
+        os.chmod(path.parent, dir_mode)
+
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chown(tmp, 0, 0)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_atomic(src: Path, dst: Path, mode: int) -> None:
+    data = src.read_bytes()
+    if dst.is_symlink():
+        dst.unlink()
+    _atomic_write_bytes(dst, data, mode)
+
+
+def _copy_preserve_entry(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        data = src.read_bytes()
+        st = os.stat(src)
+        _atomic_write_bytes(dst, data, stat.S_IMODE(st.st_mode))
+
+
+def _verify_restored_entry(backup: Path, target: Path) -> bool:
+    if backup.is_symlink():
+        return target.is_symlink() and os.readlink(backup) == os.readlink(target)
+    if not target.is_file() or target.is_symlink():
+        return False
+    return backup.read_bytes() == target.read_bytes()
+
+
+def _parse_shell_state(path: Path) -> dict[str, str]:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise RuntimeError(f"Untrusted state file ownership/permissions: {path}")
+    out: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        if not re.fullmatch(r"[A-Z0-9_]+", key):
+            continue
+        parsed = shlex.split(v)
+        out[key] = parsed[0] if len(parsed) == 1 else ("" if not parsed else " ".join(parsed))
+    return out
+
+
+def _serialize_shell_state(values: dict[str, str]) -> bytes:
+    lines = [f"{k}={shlex.quote(v)}\n" for k, v in values.items()]
+    return "".join(lines).encode("utf-8")
+
+
+def _nm_is_installed() -> bool:
+    if Path("/etc/NetworkManager").is_dir():
+        return True
+    return _run(["systemctl", "cat", "NetworkManager.service"]).returncode == 0
+
+
+def _reload_nm_conf() -> tuple[bool, str]:
+    if _run(["systemctl", "is-active", "--quiet", "NetworkManager.service"]).returncode != 0:
+        return True, ""
+    if shutil.which("nmcli"):
+        res = _run(["nmcli", "general", "reload", "conf"])
+    else:
+        res = _run(["systemctl", "reload", "NetworkManager.service"])
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+    return True, ""
+
+
+def _check_systemd_and_cgroup() -> None:
+    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        raise RuntimeError("Unified cgroup v2 is required (/sys/fs/cgroup/cgroup.controllers missing).")
+    res = _run(["systemctl", "--version"])
+    first = (res.stdout.splitlines() or [""])[0]
+    m = re.search(r"(\d+)", first)
+    sd_ver = int(m.group(1)) if m else 0
+    if sd_ver < 255:
+        raise RuntimeError(f"systemd >= 255 required (found: {sd_ver or 'unknown'}).")
+
+
+def _check_conflicting_firewalls() -> None:
+    for fw in ("ufw.service", "firewalld.service"):
+        active = _run(["systemctl", "is-active", "--quiet", fw]).returncode == 0
+        en_state = _run(["systemctl", "is-enabled", fw]).stdout.strip()
+        enabled = en_state in ("enabled", "enabled-runtime")
+        if active or enabled:
+            if active and enabled:
+                status = "active and enabled"
+            elif active:
+                status = "currently active"
+            else:
+                status = f"enabled at boot ({en_state})"
+            raise RuntimeError(
+                f"{fw} is {status} and conflicts with nftables.service. "
+                f"Disable it first: sudo systemctl disable --now {fw}"
+            )
+
+
+def _check_other_prefix_conflict() -> None:
+    own = _own_prefix()
+    conflicts = vpnd.detect_other_prefix_artifacts(own)
+    if conflicts:
+        other = "/usr/local" if own == "/usr" else "/usr"
+        remedy = (
+            "sudo bash uninstall.sh"
+            if other == "/usr/local"
+            else "sudo pacman -Rns vpnd-portable-bin"
+        )
+        sample = ", ".join(conflicts[:4])
+        raise RuntimeError(
+            f"Conflicting {other} installation detected ({sample}). "
+            f"Remove the {other} installation first ({remedy}) before activating {own}."
+        )
+
+
+def _check_wheel_eligibility() -> None:
+    try:
+        wgr = grp.getgrnam("wheel")
+    except KeyError as exc:
+        raise RuntimeError("Required 'wheel' group does not exist on this system.") from exc
+
+    wmem = set(wgr.gr_mem)
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        try:
+            pw = pwd.getpwnam(sudo_user)
+        except KeyError as exc:
+            raise RuntimeError(f"Invoking SUDO_USER '{sudo_user}' not found.") from exc
+        if pw.pw_gid != wgr.gr_gid and sudo_user not in wmem:
+            raise RuntimeError(
+                f"Invoking user '{sudo_user}' is not in the 'wheel' group; refusing activation.\n"
+                f"vpnd.sock (0660 root:wheel) and transition.lock (0640 root:wheel) require wheel membership.\n"
+                f"Run: sudo usermod -aG wheel {sudo_user}  (then log out and back in before activating)."
+            )
+    else:
+        eligible = [
+            pw.pw_name
+            for pw in pwd.getpwall()
+            if 1000 <= pw.pw_uid < 65534
+            and not pw.pw_shell.endswith(("nologin", "false"))
+            and (pw.pw_gid == wgr.gr_gid or pw.pw_name in wmem)
+        ]
+        if not eligible:
+            raise RuntimeError(
+                "No eligible local desktop user (UID >= 1000) belongs to the 'wheel' group; refusing activation.\n"
+                "Add your desktop user first: sudo usermod -aG wheel <username>"
+            )
+
+
+def _resolve_template(template_name: str, legacy_etc_name: str | None = None) -> Path:
+    path = vpnd.resolve_template_file(
+        template_name,
+        own_file=__file__,
+        legacy_etc_name=legacy_etc_name,
+    )
+    if path is None:
+        own = _own_prefix()
+        raise FileNotFoundError(
+            f"Required staged template '{template_name}' not found in {own}/share/vpnd/templates/"
+        )
+    return path
+
+
+def _collect_tray_links(root: Path, unit_path: Path) -> list[dict[str, str]]:
+    links: list[dict[str, str]] = []
+    if not root.is_dir():
+        return links
+    for p in sorted(root.rglob("*")):
+        if p == unit_path or not p.is_symlink():
+            continue
+        target = os.readlink(p)
+        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
+            links.append({"rel": p.relative_to(root).as_posix(), "target": target})
+    return links
+
+
+def _clear_tray_links(root: Path, unit_path: Path) -> None:
+    if not root.is_dir():
+        return
+    for p in sorted(root.rglob("*")):
+        if p == unit_path or not p.is_symlink():
+            continue
+        target = os.readlink(p)
+        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
+            p.unlink(missing_ok=True)
+
+
+def _warn_user_environment() -> None:
+    if not any(shutil.which(t) for t in TERMINAL_CANDIDATES):
+        print(
+            "WARNING: No supported terminal emulator detected. Install one (or set \"terminal\" in /etc/vpnd/config.json) if you use Terminal=true desktop launchers."
+        )
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        try:
+            home = Path(pwd.getpwnam(sudo_user).pw_dir)
+            if (home / ".config/systemd/user/vpn-tray.service").is_file():
+                print(
+                    f"NOTE: {home}/.config/systemd/user/vpn-tray.service exists and takes precedence over {TRAY_UNIT_PATH}."
+                )
+        except KeyError:
+            pass
+
+
+def _sync_all_users(*, restore: bool) -> None:
+    sync_bin = vpnd.resolve_system_bin("vpn-sync-all-users", own_file=__file__, require_exists=True)
+    if not sync_bin:
+        raise RuntimeError("Trusted vpn-sync-all-users helper not found.")
+    cmd = [sync_bin] + (["--restore"] if restore else [])
+    res = _run(cmd)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+        raise RuntimeError(f"vpn-sync-all-users failed: {detail}")
+
+
+def _restart_sudo_user_tray() -> None:
+    tray_bin = vpnd.resolve_system_bin("vpnd-tray", own_file=__file__, require_exists=True)
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if not tray_bin or not sudo_user or sudo_user == "root":
+        return
+    try:
+        pw = pwd.getpwnam(sudo_user)
+    except KeyError:
+        return
+    rt_dir = f"/run/user/{pw.pw_uid}"
+    bus_sock = Path(rt_dir) / "bus"
+    if not bus_sock.is_socket():
+        return
+    env = {
+        "HOME": pw.pw_dir,
+        "USER": sudo_user,
+        "XDG_RUNTIME_DIR": rt_dir,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_sock}",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+    }
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    subprocess.run(
+        ["systemctl", "--user", "restart", "vpn-tray.service"],
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+
+
+def cmd_activate(args) -> int:
+    if os.geteuid() != 0:
+        print("Error: 'vpn-setup activate' must run as root (use sudo vpn-setup activate).", file=sys.stderr)
+        return 1
+
+    try:
+        _check_cgroup_and_conf_prereqs(allow_no_profiles=args.allow_no_profiles)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    _warn_user_environment()
+
+    nft_tpl = _resolve_template("nftables.conf.vpnd", legacy_etc_name="nftables.conf.vpnd")
+    tray_tpl = _resolve_template("vpn-tray.service.vpnd", legacy_etc_name="vpn-tray.service.vpnd")
+    nm_tpl = _resolve_template("99-vpnd-connectivity.conf.vpnd", legacy_etc_name="99-vpnd-connectivity.conf.vpnd")
+    dropin_tpl = _resolve_template("nftables-vpnd.conf")
+    hook_tpl = _resolve_template("95-vpnd-desktop-sync.hook")
+
+    manage_nm_now = (not args.keep_nm_connectivity) and _nm_is_installed()
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(BACKUPS_DIR, 0, 0)
+    os.chmod(BACKUPS_DIR, 0o700)
+
+    print("[1/3] Recording pre-activation state and backing up firewall/tray/NetworkManager files...")
+    if not STATE_FILE.exists():
+        nft_was_enabled = _run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip() or "disabled"
+        nft_was_active = _run(["systemctl", "is-active", "nftables.service"]).stdout.strip() or "inactive"
+
+        if NFT_CONF_PATH.is_file():
+            nft_conf_existed = "yes"
+            nft_conf_backup = str(BACKUPS_DIR / f"nftables.conf.pre-vpnd.{ts}.bak")
+            _copy_preserve_entry(NFT_CONF_PATH, Path(nft_conf_backup))
+        else:
+            nft_conf_existed = "no"
+            nft_conf_backup = ""
+
+        if NFT_DROPIN_PATH.is_file():
+            nft_dropin_existed = "yes"
+            nft_dropin_backup = str(BACKUPS_DIR / f"nftables-vpnd.conf.pre-vpnd.{ts}.bak")
+            _copy_preserve_entry(NFT_DROPIN_PATH, Path(nft_dropin_backup))
+        else:
+            nft_dropin_existed = "no"
+            nft_dropin_backup = ""
+
+        if TRAY_UNIT_PATH.is_symlink() and os.readlink(TRAY_UNIT_PATH) == "/dev/null":
+            tray_unit_existed = "masked"
+            tray_unit_backup = ""
+        elif TRAY_UNIT_PATH.is_file() or TRAY_UNIT_PATH.is_symlink():
+            tray_unit_existed = "yes"
+            tray_unit_backup = str(BACKUPS_DIR / f"vpn-tray.service.pre-vpnd.{ts}.bak")
+            _copy_preserve_entry(TRAY_UNIT_PATH, Path(tray_unit_backup))
+        else:
+            tray_unit_existed = "no"
+            tray_unit_backup = ""
+
+        tray_links_backup = str(BACKUPS_DIR / f"vpn-tray-links.pre-vpnd.{ts}.json")
+        links = _collect_tray_links(SYSTEMD_USER_DIR, TRAY_UNIT_PATH)
+        _atomic_write_bytes(Path(tray_links_backup), (json.dumps(links, indent=2) + "\n").encode("utf-8"), 0o600)
+
+        nm_conn_managed = "no"
+        nm_conn_existed = "no"
+        nm_conn_backup = ""
+        if manage_nm_now:
+            nm_conn_managed = "yes"
+            if NM_CONF_PATH.is_symlink() or NM_CONF_PATH.is_file():
+                nm_conn_existed = "yes"
+                nm_conn_backup = str(BACKUPS_DIR / f"99-vpnd-connectivity.conf.pre-vpnd.{ts}.bak")
+                _copy_preserve_entry(NM_CONF_PATH, Path(nm_conn_backup))
+
+        state_values = {
+            "NFT_WAS_ENABLED": nft_was_enabled,
+            "NFT_WAS_ACTIVE": nft_was_active,
+            "NFT_CONF_EXISTED": nft_conf_existed,
+            "NFT_CONF_BACKUP": nft_conf_backup,
+            "NFT_DROPIN_EXISTED": nft_dropin_existed,
+            "NFT_DROPIN_BACKUP": nft_dropin_backup,
+            "TRAY_UNIT_EXISTED": tray_unit_existed,
+            "TRAY_UNIT_BACKUP": tray_unit_backup,
+            "TRAY_LINKS_BACKUP": tray_links_backup,
+            "NM_CONN_MANAGED": nm_conn_managed,
+            "NM_CONN_EXISTED": nm_conn_existed,
+            "NM_CONN_BACKUP": nm_conn_backup,
+        }
+        _atomic_write_bytes(STATE_FILE, _serialize_shell_state(state_values), 0o600, dir_mode=0o755)
+    else:
+        existing_raw = STATE_FILE.read_text(encoding="utf-8")
+        existing = _parse_shell_state(STATE_FILE)
+        nm_conn_managed = existing.get("NM_CONN_MANAGED", "")
+        nm_conn_existed = existing.get("NM_CONN_EXISTED", "")
+        nm_conn_backup = existing.get("NM_CONN_BACKUP", "")
+
+        need_nm_update = False
+        if not nm_conn_managed:
+            nm_conn_managed = "no"
+            nm_conn_existed = "no"
+            nm_conn_backup = ""
+            need_nm_update = True
+
+        if manage_nm_now and nm_conn_managed != "yes":
+            nm_conn_managed = "yes"
+            if NM_CONF_PATH.is_symlink() or NM_CONF_PATH.is_file():
+                nm_conn_existed = "yes"
+                nm_conn_backup = str(BACKUPS_DIR / f"99-vpnd-connectivity.conf.pre-vpnd.{ts}.bak")
+                _copy_preserve_entry(NM_CONF_PATH, Path(nm_conn_backup))
+            else:
+                nm_conn_existed = "no"
+                nm_conn_backup = ""
+            need_nm_update = True
+
+        if need_nm_update:
+            kept_lines = [
+                ln
+                for ln in existing_raw.splitlines()
+                if not re.match(r"^NM_CONN_(MANAGED|EXISTED|BACKUP)=", ln)
+            ]
+            kept_lines.extend([
+                f"NM_CONN_MANAGED={shlex.quote(nm_conn_managed)}",
+                f"NM_CONN_EXISTED={shlex.quote(nm_conn_existed)}",
+                f"NM_CONN_BACKUP={shlex.quote(nm_conn_backup)}",
+            ])
+            _atomic_write_bytes(STATE_FILE, ("\n".join(kept_lines) + "\n").encode("utf-8"), 0o600)
+
+    print("[2/3] Installing nftables ruleset, systemd drop-in, tray unit, pacman hook, and desktop wrappers...")
+    _copy_atomic(nft_tpl, NFT_CONF_PATH, 0o644)
+    _copy_atomic(dropin_tpl, NFT_DROPIN_PATH, 0o644)
+
+    if manage_nm_now:
+        if NM_CONF_PATH.is_symlink() or NM_CONF_PATH.exists():
+            NM_CONF_PATH.unlink()
+        _copy_atomic(nm_tpl, NM_CONF_PATH, 0o644)
+        if not NM_CONF_PATH.is_file() or NM_CONF_PATH.read_bytes() != nm_tpl.read_bytes():
+            print(f"Error: Verification failed after installing {NM_CONF_PATH}.", file=sys.stderr)
+            return 1
+        ok_nm, nm_err = _reload_nm_conf()
+        if not ok_nm:
+            print(f"Error: Failed to reload NetworkManager configuration after installing {NM_CONF_PATH}: {nm_err}", file=sys.stderr)
+            return 1
+
+    _clear_tray_links(SYSTEMD_USER_DIR, TRAY_UNIT_PATH)
+    _copy_atomic(tray_tpl, TRAY_UNIT_PATH, 0o644)
+    _copy_atomic(hook_tpl, PACMAN_HOOK_PATH, 0o644)
+
+    _sync_all_users(restore=False)
+
+    print("[3/3] Enabling services and verifying default-deny firewall via vpn-master on...")
+    if _run(["systemctl", "daemon-reload"]).returncode != 0:
+        print("Error: systemctl daemon-reload failed.", file=sys.stderr)
+        return 1
+    if _run(["systemctl", "enable", "nftables.service", "vpnd.service"]).returncode != 0:
+        print("Error: Failed to enable nftables.service and vpnd.service.", file=sys.stderr)
+        return 1
+
+    tray_bin = vpnd.resolve_system_bin("vpnd-tray", own_file=__file__, require_exists=True)
+    if tray_bin:
+        if _run(["systemctl", "--global", "enable", "vpn-tray.service"]).returncode != 0:
+            print("Error: Failed to enable global vpn-tray.service.", file=sys.stderr)
+            return 1
+        want_link = SYSTEMD_USER_DIR / "default.target.wants/vpn-tray.service"
+        if not want_link.is_symlink():
+            print(f"Error: Global tray symlink {want_link} was not created.", file=sys.stderr)
+            return 1
+    else:
+        print("NOTE: vpnd-tray not installed; skipping global vpn-tray.service enable.")
+
+    master_bin = vpnd.resolve_system_bin("vpn-master", own_file=__file__, require_exists=True)
+    if not master_bin:
+        print("Error: Trusted vpn-master binary not found.", file=sys.stderr)
+        return 1
+    m_res = subprocess.run([master_bin, "on", "--wait"], check=False)
+    if m_res.returncode != 0:
+        return m_res.returncode
+
+    if tray_bin:
+        _restart_sudo_user_tray()
+
+    ctl_bin = vpnd.resolve_system_bin("vpn-ctl", own_file=__file__)
+    selftest_bin = vpnd.resolve_system_bin("vpn-selftest", own_file=__file__)
+    print("")
+    print("ACTIVATION COMPLETE.")
+    print("- Default-deny firewall and vpnd are active and verified.")
+    print("- Only local users in the 'wheel' group received wrapped desktop launchers.")
+    print(f"- Check status anytime: {Path(ctl_bin).name} status && {Path(ctl_bin).name} details")
+    print(f"- Verify full suite (needs >=2 working profiles for Test 3): sudo {selftest_bin}")
+    return 0
+
+
+def _check_cgroup_and_conf_prereqs(*, allow_no_profiles: bool) -> None:
+    _check_cgroup_and_cgroup_fs()
+    _check_conflicting_firewalls()
+    _check_other_prefix_conflict()
+    _check_wheel_eligibility()
+    if not allow_no_profiles:
+        profs = list(PROFILES_DIR.glob("*.conf")) if PROFILES_DIR.is_dir() else []
+        if not [p for p in profs if p.is_file()]:
+            raise RuntimeError(
+                "No WireGuard profiles found in /etc/vpnd/profiles/.\n"
+                "Import one in vpnd-manager -> VPN Profiles (or install to /etc/vpnd/profiles/), "
+                "or pass --allow-no-profiles if you intentionally want default-deny with no VPN profiles."
+            )
+
+
+def _check_cgroup_and_cgroup_fs() -> None:
+    _check_systemd_and_cgroup()
+
+
+def _check_app_gate_table() -> int:
+    if not shutil.which("nft"):
+        return 2
+    res = _run(["nft", "list", "tables"])
+    if res.returncode != 0:
+        return 2
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    return 0 if "table inet app_gate" in lines else 1
+
+
+def _list_active_routed_units() -> list[str]:
+    res = _run([
+        "systemctl",
+        "list-units",
+        "--type=service",
+        "--state=active,activating,reloading,deactivating",
+        "--no-legend",
+        "--plain",
+        "--no-pager",
+        "vpnd-direct-*.service",
+        "vpnd-vpn-*.service",
+        "vpnd-offline-*.service",
+    ])
+    if res.returncode != 0:
+        raise RuntimeError(f"systemctl list-units failed: {res.stderr.strip()}")
+    units: list[str] = []
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            units.append(parts[0])
+    return units
+
+
+def _handle_active_routed_units(phase: str, *, stop_apps: bool, pacman_remove: bool) -> None:
+    try:
+        units = _list_active_routed_units()
+    except Exception as exc:
+        if pacman_remove:
+            print(f"WARNING: {exc} ({phase}); continuing pacman teardown.", file=sys.stderr)
+            return
+        raise RuntimeError(
+            f"Unable to inspect active vpnd routed application units via systemctl ({phase}). Preserving recovery metadata."
+        ) from exc
+
+    if not units:
+        return
+
+    if not stop_apps:
+        joined = "\n".join(f"  - {u}" for u in units)
+        raise RuntimeError(
+            f"Active vpnd routed application unit(s) detected {phase}:\n{joined}\n\n"
+            "Close these applications first and re-run, or pass --stop-apps:\n"
+            "  sudo vpn-setup deactivate --stop-apps"
+        )
+
+    print(f"Stopping {len(units)} active vpnd routed application unit(s) ({phase})...")
+    st_res = _run(["systemctl", "stop", *units])
+    if st_res.returncode != 0:
+        msg = f"Failed to stop active vpnd routed application units ({phase}): {st_res.stderr.strip()}"
+        if pacman_remove:
+            print(f"WARNING: {msg}", file=sys.stderr)
+            return
+        raise RuntimeError(msg)
+
+    try:
+        post_units = _list_active_routed_units()
+    except Exception as exc:
+        if pacman_remove:
+            print(f"WARNING: Post-stop unit inspection failed ({phase}): {exc}", file=sys.stderr)
+            return
+        raise RuntimeError(f"Post-stop inspection of vpnd routed units failed ({phase}).") from exc
+
+    if post_units:
+        msg = f"Some vpnd routed application units are still active after stop ({phase}): {', '.join(post_units)}"
+        if pacman_remove:
+            print(f"WARNING: {msg}", file=sys.stderr)
+            return
+        raise RuntimeError(msg)
+
+
+def _check_pending_disabled_nics() -> int:
+    try:
+        st = os.lstat(NIC_STATE_FILE)
+    except FileNotFoundError:
+        return 1
+    except OSError as exc:
+        print(f"Unable to stat {NIC_STATE_FILE}: {exc}", file=sys.stderr)
+        return 2
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+        print(f"Untrusted or non-regular NIC recovery file: {NIC_STATE_FILE}", file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(NIC_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"Unreadable NIC recovery file {NIC_STATE_FILE}: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(data, dict) or not isinstance(data.get("interfaces"), list):
+        return 2
+    ifaces = [x for x in data["interfaces"] if isinstance(x, str) and x]
+    if len(ifaces) != len(data["interfaces"]):
+        return 2
+    return 0 if ifaces else 1
+
+
+def _restore_disabled_nics_fallback() -> bool:
+    try:
+        st = os.lstat(NIC_STATE_FILE)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+            return False
+        data = json.loads(NIC_STATE_FILE.read_text(encoding="utf-8"))
+        recorded = sorted({x for x in data.get("interfaces", []) if isinstance(x, str) and x})
+    except Exception:
+        return False
+
+    if not recorded:
+        NIC_STATE_FILE.unlink(missing_ok=True)
+        return True
+
+    res = _run(["ip", "-j", "link", "show"])
+    if res.returncode != 0:
+        return False
+    try:
+        present = {item["ifname"]: item.get("flags", []) for item in json.loads(res.stdout)}
+    except Exception:
+        return False
+
+    failed = set()
+    missing = set()
+    to_verify = []
+    for ifname in recorded:
+        if ifname not in present:
+            missing.add(ifname)
+            continue
+        to_verify.append(ifname)
+        if _run(["ip", "link", "set", "dev", ifname, "up"]).returncode != 0:
+            failed.add(ifname)
+
+    if to_verify:
+        verify = _run(["ip", "-j", "link", "show"])
+        if verify.returncode != 0:
+            return False
+        post = {item["ifname"]: item.get("flags", []) for item in json.loads(verify.stdout)}
+        for ifname in to_verify:
+            if "UP" not in post.get(ifname, []):
+                failed.add(ifname)
+
+    remaining = sorted(failed | missing)
+    if remaining:
+        _atomic_write_bytes(
+            NIC_STATE_FILE,
+            (json.dumps({"interfaces": remaining}, indent=2) + "\n").encode("utf-8"),
+            0o644,
+        )
+        return False
+
+    NIC_STATE_FILE.unlink(missing_ok=True)
+    return True
+
+
+def _validate_tray_links_manifest(manifest_path: Path) -> list[dict[str, str]]:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("Invalid tray symlink manifest format")
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid tray symlink manifest entry")
+        rel = item.get("rel")
+        target = item.get("target")
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            raise ValueError(f"Unsafe tray symlink relative path: {rel!r}")
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"Invalid tray symlink target: {target!r}")
+    return data
+
+
+def _detect_legacy_activation_reasons(*, tbl_rc: int, nic_rc: int) -> list[str]:
+    reasons: list[str] = []
+    if tbl_rc == 0:
+        reasons.append("live nftables table 'inet app_gate' is loaded")
+    if nic_rc == 0:
+        reasons.append(f"{NIC_STATE_FILE} lists emergency-disabled network interfaces awaiting restoration")
+    try:
+        routed = _list_active_routed_units()
+        if routed:
+            reasons.append(f"{len(routed)} active vpnd routed application unit(s) are still running")
+    except Exception:
+        pass
+    if _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0:
+        reasons.append(f"{VPND_SERVICE} is currently active")
+    if _run(["systemctl", "is-enabled", VPND_SERVICE]).stdout.strip() == "enabled":
+        reasons.append(f"{VPND_SERVICE} is enabled")
+    if NFT_CONF_PATH.is_file() and "table inet app_gate" in NFT_CONF_PATH.read_text(errors="ignore"):
+        reasons.append(f"{NFT_CONF_PATH} contains 'table inet app_gate'")
+    if NFT_DROPIN_PATH.exists() or NFT_DROPIN_PATH.is_symlink():
+        reasons.append(f"{NFT_DROPIN_PATH} exists")
+    if PACMAN_HOOK_PATH.exists() or PACMAN_HOOK_PATH.is_symlink():
+        reasons.append(f"{PACMAN_HOOK_PATH} exists")
+    if not TRAY_UNIT_PATH.is_symlink() and TRAY_UNIT_PATH.is_file():
+        tray_txt = TRAY_UNIT_PATH.read_text(errors="ignore")
+        if re.search(r"/usr(/local)?/bin/vpnd?-tray", tray_txt):
+            reasons.append(f"{TRAY_UNIT_PATH} is a vpnd-managed global tray unit")
+    if not NM_CONF_PATH.is_symlink() and NM_CONF_PATH.is_file():
+        if "Managed by vpnd-portable" in NM_CONF_PATH.read_text(errors="ignore"):
+            reasons.append(f"{NM_CONF_PATH} is a vpnd-managed NetworkManager connectivity drop-in")
+    if SYSTEMD_SYSTEM_DIR.is_dir():
+        for p in sorted(SYSTEMD_SYSTEM_DIR.glob("*.d/90-vpnd-route.conf")):
+            if not p.is_symlink() and p.is_file() and "Managed by vpnd-portable" in p.read_text(errors="ignore"):
+                reasons.append("vpnd-managed service routing drop-ins (90-vpnd-route.conf) exist under /etc/systemd/system")
+                break
+    return reasons
+
+
+def _remove_service_route_dropins() -> None:
+    if not SYSTEMD_SYSTEM_DIR.is_dir():
+        return
+    for p in sorted(SYSTEMD_SYSTEM_DIR.glob("*.d/90-vpnd-route.conf")):
+        if not p.is_symlink() and p.is_file() and "Managed by vpnd-portable" in p.read_text(errors="ignore"):
+            p.unlink(missing_ok=True)
+            try:
+                p.parent.rmdir()
+            except OSError:
+                pass
+            print(f"Removed service routing drop-in: {p}")
+
+
+def _disable_firewall_and_vpnd(*, tbl_rc: int, nic_rc: int, pacman_remove: bool) -> None:
+    vpnd_active = _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0
+    if vpnd_active or tbl_rc == 0 or nic_rc == 0:
+        master_bin = vpnd.resolve_system_bin("vpn-master", own_file=__file__, require_exists=True)
+        used_fallback = False
+        if master_bin:
+            m_res = subprocess.run([master_bin, "off", "--wait"], check=False)
+            if m_res.returncode != 0:
+                if not pacman_remove:
+                    raise RuntimeError(
+                        f"vpn-master off failed (rc={m_res.returncode}); preserving controller and {NIC_STATE_FILE}."
+                    )
+                print(
+                    f"WARNING: vpn-master off failed (rc={m_res.returncode}); executing emergency pacman removal fallback.",
+                    file=sys.stderr,
+                )
+                used_fallback = True
+        else:
+            used_fallback = True
+
+        if used_fallback:
+            if _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0:
+                _run(["systemctl", "stop", VPND_SERVICE])
+            if _check_app_gate_table() == 0:
+                _run(["nft", "delete", "table", "inet", "app_gate"])
+            if _check_pending_disabled_nics() == 0:
+                if not _restore_disabled_nics_fallback() and not pacman_remove:
+                    raise RuntimeError(f"Failed to restore emergency-disabled NICs from {NIC_STATE_FILE}.")
+
+    post_tbl = _check_app_gate_table()
+    post_nic = _check_pending_disabled_nics()
+    if post_tbl == 0:
+        if pacman_remove:
+            _run(["nft", "delete", "table", "inet", "app_gate"])
+        else:
+            raise RuntimeError("table inet app_gate is still loaded in nftables after OFF.")
+    elif post_tbl == 2 and not pacman_remove:
+        raise RuntimeError("Post-disable nftables inspection failed.")
+
+    if post_nic in (0, 2) and not pacman_remove:
+        raise RuntimeError(f"Emergency-disabled NIC recovery incomplete at {NIC_STATE_FILE}.")
+
+
+def cmd_deactivate(args) -> int:
+    if os.geteuid() != 0:
+        print("Error: 'vpn-setup deactivate' must run as root (use sudo vpn-setup deactivate).", file=sys.stderr)
+        return 1
+
+    stop_apps = bool(args.stop_apps)
+    pacman_remove = bool(args.pacman_remove)
+
+    state: dict[str, str] = {}
+    has_pre_state = STATE_FILE.is_file()
+    if has_pre_state:
+        try:
+            state = _parse_shell_state(STATE_FILE)
+        except Exception as exc:
+            if not pacman_remove:
+                print(f"ABORTED: {exc}", file=sys.stderr)
+                return 1
+            print(f"WARNING: {exc}; continuing pacman best-effort cleanup.", file=sys.stderr)
+            has_pre_state = False
+
+    if has_pre_state:
+        try:
+            if state.get("NFT_CONF_EXISTED") == "yes":
+                b = Path(state.get("NFT_CONF_BACKUP", ""))
+                if not str(b) or not b.is_file():
+                    raise RuntimeError(f"Recorded /etc/nftables.conf backup '{b}' is missing.")
+            if state.get("NFT_DROPIN_EXISTED") == "yes":
+                b = Path(state.get("NFT_DROPIN_BACKUP", ""))
+                if not str(b) or not b.is_file():
+                    raise RuntimeError(f"Recorded drop-in backup '{b}' is missing.")
+            if state.get("TRAY_UNIT_EXISTED") == "yes":
+                b = Path(state.get("TRAY_UNIT_BACKUP", ""))
+                if not str(b) or (not b.is_file() and not b.is_symlink()):
+                    raise RuntimeError(f"Recorded tray unit backup '{b}' is missing.")
+            tl = Path(state.get("TRAY_LINKS_BACKUP", ""))
+            if not str(tl) or not tl.is_file():
+                raise RuntimeError(f"Recorded tray symlink manifest '{tl}' is missing.")
+            _validate_tray_links_manifest(tl)
+            if state.get("NM_CONN_MANAGED") == "yes" and state.get("NM_CONN_EXISTED") == "yes":
+                b = Path(state.get("NM_CONN_BACKUP", ""))
+                if not str(b) or (not b.is_file() and not b.is_symlink()):
+                    raise RuntimeError(f"Recorded NetworkManager connectivity backup '{b}' is missing.")
+        except Exception as exc:
+            if not pacman_remove:
+                print(f"ABORTED: {exc} Preserving {STATE_FILE}.", file=sys.stderr)
+                return 1
+            print(f"WARNING: {exc} Continuing pacman best-effort cleanup.", file=sys.stderr)
+            has_pre_state = False
+
+    tbl_rc = _check_app_gate_table()
+    nic_rc = _check_pending_disabled_nics()
+    if tbl_rc == 2 and not pacman_remove:
+        print("ABORTED: Unable to inspect nftables state (nft list tables failed).", file=sys.stderr)
+        return 1
+    if nic_rc == 2 and not pacman_remove:
+        print(f"ABORTED: Unable to safely inspect {NIC_STATE_FILE}.", file=sys.stderr)
+        return 1
+
+    if not has_pre_state:
+        reasons = _detect_legacy_activation_reasons(tbl_rc=tbl_rc, nic_rc=nic_rc)
+        if not reasons:
+            print("Install-only state confirmed (no active vpnd host integration present).")
+            return 0
+        if not pacman_remove:
+            print(
+                f"ABORTED: Recovery metadata ({STATE_FILE}) is missing, but activated vpnd state was detected:",
+                file=sys.stderr,
+            )
+            for r in reasons:
+                print(f"  - {r}", file=sys.stderr)
+            return 1
+        print(
+            f"WARNING: {STATE_FILE} missing during pacman removal; executing best-effort cleanup of active state.",
+            file=sys.stderr,
+        )
+
+    try:
+        _handle_active_routed_units("before disabling vpnd", stop_apps=stop_apps, pacman_remove=pacman_remove)
+        _disable_firewall_and_vpnd(tbl_rc=tbl_rc, nic_rc=nic_rc, pacman_remove=pacman_remove)
+        _handle_active_routed_units("after disabling vpnd", stop_apps=stop_apps, pacman_remove=pacman_remove)
+    except Exception as exc:
+        print(f"ABORTED: {exc}", file=sys.stderr)
+        return 1
+
+    errors: list[str] = []
+
+    def _step(desc: str, fn) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            if pacman_remove:
+                errors.append(f"{desc}: {exc}")
+                print(f"WARNING ({desc}): {exc}", file=sys.stderr)
+            else:
+                raise
+
+    try:
+        if has_pre_state:
+            def _restore_nft_conf():
+                if state.get("NFT_CONF_EXISTED") == "yes":
+                    bak = Path(state["NFT_CONF_BACKUP"])
+                    _copy_preserve_entry(bak, NFT_CONF_PATH)
+                    if not _verify_restored_entry(bak, NFT_CONF_PATH):
+                        raise RuntimeError("Verification failed restoring /etc/nftables.conf")
+                elif NFT_CONF_PATH.is_file() and "table inet app_gate" in NFT_CONF_PATH.read_text(errors="ignore"):
+                    NFT_CONF_PATH.unlink()
+
+            _step("restore nftables.conf", _restore_nft_conf)
+
+            def _restore_dropin():
+                if state.get("NFT_DROPIN_EXISTED") == "yes":
+                    bak = Path(state["NFT_DROPIN_BACKUP"])
+                    _copy_preserve_entry(bak, NFT_DROPIN_PATH)
+                    if not _verify_restored_entry(bak, NFT_DROPIN_PATH):
+                        raise RuntimeError(f"Verification failed restoring {NFT_DROPIN_PATH}")
+                else:
+                    NFT_DROPIN_PATH.unlink(missing_ok=True)
+                    try:
+                        NFT_DROPIN_PATH.parent.rmdir()
+                    except OSError:
+                        pass
+
+            _step("restore nftables drop-in", _restore_dropin)
+            _step("remove service drop-ins", _remove_service_route_dropins)
+
+            def _restore_nm():
+                if state.get("NM_CONN_MANAGED") != "yes":
+                    return
+                if state.get("NM_CONN_EXISTED") == "yes":
+                    bak = Path(state["NM_CONN_BACKUP"])
+                    _copy_preserve_entry(bak, NM_CONF_PATH)
+                    if not _verify_restored_entry(bak, NM_CONF_PATH):
+                        raise RuntimeError(f"Verification failed restoring {NM_CONF_PATH}")
+                else:
+                    NM_CONF_PATH.unlink(missing_ok=True)
+                    try:
+                        NM_CONF_PATH.parent.rmdir()
+                    except OSError:
+                        pass
+                ok_nm, nm_err = _reload_nm_conf()
+                if not ok_nm:
+                    raise RuntimeError(f"Failed to reload NetworkManager: {nm_err}")
+
+            _step("restore NetworkManager config", _restore_nm)
+
+            def _restore_tray():
+                if not TRAY_UNIT_PATH.is_symlink() and TRAY_UNIT_PATH.is_file():
+                    if re.search(r"/usr(/local)?/bin/vpnd?-tray", TRAY_UNIT_PATH.read_text(errors="ignore")):
+                        if _run(["systemctl", "--global", "disable", "vpn-tray.service"]).returncode != 0:
+                            raise RuntimeError("Failed to disable global vpn-tray.service")
+                _clear_tray_links(SYSTEMD_USER_DIR, TRAY_UNIT_PATH)
+                TRAY_UNIT_PATH.unlink(missing_ok=True)
+                existed = state.get("TRAY_UNIT_EXISTED", "no")
+                if existed == "yes":
+                    bak = Path(state["TRAY_UNIT_BACKUP"])
+                    _copy_preserve_entry(bak, TRAY_UNIT_PATH)
+                    if not _verify_restored_entry(bak, TRAY_UNIT_PATH):
+                        raise RuntimeError(f"Verification failed restoring {TRAY_UNIT_PATH}")
+                elif existed == "masked":
+                    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+                    os.symlink("/dev/null", TRAY_UNIT_PATH)
+
+                expected = _validate_tray_links_manifest(Path(state["TRAY_LINKS_BACKUP"]))
+                for item in expected:
+                    dest = SYSTEMD_USER_DIR / item["rel"]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest.exists() or dest.is_symlink():
+                        dest.unlink()
+                    os.symlink(item["target"], dest)
+                default_wants = SYSTEMD_USER_DIR / "default.target.wants"
+                if default_wants.is_dir():
+                    try:
+                        default_wants.rmdir()
+                    except OSError:
+                        pass
+                actual = _collect_tray_links(SYSTEMD_USER_DIR, TRAY_UNIT_PATH)
+                expected_sorted = sorted(expected, key=lambda x: (x["rel"], x["target"]))
+                if sorted(actual, key=lambda x: (x["rel"], x["target"])) != expected_sorted:
+                    raise RuntimeError("Global tray symlink restoration mismatch")
+
+            _step("restore global tray unit", _restore_tray)
+
+            def _restore_nft_service():
+                if _run(["systemctl", "daemon-reload"]).returncode != 0:
+                    raise RuntimeError("systemctl daemon-reload failed")
+                was_en = state.get("NFT_WAS_ENABLED", "disabled")
+                if was_en == "enabled":
+                    if _run(["systemctl", "enable", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to enable nftables.service")
+                    cur_en = _run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip()
+                    if cur_en != "enabled":
+                        raise RuntimeError(f"nftables.service enabled-state mismatch (expected 'enabled', got {cur_en!r})")
+                elif was_en == "masked":
+                    if _run(["systemctl", "mask", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to mask nftables.service")
+                    cur_en = _run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip()
+                    if cur_en != "masked":
+                        raise RuntimeError(f"nftables.service enabled-state mismatch (expected 'masked', got {cur_en!r})")
+                elif was_en == "disabled":
+                    if _run(["systemctl", "disable", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to disable nftables.service")
+                    cur_en = _run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip()
+                    if cur_en != "disabled":
+                        raise RuntimeError(f"nftables.service enabled-state mismatch (expected 'disabled', got {cur_en!r})")
+                else:
+                    if _run(["systemctl", "disable", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to revert nftables.service from enabled state")
+                    cur_en = _run(["systemctl", "is-enabled", "nftables.service"]).stdout.strip()
+                    if cur_en == "enabled":
+                        raise RuntimeError(f"nftables.service remained enabled (expected {was_en!r})")
+                if state.get("NFT_WAS_ACTIVE") == "active":
+                    if _run(["systemctl", "restart", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to restart nftables.service")
+                    rem = _run(["systemctl", "show", "-p", "RemainAfterExit", "--value", "nftables.service"]).stdout.strip()
+                    res_v = _run(["systemctl", "show", "-p", "Result", "--value", "nftables.service"]).stdout.strip()
+                    if res_v != "success" or (rem == "yes" and _run(["systemctl", "is-active", "--quiet", "nftables.service"]).returncode != 0):
+                        raise RuntimeError(f"nftables.service active-state verification failed (Result={res_v!r}, RemainAfterExit={rem!r})")
+                else:
+                    if _run(["systemctl", "stop", "nftables.service"]).returncode != 0:
+                        raise RuntimeError("Failed to stop nftables.service")
+                    if _run(["systemctl", "is-active", "--quiet", "nftables.service"]).returncode == 0:
+                        raise RuntimeError("nftables.service remained active after stop")
+
+            _step("restore nftables.service state", _restore_nft_service)
+        else:
+            # Best-effort fallback cleanup under --pacman-remove when state file was missing
+            def _fallback_cleanup():
+                if NFT_CONF_PATH.is_file() and "table inet app_gate" in NFT_CONF_PATH.read_text(errors="ignore"):
+                    NFT_CONF_PATH.unlink(missing_ok=True)
+                NFT_DROPIN_PATH.unlink(missing_ok=True)
+                try:
+                    NFT_DROPIN_PATH.parent.rmdir()
+                except OSError:
+                    pass
+                _remove_service_route_dropins()
+                if not NM_CONF_PATH.is_symlink() and NM_CONF_PATH.is_file():
+                    if "Managed by vpnd-portable" in NM_CONF_PATH.read_text(errors="ignore"):
+                        NM_CONF_PATH.unlink(missing_ok=True)
+                        _reload_nm_conf()
+                if not TRAY_UNIT_PATH.is_symlink() and TRAY_UNIT_PATH.is_file():
+                    if re.search(r"/usr(/local)?/bin/vpnd?-tray", TRAY_UNIT_PATH.read_text(errors="ignore")):
+                        _run(["systemctl", "--global", "disable", "vpn-tray.service"])
+                        _clear_tray_links(SYSTEMD_USER_DIR, TRAY_UNIT_PATH)
+                        TRAY_UNIT_PATH.unlink(missing_ok=True)
+                _run(["systemctl", "disable", "--now", "nftables.service"])
+
+            _step("fallback cleanup", _fallback_cleanup)
+
+        _step("remove desktop sync hook", lambda: PACMAN_HOOK_PATH.unlink(missing_ok=True))
+        _step("restore desktop entries", lambda: _sync_all_users(restore=True))
+        _step("disable vpnd.service", lambda: _run(["systemctl", "disable", "--now", VPND_SERVICE]))
+        _step("final daemon-reload", lambda: _run(["systemctl", "daemon-reload"]))
+    except Exception as exc:
+        print(f"ABORTED: {exc}", file=sys.stderr)
+        return 1
+
+    if _check_pending_disabled_nics() != 1:
+        if not pacman_remove:
+            print(
+                f"ABORTED: Pending or unreadable NIC recovery metadata at {NIC_STATE_FILE}; preserving /run/vpnd.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        shutil.rmtree(RUN_DIR, ignore_errors=True)
+
+    if has_pre_state and (not errors or pacman_remove):
+        STATE_FILE.unlink(missing_ok=True)
+        for key in (
+            "NFT_CONF_BACKUP",
+            "NFT_DROPIN_BACKUP",
+            "TRAY_UNIT_BACKUP",
+            "TRAY_LINKS_BACKUP",
+            "NM_CONN_BACKUP",
+        ):
+            val = state.get(key, "")
+            if val:
+                Path(val).unlink(missing_ok=True)
+        if BACKUPS_DIR.is_dir():
+            try:
+                BACKUPS_DIR.rmdir()
+            except OSError:
+                pass
+
+    print("DEACTIVATION COMPLETE. Host firewall gate removed; backed-up configs and user desktop launchers restored; /etc/vpnd/profiles/ untouched.")
+    return 0
+
+
+def cmd_refresh(_args) -> int:
+    if os.geteuid() != 0:
+        print("Error: 'vpn-setup refresh' must run as root.", file=sys.stderr)
+        return 1
+    if not STATE_FILE.is_file():
+        print("Not activated yet (install-only mode); skipping runtime refresh.")
+        return 0
+
+    nft_tpl = _resolve_template("nftables.conf.vpnd", legacy_etc_name="nftables.conf.vpnd")
+    tray_tpl = _resolve_template("vpn-tray.service.vpnd", legacy_etc_name="vpn-tray.service.vpnd")
+    nm_tpl = _resolve_template("99-vpnd-connectivity.conf.vpnd", legacy_etc_name="99-vpnd-connectivity.conf.vpnd")
+    dropin_tpl = _resolve_template("nftables-vpnd.conf")
+    hook_tpl = _resolve_template("95-vpnd-desktop-sync.hook")
+
+    _copy_atomic(nft_tpl, NFT_CONF_PATH, 0o644)
+    _copy_atomic(dropin_tpl, NFT_DROPIN_PATH, 0o644)
+    _copy_atomic(hook_tpl, PACMAN_HOOK_PATH, 0o644)
+
+    if not TRAY_UNIT_PATH.is_symlink() and TRAY_UNIT_PATH.is_file():
+        if re.search(r"/usr(/local)?/bin/vpnd?-tray", TRAY_UNIT_PATH.read_text(errors="ignore")):
+            _copy_atomic(tray_tpl, TRAY_UNIT_PATH, 0o644)
+
+    if not NM_CONF_PATH.is_symlink() and NM_CONF_PATH.is_file():
+        if "Managed by vpnd-portable" in NM_CONF_PATH.read_text(errors="ignore"):
+            _copy_atomic(nm_tpl, NM_CONF_PATH, 0o644)
+            _reload_nm_conf()
+
+    if Path("/run/systemd/system").is_dir():
+        _run(["systemctl", "daemon-reload"])
+    try:
+        grp.getgrnam("wheel")
+        _sync_all_users(restore=False)
+    except Exception:
+        pass
+    if Path("/run/systemd/system").is_dir():
+        if _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0:
+            _run(["systemctl", "try-restart", VPND_SERVICE])
+    print("Refreshed activated vpnd templates, hooks, and service state.")
+    return 0
+
+
+def cmd_status(_args) -> int:
+    own = _own_prefix()
+    profs = (
+        sorted(f.stem for f in PROFILES_DIR.glob("*.conf") if f.is_file())
+        if PROFILES_DIR.is_dir()
+        else []
+    )
+    payload = {
+        "prefix": own,
+        "activated": STATE_FILE.is_file(),
+        "profiles": profs,
+        "conflicting_other_prefix": vpnd.detect_other_prefix_artifacts(own),
+        "vpnd_active": _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0,
+        "vpnd_enabled": _run(["systemctl", "is-enabled", VPND_SERVICE]).stdout.strip(),
+        "app_gate_loaded": _check_app_gate_table() == 0,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vpn-setup",
+        description="Activate, deactivate, refresh, or inspect vpnd host firewall/service integration.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_act = sub.add_parser("activate", help="Back up host state, wrap wheel launchers, enable services, and turn Master ON")
+    p_act.add_argument("--allow-no-profiles", action="store_true", help="Allow activation even with zero .conf profiles")
+    p_act.add_argument("--keep-nm-connectivity", action="store_true", help="Leave NetworkManager connectivity checks untouched")
+
+    p_deact = sub.add_parser("deactivate", help="Disable vpnd/firewall and restore backed-up host state without deleting binaries")
+    p_deact.add_argument("--stop-apps", action="store_true", help="Stop active vpnd transient app units before/after disabling vpnd")
+    p_deact.add_argument("--pacman-remove", action="store_true", help=argparse.SUPPRESS)
+
+    sub.add_parser("refresh", help="Refresh staged activation units/hooks during package upgrade if activated")
+    sub.add_parser("status", help="Print JSON activation and prefix status")
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "activate": cmd_activate,
+        "deactivate": cmd_deactivate,
+        "refresh": cmd_refresh,
+        "status": cmd_status,
+    }
+    return dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

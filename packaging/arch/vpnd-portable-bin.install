@@ -1,0 +1,76 @@
+_vpnd_check_other_prefix() {
+  local p
+  for p in /usr/local/bin/vpn-admin /usr/local/bin/vpn-master /usr/local/lib/vpnd/vpnd.py /etc/polkit-1/rules.d/50-vpnd-admin.rules /etc/systemd/system/vpnd.service; do
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      echo "WARNING: Existing /usr/local install detected ($p). Remove it with 'sudo bash uninstall.sh' before running 'sudo vpn-setup activate'." >&2
+      break
+    fi
+  done
+}
+
+_vpnd_check_firewall_conflicts() {
+  local fw
+  if [ ! -d /run/systemd/system ]; then
+    return 0
+  fi
+  for fw in ufw.service firewalld.service; do
+    if systemctl is-active --quiet "$fw" 2>/dev/null || [ "$(systemctl is-enabled "$fw" 2>/dev/null || true)" = "enabled" ]; then
+      echo "WARNING: $fw is active or enabled and conflicts with nftables.service. Disable it before activating: sudo systemctl disable --now $fw" >&2
+    fi
+  done
+}
+
+post_install() {
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  _vpnd_check_other_prefix
+  _vpnd_check_firewall_conflicts
+
+  cat << 'EOF'
+==> vpnd-portable-bin installed in SAFE INACTIVE MODE.
+==> Host firewall (/etc/nftables.conf), NetworkManager, desktop launchers, and services were NOT modified.
+==>
+==> Next steps:
+==>   1. Ensure your desktop user is in the 'wheel' group (re-login if newly added):
+==>        sudo usermod -aG wheel <username>
+==>   2. Import at least one WireGuard .conf profile via vpnd-manager (VPN Profiles tab)
+==>      or manually:
+==>        sudo install -Dm600 your-vpn.conf /etc/vpnd/profiles/your-vpn.conf
+==>   3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
+==>        sudo vpn-setup activate
+==>      (Pass --allow-no-profiles to activate before adding profiles, or --keep-nm-connectivity.)
+==>   4. To deactivate without uninstalling: sudo vpn-setup deactivate
+EOF
+}
+
+post_upgrade() {
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  _vpnd_check_other_prefix
+
+  if [ -f /var/lib/vpnd/pre-install-state ] && [ -x /usr/bin/vpn-setup ]; then
+    /usr/bin/vpn-setup refresh || true
+  else
+    echo "==> vpnd-portable-bin upgraded (not yet activated; run 'sudo vpn-setup activate' when ready)."
+  fi
+}
+
+pre_remove() {
+  if [ -x /usr/bin/vpn-setup ]; then
+    /usr/bin/vpn-setup deactivate --stop-apps --pacman-remove || true
+  fi
+
+  # Defense-in-depth guarantee: libalpm ignores non-zero exits in pre_remove(),
+  # so never leave table inet app_gate or the desktop-sync hook behind on removal.
+  rm -f /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now vpnd.service >/dev/null 2>&1 || true
+  fi
+  if command -v nft >/dev/null 2>&1 && nft list tables 2>/dev/null | grep -qx "table inet app_gate"; then
+    nft delete table inet app_gate >/dev/null 2>&1 || true
+  fi
+}

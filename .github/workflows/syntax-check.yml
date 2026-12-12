@@ -18,7 +18,7 @@ jobs:
 
       - name: Check shell scripts (bash -n)
         run: |
-          bash -n install.sh uninstall.sh
+          bash -n install.sh uninstall.sh packaging/arch/vpnd-portable-bin.install packaging/arch/PKGBUILD packaging/arch/PKGBUILD-local
           for f in bin/*; do
             [ -f "$f" ] || continue
             first_line="$(head -n1 "$f")"

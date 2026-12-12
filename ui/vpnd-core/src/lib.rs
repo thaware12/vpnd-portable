@@ -4,6 +4,7 @@ pub mod admin;
 pub mod config;
 pub mod desktop;
 pub mod master;
+pub mod paths;
 pub mod rpc;
 pub mod theme;
 
@@ -24,6 +25,11 @@ pub use desktop::{
     discover_desktop_apps, discover_desktop_apps_from,
 };
 pub use master::{MasterSnapshot, MasterStateKind, read_master_snapshot, read_master_snapshot_at};
+pub use paths::{
+    InstallPrefix, current_install_prefix, is_trusted_executable_in_dirs, is_trusted_system_bin,
+    ordered_prefixes_for, prefix_from_exe_path, resolve_existing_system_bin,
+    resolve_existing_system_bin_with_prefix, resolve_pkexec_bin, resolve_system_bin,
+};
 pub use rpc::{
     ActiveUnit, ConfigSnapshot, ContainerInfo, ContainerRuntimeInfo, DaemonDiag, DaemonState,
     DetailsBody, DetailsResponse, DiagnosticsBody, DiagnosticsSnapshot, DnsDiag, EndpointAddr,

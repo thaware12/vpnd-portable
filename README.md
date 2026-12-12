@@ -10,7 +10,19 @@ Fail-closed, default-deny per-app and background-service WireGuard routing using
 
 ## Install on a Fresh OS
 
-### Option A — GitHub Release Archive (Prebuilt Stripped Binaries)
+### Option A — Arch Linux / CachyOS Native Package (`vpnd-portable-bin` via AUR / `pacman`)
+Installs prebuilt stripped binaries into `/usr/bin`, Python backend into `/usr/lib/vpnd`, systemd unit into `/usr/lib/systemd/system/vpnd.service`, and Polkit rules into `/usr/share/polkit-1/rules.d/` **without** activating the firewall or modifying NetworkManager/desktop launchers during install:
+```bash
+paru -S vpnd-portable-bin
+# Or build/install locally from a git clone:
+cd packaging/arch && makepkg -p PKGBUILD-local -si
+```
+Then activate when ready (see **Safe Two-Step Activation** below):
+```bash
+sudo vpn-setup activate
+```
+
+### Option B — GitHub Release Archive (`/usr/local` via `install.sh`)
 Download `vpnd-portable-*-linux-x86_64.tar.gz`, verify `SHA256SUMS.txt`, then run the safe installer:
 ```bash
 tar -xzf vpnd-portable-*.tar.gz
@@ -18,32 +30,34 @@ cd vpnd-portable-*
 sudo bash install.sh
 ```
 
-### Option B — From `git clone` (Build Rust GUI & Tray Locally)
+### Option C — From `git clone` (Build Rust GUI & Tray Locally into `/usr/local`)
 Pass `--build-manager` to compile and strip `vpnd-manager` + `vpnd-tray` automatically (installs `rust` + `pkgconf` if needed):
 ```bash
-git clone -b v3-manager https://github.com/<owner>/vpnd-portable.git
+git clone https://github.com/thaware12/vpnd-portable.git
 cd vpnd-portable
 sudo bash install.sh --build-manager
 ```
-*(Or omit `--build-manager` if `cargo` is already installed, or pass `--skip-manager --skip-tray` for a CLI-only install.)*
+*(Or omit `--build-manager` if `cargo` is already installed, or pass `--skip-manager --skip-tray` for a CLI-only install. Do not mix `/usr` (`pacman`) and `/usr/local` (`install.sh`) installs on the same host.)*
 
 ## Safe Two-Step Activation
-1. **Install binaries & dependencies** (safe by default — leaves `/etc/nftables.conf`, drop-ins, global tray units, NetworkManager, and services untouched):
-   ```bash
-   sudo bash install.sh --build-manager   # or without --build-manager from a release archive
-   ```
+1. **Install package / binaries & dependencies** (safe by default — leaves `/etc/nftables.conf`, drop-ins, global tray units, NetworkManager, and services untouched):
+   - AUR / `pacman`: `paru -S vpnd-portable-bin`
+   - Source / release tarball: `sudo bash install.sh --build-manager` (or without `--build-manager` from a release archive)
 2. **Add at least one WireGuard profile** (1–12 chars `[a-zA-Z0-9_-]`, numeric IP `Endpoint = <ip>:<port>`). You can import securely through **vpnd Manager → VPN Profiles** (validates via `vpn-admin` + `pkexec`, writes `0600 root:root`) or manually:
    ```bash
    sudo install -Dm600 your-profile.conf /etc/vpnd/profiles/your-profile.conf
    ```
 3. **Activate default-deny firewall, tray service, NetworkManager connectivity override, `wheel`-user desktop wrappers, and `vpnd`**:
    ```bash
+   sudo vpn-setup activate
+   # Or via install.sh for /usr/local installs:
    sudo bash install.sh --activate
-   # Or keep NetworkManager connectivity checks untouched:
-   sudo bash install.sh --activate --keep-nm-connectivity
-   # Or activate before importing profiles:
-   sudo bash install.sh --activate --allow-no-profiles
+   # Keep NetworkManager connectivity checks untouched:
+   sudo vpn-setup activate --keep-nm-connectivity
+   # Activate before importing profiles:
+   sudo vpn-setup activate --allow-no-profiles
    ```
+   *(To deactivate host firewall/service/desktop integration without removing package files: `sudo vpn-setup deactivate` or `sudo vpn-setup deactivate --stop-apps`.)*
 
 ## Desktop GUI, Route Picker, Quick Panel & System Tray
 - **`vpnd-manager`** (desktop app + `winit-skia`):
@@ -54,7 +68,7 @@ sudo bash install.sh --build-manager
   - **External / Separated:** Read-only inspection of external host VPNs/mesh tools, host default routes/bridges, and Docker/Podman containers (`Separated · Not routed by vpnd`).
   - **Diagnostics & Logs:** Daemon/firewall/DNS health + live journald log viewer.
   - **Settings & Appearance (`theme.toml` v2):** Direct DNS, single-instance policy, autostart policy, instant Light/Dark macOS palette toggle, selective Liquid Glass accents, density, corner radius, font size, window opacity, and Import/Export/Reset theme config (no raw text/JSON editor). Sample Light preset: `ui/themes/macos-light-sample.toml`.
-- **`vpnd-picker`** (`/usr/local/bin/vpnd-picker` → `vpnd-manager --pick`): Fast route prompt shown for unconfigured desktop launchers or when "Always open Route Picker" is enabled.
+- **`vpnd-picker`** (`/usr/bin/vpnd-picker` or `/usr/local/bin/vpnd-picker` → `vpnd-manager --pick`): Fast route prompt shown for unconfigured desktop launchers or when "Always open Route Picker" is enabled.
 - **`vpnd-manager --panel`**: Compact floating controller opened by left-clicking `vpnd-tray`.
 - **`vpnd-tray`**: Standalone Rust `ksni` `StatusNotifierItem` + `DBusMenu` tray service (`vpn-tray.service`).
 
@@ -68,7 +82,7 @@ sudo bash install.sh --build-manager
 - `vpn-ctl status` / `vpn-ctl details` / `vpn-ctl services` / `vpn-ctl reload` / `vpn-ctl panel`
 - `vpn-run --route direct -- <command>` (run a command outside VPN)
 - `sudo vpn-master off` / `sudo vpn-master on` (bypass toggle for new launches)
-- `sudo /usr/local/bin/vpn-selftest` (run full 25-point live verification suite; requires `>= 2` working profiles for Test 3, running from the repo or setting `VPND_UNINSTALL_SH` for Tests 21–23, and cgroup v2/eBPF support for Tests 24–25)
+- `sudo vpn-selftest` (run full 25-point live verification suite from `/usr/bin/vpn-selftest` or `/usr/local/bin/vpn-selftest`; requires `>= 2` working profiles for Test 3, running from the repo or setting `VPND_UNINSTALL_SH` for Tests 21–23, and cgroup v2/eBPF support for Tests 24–25)
 - Unprivileged unit tests:
   ```bash
   python3 -m unittest discover -s tests -v
@@ -78,6 +92,14 @@ sudo bash install.sh --build-manager
 > **Master OFF behavior:** Running `sudo vpn-master off` stops `vpnd`, removes the default-deny `nftables` firewall, restores any emergency-disabled network interfaces, and routes all **new** launches directly through the host network. Applications already running inside a VPN or offline network namespace remain in their original namespace until restarted (Linux does not allow moving running processes out of an existing network namespace).
 
 ## Uninstall
+
+### Arch Package (`vpnd-portable-bin`)
+`pre_remove()` automatically runs `vpn-setup deactivate --stop-apps --pacman-remove` before package removal, disabling `vpnd`, removing `table inet app_gate`, and restoring backed-up `/etc/nftables.conf`, NetworkManager, systemd drop-ins, and user desktop wrappers (while preserving `/etc/vpnd/profiles/`):
+```bash
+sudo pacman -Rns vpnd-portable-bin
+```
+
+### Source / Tarball (`install.sh`)
 ```bash
 sudo bash uninstall.sh
 # Or automatically stop running routed apps during uninstall:

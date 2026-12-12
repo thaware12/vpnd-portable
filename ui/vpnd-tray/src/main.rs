@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vpnd_core::{
     AdminError, DetailsBody, MasterSnapshot, MasterStateKind, StatusResponse, VpndAdmin,
-    VpndClient, read_master_snapshot,
+    VpndClient, is_trusted_system_bin, read_master_snapshot, resolve_existing_system_bin,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -309,57 +309,8 @@ fn fetch_snapshot(
     )
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    match std::fs::metadata(path) {
-        Ok(m) => m.is_file() && (m.permissions().mode() & 0o111 != 0),
-        Err(_) => false,
-    }
-}
-
-fn find_manager_binary_with(
-    env_override: Option<&str>,
-    sys_bin: &Path,
-    sibling_bin: Option<&Path>,
-    path_env: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        if is_executable_file(&p) {
-            return Some(p);
-        }
-    }
-    if is_executable_file(sys_bin) {
-        return Some(sys_bin.to_path_buf());
-    }
-    if let Some(sib) = sibling_bin
-        && is_executable_file(sib)
-    {
-        return Some(sib.to_path_buf());
-    }
-    if let Some(paths) = path_env {
-        for dir in env::split_paths(paths) {
-            let cand = dir.join("vpnd-manager");
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
 fn discover_manager_binary() -> Option<PathBuf> {
-    let env_bin = env::var("VPND_MANAGER_BIN").ok();
-    let sibling = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("vpnd-manager")));
-    let path_env = env::var("PATH").ok();
-    find_manager_binary_with(
-        env_bin.as_deref(),
-        Path::new("/usr/local/bin/vpnd-manager"),
-        sibling.as_deref(),
-        path_env.as_deref(),
-    )
+    resolve_existing_system_bin("vpnd-manager")
 }
 
 const MANAGER_FORWARD_ENV: &[&str] = &[
@@ -376,8 +327,12 @@ const MANAGER_FORWARD_ENV: &[&str] = &[
     "PATH",
 ];
 
-fn build_systemd_run_manager_cmd(bin: &Path, envs: &[(&str, String)]) -> Command {
-    let mut cmd = Command::new("systemd-run");
+fn build_systemd_run_manager_cmd(
+    systemd_run: &Path,
+    bin: &Path,
+    envs: &[(&str, String)],
+) -> Command {
+    let mut cmd = Command::new(systemd_run);
     cmd.args(["--user", "--collect", "--quiet"]);
     for (k, v) in envs {
         cmd.arg("-E").arg(format!("{k}={v}"));
@@ -394,8 +349,9 @@ fn launch_manager_binary(bin: &Path) {
         .iter()
         .filter_map(|&k| env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k, v)))
         .collect();
-    if find_in_path("systemd-run").is_some()
-        && let Ok(status) = build_systemd_run_manager_cmd(bin, &envs).status()
+    let systemd_run = Path::new("/usr/bin/systemd-run");
+    if is_trusted_system_bin(systemd_run)
+        && let Ok(status) = build_systemd_run_manager_cmd(systemd_run, bin, &envs).status()
         && status.success()
     {
         return;
@@ -405,17 +361,6 @@ fn launch_manager_binary(bin: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-}
-
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_env = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_env) {
-        let p = dir.join(name);
-        if is_executable_file(&p) {
-            return Some(p);
-        }
-    }
-    None
 }
 
 enum RefreshMsg {
@@ -1147,6 +1092,10 @@ mod tests {
 
     #[test]
     fn discovers_manager_binary_and_parses_cli() {
+        use vpnd_core::{
+            InstallPrefix, ordered_prefixes_for, resolve_existing_system_bin_with_prefix,
+        };
+
         let dir = env::temp_dir().join(format!("vpnd-tray-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1156,21 +1105,16 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_mgr, perms).unwrap();
 
-        let found = find_manager_binary_with(
-            Some(fake_mgr.to_str().unwrap()),
-            Path::new("/nonexistent/vpnd-manager"),
-            None,
-            None,
+        // User-owned paths outside root-owned `/usr/bin` and `/usr/local/bin` must be rejected.
+        assert!(!is_trusted_system_bin(&fake_mgr));
+        assert_eq!(
+            ordered_prefixes_for(Some(InstallPrefix::Usr)),
+            [InstallPrefix::Usr, InstallPrefix::UsrLocal]
         );
-        assert_eq!(found.as_deref(), Some(fake_mgr.as_path()));
-
-        let via_path = find_manager_binary_with(
-            None,
-            Path::new("/nonexistent/vpnd-manager"),
-            None,
-            Some(dir.to_str().unwrap()),
+        assert_eq!(
+            resolve_existing_system_bin_with_prefix("../vpnd-manager", Some(InstallPrefix::Usr)),
+            None
         );
-        assert_eq!(via_path.as_deref(), Some(fake_mgr.as_path()));
 
         let opts = parse_cli(["--measure-startup".to_owned(), "--version".to_owned()]);
         assert!(opts.measure_startup);

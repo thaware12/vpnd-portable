@@ -771,7 +771,8 @@ class Phase1VpnAdminTests(unittest.TestCase):
 
 
 def run_live_integration() -> int:
-    """Live integration verification against installed /usr/local/bin/vpn-admin, 50-vpnd-admin.rules, and vpnd.sock."""
+    """Live integration verification against installed vpn-admin, 50-vpnd-admin.rules, and vpnd.sock."""
+    admin_bin = vpnd.resolve_system_bin("vpn-admin", require_exists=True) or "/usr/local/bin/vpn-admin"
     is_root = os.geteuid() == 0
     priv, _ = _gen_wg_pair()
     _, peer_pub = _gen_wg_pair()
@@ -792,7 +793,7 @@ def run_live_integration() -> int:
     )
 
     def _run_admin(admin_args, input_text=None, *, use_pkexec=True):
-        cmd = ["/usr/local/bin/vpn-admin", *admin_args]
+        cmd = [admin_bin, *admin_args]
         if use_pkexec and not is_root:
             cmd = ["pkexec", *cmd]
         return subprocess.run(

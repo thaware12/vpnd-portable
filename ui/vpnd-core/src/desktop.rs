@@ -208,8 +208,9 @@ pub fn discover_desktop_apps_from(
             if parsed.entry_type != "Application" {
                 continue;
             }
-            let wrapped =
-                parsed.has_sync_marker || parsed.exec.starts_with("/usr/local/bin/vpn-run ");
+            let wrapped = parsed.has_sync_marker
+                || parsed.exec.starts_with("/usr/local/bin/vpn-run ")
+                || parsed.exec.starts_with("/usr/bin/vpn-run ");
 
             if let Some(existing) = by_id.get_mut(stem) {
                 existing.is_wrapped = wrapped;
@@ -357,6 +358,11 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=My AppImage\nExec=/opt/MyTool.AppImage\n",
         )
         .unwrap();
+        fs::write(
+            user.join("pkg-wrapped.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Packaged App\nExec=/usr/bin/vpn-run --app-id \"pkg-wrapped\" -- pkg-wrapped\n",
+        )
+        .unwrap();
 
         let apps = discover_desktop_apps_from(&user, &[(&sys, "System"), (&flat, "Flatpak")]);
         let ids: Vec<&str> = apps.iter().map(|a| a.app_id.as_str()).collect();
@@ -373,6 +379,8 @@ mod tests {
         assert!(!fp.is_wrapped);
         let ai = apps.iter().find(|a| a.app_id == "custom-tool").unwrap();
         assert!(ai.is_appimage);
+        let pw = apps.iter().find(|a| a.app_id == "pkg-wrapped").unwrap();
+        assert!(pw.is_wrapped);
 
         let _ = fs::remove_dir_all(&base);
     }

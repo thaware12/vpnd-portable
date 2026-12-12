@@ -11,3 +11,6 @@ stage/
 .DS_Store
 theme-export*.toml
 wg*.conf
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar*

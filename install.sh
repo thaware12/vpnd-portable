@@ -109,20 +109,13 @@ if [ -z "$SD_VER" ] || [ "$SD_VER" -lt 255 ]; then
   exit 1
 fi
 
-nm_is_installed() {
-  [ -d /etc/NetworkManager ] || systemctl cat NetworkManager.service >/dev/null 2>&1
-}
-
-reload_nm_conf() {
-  if ! systemctl is-active --quiet NetworkManager.service; then
-    return 0
+for conflict in /usr/bin/vpn-admin /usr/bin/vpn-master /usr/lib/vpnd/vpnd.py /usr/share/polkit-1/rules.d/50-vpnd-admin.rules; do
+  if [ -e "$conflict" ] || [ -L "$conflict" ]; then
+    echo "Error: Conflicting /usr installation detected ($conflict, likely from pacman package vpnd-portable-bin)." >&2
+    echo "Remove it first before installing under /usr/local: sudo pacman -Rns vpnd-portable-bin" >&2
+    exit 1
   fi
-  if command -v nmcli >/dev/null 2>&1; then
-    nmcli general reload conf
-  else
-    systemctl reload NetworkManager.service
-  fi
-}
+done
 
 echo "[1/5] Installing dependencies..."
 pacman -S --needed --noconfirm \
@@ -142,7 +135,7 @@ echo "[2/5] Installing vpnd daemon and CLI/GUI tools..."
 install -Dm755 "$SCRIPT_DIR/lib/vpnd.py" /usr/local/lib/vpnd/vpnd.py
 install -Dm755 "$SCRIPT_DIR/lib/vpnd_dbus_proxy.py" /usr/local/lib/vpnd/vpnd_dbus_proxy.py
 install -Dm755 "$SCRIPT_DIR/lib/vpnd_ebpf.py" /usr/local/lib/vpnd/vpnd_ebpf.py
-for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
+for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-setup vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
   install -Dm755 "$SCRIPT_DIR/bin/$b" "/usr/local/bin/$b"
 done
 # Clean legacy Python tray / prototype binary when upgrading to Rust vpnd-tray
@@ -273,9 +266,14 @@ install -d -o root -g root -m700 /etc/vpnd/profiles
 [ -f /etc/vpnd/config.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/config.json" /etc/vpnd/config.json
 [ -f /etc/vpnd/autostart.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/autostart.json" /etc/vpnd/autostart.json
 [ -f /etc/vpnd/services.json ] || install -Dm644 "$SCRIPT_DIR/etc/vpnd/services.json" /etc/vpnd/services.json
-install -Dm644 "$SCRIPT_DIR/etc/nftables.conf" /etc/vpnd/nftables.conf.vpnd
-install -Dm644 "$SCRIPT_DIR/etc/systemd/user/vpn-tray.service" /etc/vpnd/vpn-tray.service.vpnd
-install -Dm644 "$SCRIPT_DIR/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf" /etc/vpnd/99-vpnd-connectivity.conf.vpnd
+install -Dm644 "$SCRIPT_DIR/etc/nftables.conf" /usr/local/share/vpnd/templates/nftables.conf.vpnd
+install -Dm644 "$SCRIPT_DIR/etc/systemd/user/vpn-tray.service" /usr/local/share/vpnd/templates/vpn-tray.service.vpnd
+install -Dm644 "$SCRIPT_DIR/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf" /usr/local/share/vpnd/templates/99-vpnd-connectivity.conf.vpnd
+install -Dm644 "$SCRIPT_DIR/etc/systemd/system/nftables.service.d/vpnd.conf" /usr/local/share/vpnd/templates/nftables-vpnd.conf
+install -Dm644 "$SCRIPT_DIR/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook" /usr/local/share/vpnd/templates/95-vpnd-desktop-sync.hook
+if [ -f "$SCRIPT_DIR/ui/themes/macos-light-sample.toml" ]; then
+  install -Dm644 "$SCRIPT_DIR/ui/themes/macos-light-sample.toml" /usr/local/share/vpnd/themes/macos-light-sample.toml
+fi
 
 install -Dm644 "$SCRIPT_DIR/etc/systemd/system/vpnd.service" /etc/systemd/system/vpnd.service
 install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-master.rules" /etc/polkit-1/rules.d/50-vpnd-master.rules
@@ -312,265 +310,18 @@ INSTALL COMPLETE (NOT ACTIVATED YET — /etc/nftables.conf, DROP-INS, GLOBAL TRA
 Next steps:
 1. Ensure your desktop user is in the 'wheel' group:
        sudo usermod -aG wheel <username>   (then re-login)
-2. Add at least one WireGuard .conf profile (numeric Endpoint IP:port):
+2. Add at least one WireGuard .conf profile (numeric Endpoint IP:port) via vpnd-manager or manually:
        sudo install -Dm600 your-vpn.conf /etc/vpnd/profiles/your-vpn.conf
 3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
-       sudo bash install.sh --activate
-   (Pass --keep-nm-connectivity to leave NetworkManager connectivity checks untouched.)
+       sudo /usr/local/bin/vpn-setup activate
+   (Or: sudo bash install.sh --activate; pass --keep-nm-connectivity or --allow-no-profiles if needed.)
 DONE_SAFE
   exit 0
 fi
 
-if ! getent group wheel >/dev/null 2>&1; then
-  echo "Error: Required 'wheel' group does not exist on this system." >&2
-  exit 1
-fi
-
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-  if ! id -nG "$SUDO_USER" | grep -qw wheel; then
-    echo "Error: Invoking user '$SUDO_USER' is not in the 'wheel' group; refusing activation." >&2
-    echo "vpnd.sock (0660 root:wheel) and transition.lock (0640 root:wheel) require wheel membership." >&2
-    echo "Run: sudo usermod -aG wheel $SUDO_USER  (then log out and back in before activating)." >&2
-    exit 1
-  fi
-else
-  WHEEL_USERS="$(python3 - << 'PY'
-import grp, pwd
-wgr = grp.getgrnam("wheel")
-wmem = set(wgr.gr_mem)
-found = [
-    pw.pw_name for pw in pwd.getpwall()
-    if 1000 <= pw.pw_uid < 65534
-    and not pw.pw_shell.endswith(("nologin", "false"))
-    and (pw.pw_gid == wgr.gr_gid or pw.pw_name in wmem)
-]
-print(" ".join(found))
-PY
-)"
-  if [ -z "$WHEEL_USERS" ]; then
-    echo "Error: No eligible local desktop user (UID >= 1000) belongs to the 'wheel' group; refusing activation." >&2
-    echo "Add your desktop user first: sudo usermod -aG wheel <username>" >&2
-    exit 1
-  fi
-fi
-
-PROFILE_COUNT="$(find /etc/vpnd/profiles -maxdepth 1 -type f -name '*.conf' | wc -l)"
-if [ "$PROFILE_COUNT" -eq 0 ] && [ "$ALLOW_NO_PROFILES" -eq 0 ]; then
-  echo "Error: No WireGuard profiles found in /etc/vpnd/profiles/." >&2
-  echo "Add a .conf profile first, or pass --allow-no-profiles if you intentionally want default-deny with no VPN profiles." >&2
-  exit 1
-fi
-
-echo "[4/5] Recording exact pre-activation state, backing up existing firewall/tray/NM files, and wrapping wheel-user desktop entries..."
-STATE_FILE="/var/lib/vpnd/pre-install-state"
-TRAY_UNIT_PATH="/etc/systemd/user/vpn-tray.service"
-DROPIN_PATH="/etc/systemd/system/nftables.service.d/vpnd.conf"
-NM_CONF_PATH="/etc/NetworkManager/conf.d/99-vpnd-connectivity.conf"
-NM_STAGED_PATH="/etc/vpnd/99-vpnd-connectivity.conf.vpnd"
-
-MANAGE_NM_NOW=0
-if [ "$KEEP_NM_CONNECTIVITY" -eq 0 ] && nm_is_installed; then
-  MANAGE_NM_NOW=1
-fi
-
-TS="$(date +%Y%m%d-%H%M%S)"
-install -d -m700 /var/lib/vpnd/backups
-
-if [ ! -f "$STATE_FILE" ]; then
-  NFT_WAS_ENABLED="$(systemctl is-enabled nftables.service 2>/dev/null || true)"
-  [ -n "$NFT_WAS_ENABLED" ] || NFT_WAS_ENABLED="disabled"
-  NFT_WAS_ACTIVE="$(systemctl is-active nftables.service 2>/dev/null || true)"
-  [ -n "$NFT_WAS_ACTIVE" ] || NFT_WAS_ACTIVE="inactive"
-
-  if [ -f /etc/nftables.conf ]; then
-    NFT_CONF_EXISTED="yes"
-    NFT_CONF_BACKUP="/var/lib/vpnd/backups/nftables.conf.pre-vpnd.${TS}.bak"
-    cp -a /etc/nftables.conf "$NFT_CONF_BACKUP"
-  else
-    NFT_CONF_EXISTED="no"
-    NFT_CONF_BACKUP=""
-  fi
-
-  if [ -f "$DROPIN_PATH" ]; then
-    NFT_DROPIN_EXISTED="yes"
-    NFT_DROPIN_BACKUP="/var/lib/vpnd/backups/nftables-vpnd.conf.pre-vpnd.${TS}.bak"
-    cp -a "$DROPIN_PATH" "$NFT_DROPIN_BACKUP"
-  else
-    NFT_DROPIN_EXISTED="no"
-    NFT_DROPIN_BACKUP=""
-  fi
-
-  if [ -L "$TRAY_UNIT_PATH" ] && [ "$(readlink "$TRAY_UNIT_PATH" 2>/dev/null || true)" = "/dev/null" ]; then
-    TRAY_UNIT_EXISTED="masked"
-    TRAY_UNIT_BACKUP=""
-  elif [ -f "$TRAY_UNIT_PATH" ] || [ -L "$TRAY_UNIT_PATH" ]; then
-    TRAY_UNIT_EXISTED="yes"
-    TRAY_UNIT_BACKUP="/var/lib/vpnd/backups/vpn-tray.service.pre-vpnd.${TS}.bak"
-    cp -a "$TRAY_UNIT_PATH" "$TRAY_UNIT_BACKUP"
-  else
-    TRAY_UNIT_EXISTED="no"
-    TRAY_UNIT_BACKUP=""
-  fi
-
-  TRAY_LINKS_BACKUP="/var/lib/vpnd/backups/vpn-tray-links.pre-vpnd.${TS}.json"
-  python3 - "$TRAY_LINKS_BACKUP" << 'PY'
-import json, os, sys
-from pathlib import Path
-
-out_path = Path(sys.argv[1])
-root = Path("/etc/systemd/user")
-unit_path = root / "vpn-tray.service"
-links = []
-if root.is_dir():
-    for p in sorted(root.rglob("*")):
-        if p == unit_path or not p.is_symlink():
-            continue
-        target = os.readlink(p)
-        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
-            links.append({"rel": p.relative_to(root).as_posix(), "target": target})
-out_path.write_text(json.dumps(links, indent=2) + "\n", encoding="utf-8")
-os.chmod(out_path, 0o600)
-PY
-
-  NM_CONN_MANAGED="no"
-  NM_CONN_EXISTED="no"
-  NM_CONN_BACKUP=""
-  if [ "$MANAGE_NM_NOW" -eq 1 ]; then
-    NM_CONN_MANAGED="yes"
-    if [ -L "$NM_CONF_PATH" ] || [ -f "$NM_CONF_PATH" ]; then
-      NM_CONN_EXISTED="yes"
-      NM_CONN_BACKUP="/var/lib/vpnd/backups/99-vpnd-connectivity.conf.pre-vpnd.${TS}.bak"
-      cp -a "$NM_CONF_PATH" "$NM_CONN_BACKUP"
-    fi
-  fi
-
-  STATE_TMP="/var/lib/vpnd/.pre-install-state.$$.tmp"
-  {
-    printf 'NFT_WAS_ENABLED=%q\n' "$NFT_WAS_ENABLED"
-    printf 'NFT_WAS_ACTIVE=%q\n' "$NFT_WAS_ACTIVE"
-    printf 'NFT_CONF_EXISTED=%q\n' "$NFT_CONF_EXISTED"
-    printf 'NFT_CONF_BACKUP=%q\n' "$NFT_CONF_BACKUP"
-    printf 'NFT_DROPIN_EXISTED=%q\n' "$NFT_DROPIN_EXISTED"
-    printf 'NFT_DROPIN_BACKUP=%q\n' "$NFT_DROPIN_BACKUP"
-    printf 'TRAY_UNIT_EXISTED=%q\n' "$TRAY_UNIT_EXISTED"
-    printf 'TRAY_UNIT_BACKUP=%q\n' "$TRAY_UNIT_BACKUP"
-    printf 'TRAY_LINKS_BACKUP=%q\n' "$TRAY_LINKS_BACKUP"
-    printf 'NM_CONN_MANAGED=%q\n' "$NM_CONN_MANAGED"
-    printf 'NM_CONN_EXISTED=%q\n' "$NM_CONN_EXISTED"
-    printf 'NM_CONN_BACKUP=%q\n' "$NM_CONN_BACKUP"
-  } > "$STATE_TMP"
-  chmod 600 "$STATE_TMP"
-  mv -f "$STATE_TMP" "$STATE_FILE"
-else
-  # Atomic migration/extension for upgrades from older pre-install-state files
-  NM_CONN_MANAGED=""
-  NM_CONN_EXISTED=""
-  NM_CONN_BACKUP=""
-  # shellcheck disable=SC1090
-  source "$STATE_FILE"
-
-  NEED_NM_STATE_UPDATE=0
-  if [ -z "$NM_CONN_MANAGED" ]; then
-    NM_CONN_MANAGED="no"
-    NM_CONN_EXISTED="no"
-    NM_CONN_BACKUP=""
-    NEED_NM_STATE_UPDATE=1
-  fi
-
-  if [ "$MANAGE_NM_NOW" -eq 1 ] && [ "$NM_CONN_MANAGED" != "yes" ]; then
-    NM_CONN_MANAGED="yes"
-    if [ -L "$NM_CONF_PATH" ] || [ -f "$NM_CONF_PATH" ]; then
-      NM_CONN_EXISTED="yes"
-      NM_CONN_BACKUP="/var/lib/vpnd/backups/99-vpnd-connectivity.conf.pre-vpnd.${TS}.bak"
-      cp -a "$NM_CONF_PATH" "$NM_CONN_BACKUP"
-    else
-      NM_CONN_EXISTED="no"
-      NM_CONN_BACKUP=""
-    fi
-    NEED_NM_STATE_UPDATE=1
-  fi
-
-  if [ "$NEED_NM_STATE_UPDATE" -eq 1 ]; then
-    STATE_TMP="/var/lib/vpnd/.pre-install-state.$$.tmp"
-    {
-      grep -v -E '^NM_CONN_(MANAGED|EXISTED|BACKUP)=' "$STATE_FILE" || true
-      printf 'NM_CONN_MANAGED=%q\n' "$NM_CONN_MANAGED"
-      printf 'NM_CONN_EXISTED=%q\n' "$NM_CONN_EXISTED"
-      printf 'NM_CONN_BACKUP=%q\n' "$NM_CONN_BACKUP"
-    } > "$STATE_TMP"
-    chmod 600 "$STATE_TMP"
-    mv -f "$STATE_TMP" "$STATE_FILE"
-  fi
-fi
-
-install -Dm644 /etc/vpnd/nftables.conf.vpnd /etc/nftables.conf
-install -Dm644 "$SCRIPT_DIR/etc/systemd/system/nftables.service.d/vpnd.conf" "$DROPIN_PATH"
-
-if [ "$MANAGE_NM_NOW" -eq 1 ]; then
-  rm -f "$NM_CONF_PATH"
-  install -Dm644 "$NM_STAGED_PATH" "$NM_CONF_PATH"
-  if ! cmp -s "$NM_STAGED_PATH" "$NM_CONF_PATH"; then
-    echo "Error: Verification failed after installing $NM_CONF_PATH." >&2
-    exit 1
-  fi
-  if systemctl is-active --quiet NetworkManager.service; then
-    if ! reload_nm_conf; then
-      echo "Error: Failed to reload NetworkManager configuration after installing $NM_CONF_PATH." >&2
-      exit 1
-    fi
-  fi
-fi
-
-# Clear any prior tray links/mask after backup is committed, then install and enable our global tray unit
-python3 - << 'PY'
-import os
-from pathlib import Path
-
-root = Path("/etc/systemd/user")
-unit_path = root / "vpn-tray.service"
-if root.is_dir():
-    for p in sorted(root.rglob("*")):
-        if p == unit_path or not p.is_symlink():
-            continue
-        target = os.readlink(p)
-        if p.name == "vpn-tray.service" or Path(target).name == "vpn-tray.service":
-            p.unlink(missing_ok=True)
-PY
-rm -f "$TRAY_UNIT_PATH"
-install -Dm644 /etc/vpnd/vpn-tray.service.vpnd "$TRAY_UNIT_PATH"
-install -Dm644 "$SCRIPT_DIR/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook" /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook
-
-/usr/local/bin/vpn-sync-all-users
-
-echo "[5/5] Enabling services and verifying default-deny firewall via vpn-master on..."
-systemctl daemon-reload
-systemctl enable nftables.service vpnd.service
-if [ -x /usr/local/bin/vpnd-tray ]; then
-  systemctl --global enable vpn-tray.service
-  if [ ! -L /etc/systemd/user/default.target.wants/vpn-tray.service ]; then
-    echo "Error: Global tray symlink /etc/systemd/user/default.target.wants/vpn-tray.service was not created." >&2
-    exit 1
-  fi
-else
-  echo "NOTE: /usr/local/bin/vpnd-tray not installed; skipping global vpn-tray.service enable."
-fi
-/usr/local/bin/vpn-master on --wait
-
-if [ -x /usr/local/bin/vpnd-tray ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-  SUDO_UID="$(id -u "$SUDO_USER")"
-  if [ -S "/run/user/${SUDO_UID}/bus" ]; then
-    sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/${SUDO_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${SUDO_UID}/bus" \
-      systemctl --user daemon-reload && \
-    sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/${SUDO_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${SUDO_UID}/bus" \
-      systemctl --user restart vpn-tray.service || true
-  fi
-fi
-
-cat << 'DONE_ACT'
-
-ACTIVATION COMPLETE.
-- Default-deny firewall and vpnd are active and verified.
-- Only local users in the 'wheel' group received wrapped desktop launchers.
-- Check status anytime: vpn-ctl status && vpn-ctl details
-- Verify full suite (needs >=2 working profiles for Test 3): sudo /usr/local/bin/vpn-selftest
-DONE_ACT
+echo "[4/5] Activating host firewall, tray unit, desktop wrappers, and services via vpn-setup..."
+ACTIVATE_ARGS=(activate)
+[ "$ALLOW_NO_PROFILES" -eq 1 ] && ACTIVATE_ARGS+=(--allow-no-profiles)
+[ "$KEEP_NM_CONNECTIVITY" -eq 1 ] && ACTIVATE_ARGS+=(--keep-nm-connectivity)
+echo "[5/5] Running /usr/local/bin/vpn-setup ${ACTIVATE_ARGS[*]}..."
+exec /usr/local/bin/vpn-setup "${ACTIVATE_ARGS[@]}"

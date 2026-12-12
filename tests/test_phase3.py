@@ -83,43 +83,68 @@ class Phase3IntegrationUnitTests(unittest.TestCase):
         fake_picker = self.tmp / "vpnd-picker"
         fake_picker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_picker.chmod(0o755)
-        with mock.patch.dict("os.environ", {"VPND_PICKER_BIN": str(fake_picker)}):
+        # User-owned /tmp paths and VPND_PICKER_BIN must be rejected/ignored.
+        self.assertFalse(run_mod._is_trusted_system_bin(str(fake_picker)))
+        with (
+            mock.patch.dict("os.environ", {"VPND_PICKER_BIN": str(fake_picker)}),
+            mock.patch.object(run_mod, "_is_trusted_system_bin", return_value=False),
+        ):
+            self.assertIsNone(run_mod.resolve_picker_command("kitty", "Kitty"))
+
+        with (
+            mock.patch.object(run_mod.os.path, "realpath", return_value="/usr/bin/vpn-run"),
+            mock.patch.object(
+                run_mod,
+                "_is_trusted_system_bin",
+                side_effect=lambda p: p == "/usr/bin/vpnd-picker",
+            ),
+        ):
             self.assertEqual(
                 run_mod.resolve_picker_command("kitty", "Kitty"),
-                [str(fake_picker), "--app-id", "kitty", "--app-name", "Kitty"],
+                ["/usr/bin/vpnd-picker", "--app-id", "kitty", "--app-name", "Kitty"],
             )
 
-        fake_mgr = self.tmp / "vpnd-manager"
-        fake_mgr.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_mgr.chmod(0o755)
-        with mock.patch.dict("os.environ", {"VPND_PICKER_BIN": str(fake_mgr)}):
+        with (
+            mock.patch.object(run_mod.os.path, "realpath", return_value="/usr/local/bin/vpn-run"),
+            mock.patch.object(
+                run_mod,
+                "_is_trusted_system_bin",
+                side_effect=lambda p: p == "/usr/local/bin/vpnd-manager",
+            ),
+        ):
             self.assertEqual(
                 run_mod.resolve_picker_command("kitty", "Kitty"),
-                [str(fake_mgr), "--pick", "--app-id", "kitty", "--app-name", "Kitty"],
+                ["/usr/local/bin/vpnd-manager", "--pick", "--app-id", "kitty", "--app-name", "Kitty"],
             )
 
         sync_mod = _load_bin_module("vpn-sync-desktop")
         self.assertTrue({"vpnd-tray", "vpnd-picker", "vpnd-manager"}.issubset(sync_mod.SKIP_IDS))
 
         import subprocess
-        res = subprocess.run(
-            [
-                sys.executable, "-c",
-                "import os, subprocess, sys; from unittest import mock; "
-                "sys.argv = ['vpn-ctl', 'panel']; "
-                "os.path.isfile = lambda p: p == '/usr/local/bin/vpnd-manager'; "
-                "os.access = lambda p, m: p == '/usr/local/bin/vpnd-manager'; "
-                "p = mock.Mock(); "
-                "subprocess.Popen = lambda *a, **kw: (print('POP:', a[0]), p)[1]; "
-                "exec(open('bin/vpn-ctl').read())",
-            ],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("['/usr/local/bin/vpnd-manager', '--panel']", res.stdout)
+        for expected_mgr in ("/usr/local/bin/vpnd-manager", "/usr/bin/vpnd-manager"):
+            res = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import os, stat, subprocess, sys; from unittest import mock; "
+                    "sys.argv = ['vpn-ctl', 'panel']; "
+                    f"target = {expected_mgr!r}; "
+                    "d_st = mock.Mock(st_mode=stat.S_IFDIR | 0o755, st_uid=0); "
+                    "f_st = mock.Mock(st_mode=stat.S_IFREG | 0o755, st_uid=0); "
+                    "os.path.realpath = lambda p: p; "
+                    "os.lstat = lambda p: f_st if p == target else d_st; "
+                    "os.stat = lambda p: f_st if p == target else (d_st if p in ('/', '/usr', '/usr/bin', '/usr/local', '/usr/local/bin') else (_ for _ in ()).throw(FileNotFoundError(p))); "
+                    "os.access = lambda p, m: p == target; "
+                    "p = mock.Mock(); "
+                    "subprocess.Popen = lambda *a, **kw: (print('POP:', a[0]), p)[1]; "
+                    "exec(open('bin/vpn-ctl').read())",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn(f"[{expected_mgr!r}, '--panel']", res.stdout)
 
     def test_vpn_master_reexecs_outside_vpnd_isolation(self):
         master_mod = _load_bin_module("vpn-master")

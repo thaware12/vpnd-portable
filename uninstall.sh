@@ -727,12 +727,13 @@ if [ -f /etc/systemd/system/vpnd.service ]; then
   fi
 fi
 
-rm -rf /usr/local/lib/vpnd
+rm -rf /usr/local/lib/vpnd /usr/local/share/vpnd
 rm -f \
   /usr/local/bin/vpn-run \
   /usr/local/bin/vpn-ctl \
   /usr/local/bin/vpn-master \
   /usr/local/bin/vpn-admin \
+  /usr/local/bin/vpn-setup \
   /usr/local/bin/vpn-tray \
   /usr/local/bin/vpnd-tray \
   /usr/local/bin/vpn-sync-desktop \

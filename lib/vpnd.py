@@ -50,6 +50,190 @@ SERVICE_DROPIN_NAME = "90-vpnd-route.conf"
 SERVICE_DROPIN_HEADER = "# Managed by vpnd-portable"
 FWMARK = "0xca6c"
 
+TRUSTED_PREFIXES = ("/usr/local", "/usr")
+TRUSTED_BIN_DIRS = ("/usr/local/bin", "/usr/bin")
+TRUSTED_LIB_DIRS = ("/usr/local/lib/vpnd", "/usr/lib/vpnd")
+TRUSTED_SHARE_DIRS = ("/usr/local/share/vpnd", "/usr/share/vpnd")
+
+
+def prefix_from_path(path: str | Path | None) -> str | None:
+    """Return '/usr/local' or '/usr' if path lives in a trusted vpnd prefix, else None."""
+    if not path:
+        return None
+    rp = os.path.realpath(str(path))
+    # Check /usr/local before /usr because /usr/local is lexically beneath /usr.
+    if rp.startswith(("/usr/local/bin/", "/usr/local/lib/vpnd/")) or rp in (
+        "/usr/local/bin",
+        "/usr/local/lib/vpnd",
+    ):
+        return "/usr/local"
+    if rp.startswith(("/usr/bin/", "/usr/lib/vpnd/")) or rp in (
+        "/usr/bin",
+        "/usr/lib/vpnd",
+    ):
+        return "/usr"
+    return None
+
+
+def ordered_prefixes(own_prefix: str | None = None) -> tuple[str, str]:
+    """Return trusted prefix search order preferring own_prefix first."""
+    if own_prefix == "/usr":
+        return ("/usr", "/usr/local")
+    return ("/usr/local", "/usr")
+
+
+def _trusted_root_dir_chain(dir_path: str) -> bool:
+    cur = os.path.abspath(dir_path)
+    while True:
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        if cur == "/":
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def is_trusted_root_path(
+    path: str | Path,
+    *,
+    allowed_roots: tuple[str, ...],
+    require_exec: bool = False,
+    expect_dir: bool = False,
+) -> bool:
+    """Verify path and its resolved target reside strictly inside root-owned allowed_roots."""
+    raw = str(path)
+    if not os.path.isabs(raw):
+        return False
+    norm = os.path.abspath(raw)
+    parent = norm if expect_dir else os.path.dirname(norm)
+    if parent not in allowed_roots:
+        return False
+    if not _trusted_root_dir_chain(parent):
+        return False
+    try:
+        st_raw = os.lstat(norm)
+    except OSError:
+        return False
+    if st_raw.st_uid != 0:
+        return False
+
+    resolved = os.path.realpath(norm)
+    res_parent = resolved if expect_dir else os.path.dirname(resolved)
+    if res_parent not in allowed_roots:
+        return False
+    if not _trusted_root_dir_chain(res_parent):
+        return False
+    try:
+        st_res = os.stat(resolved)
+    except OSError:
+        return False
+    if st_res.st_uid != 0 or (st_res.st_mode & 0o022) != 0:
+        return False
+    if expect_dir:
+        return stat.S_ISDIR(st_res.st_mode)
+    if not stat.S_ISREG(st_res.st_mode):
+        return False
+    if require_exec and not ((st_res.st_mode & 0o111) != 0 and os.access(resolved, os.X_OK)):
+        return False
+    return True
+
+
+def _is_single_rel_name(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and "\x00" not in name and name not in (".", "..")
+
+
+def resolve_system_bin(
+    name: str,
+    *,
+    own_file: str | Path | None = None,
+    require_exists: bool = False,
+) -> str | None:
+    """Resolve a root-owned helper binary strictly under /usr/local/bin or /usr/bin."""
+    if not _is_single_rel_name(name):
+        return None
+    own = prefix_from_path(own_file if own_file is not None else __file__)
+    for pfx in ordered_prefixes(own):
+        cand = f"{pfx}/bin/{name}"
+        if is_trusted_root_path(cand, allowed_roots=TRUSTED_BIN_DIRS, require_exec=True):
+            return cand
+    if require_exists:
+        return None
+    return f"{own or '/usr/local'}/bin/{name}"
+
+
+def resolve_system_lib_dir(
+    *,
+    own_file: str | Path | None = None,
+    require_exists: bool = False,
+) -> str | None:
+    """Resolve the root-owned vpnd Python library directory under /usr/local/lib/vpnd or /usr/lib/vpnd."""
+    own = prefix_from_path(own_file if own_file is not None else __file__)
+    for pfx in ordered_prefixes(own):
+        cand = f"{pfx}/lib/vpnd"
+        vpnd_py = f"{cand}/vpnd.py"
+        if is_trusted_root_path(cand, allowed_roots=TRUSTED_LIB_DIRS, expect_dir=True) and is_trusted_root_path(
+            vpnd_py, allowed_roots=TRUSTED_LIB_DIRS, require_exec=False
+        ):
+            return cand
+    if require_exists:
+        return None
+    return f"{own or '/usr/local'}/lib/vpnd"
+
+
+def resolve_template_file(
+    template_name: str,
+    *,
+    own_file: str | Path | None = None,
+    legacy_etc_name: str | None = None,
+) -> Path | None:
+    """Resolve a staged template strictly from {prefix}/share/vpnd/templates or legacy /etc/vpnd."""
+    if not _is_single_rel_name(template_name):
+        return None
+    own = prefix_from_path(own_file if own_file is not None else __file__)
+    allowed_tpl_dirs = ("/usr/local/share/vpnd/templates", "/usr/share/vpnd/templates")
+    for pfx in ordered_prefixes(own):
+        cand = Path(f"{pfx}/share/vpnd/templates/{template_name}")
+        if is_trusted_root_path(cand, allowed_roots=allowed_tpl_dirs):
+            return cand
+    if legacy_etc_name and _is_single_rel_name(legacy_etc_name):
+        etc_cand = CFG_DIR / legacy_etc_name
+        if is_trusted_root_path(etc_cand, allowed_roots=("/etc/vpnd",)):
+            return etc_cand
+    return None
+
+
+def detect_other_prefix_artifacts(own_prefix: str) -> list[str]:
+    """Detect installed vpnd artifacts belonging to the opposite prefix (/usr vs /usr/local)."""
+    if own_prefix == "/usr":
+        other_paths = (
+            "/usr/local/bin/vpn-admin",
+            "/usr/local/bin/vpn-master",
+            "/usr/local/bin/vpn-run",
+            "/usr/local/lib/vpnd/vpnd.py",
+            "/etc/systemd/system/vpnd.service",
+            "/etc/polkit-1/rules.d/50-vpnd-admin.rules",
+            "/etc/polkit-1/rules.d/50-vpnd-master.rules",
+        )
+    elif own_prefix == "/usr/local":
+        other_paths = (
+            "/usr/bin/vpn-admin",
+            "/usr/bin/vpn-master",
+            "/usr/bin/vpn-run",
+            "/usr/lib/vpnd/vpnd.py",
+            "/usr/lib/systemd/system/vpnd.service",
+            "/usr/share/polkit-1/rules.d/50-vpnd-admin.rules",
+            "/usr/share/polkit-1/rules.d/50-vpnd-master.rules",
+        )
+    else:
+        return []
+    return [p for p in other_paths if os.path.lexists(p)]
+
 MAX_WG_CONF_BYTES = 65536
 MAX_SERVICE_HISTORY_ENTRIES = 512
 SEPARATED_LABEL = "Separated · Not routed by vpnd"

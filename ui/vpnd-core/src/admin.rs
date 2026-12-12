@@ -2,6 +2,7 @@ use crate::config::{
     VpndConfig, validate_app_id, validate_autostart_map, validate_profile_name,
     validate_service_unit_name,
 };
+use crate::paths::{resolve_pkexec_bin, resolve_system_bin};
 use crate::rpc::ProfileMeta;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -176,9 +177,9 @@ pub struct VpndAdmin {
 impl Default for VpndAdmin {
     fn default() -> Self {
         Self {
-            admin_bin: PathBuf::from(DEFAULT_VPN_ADMIN_BIN),
-            master_bin: PathBuf::from(DEFAULT_VPN_MASTER_BIN),
-            pkexec_bin: PathBuf::from(DEFAULT_PKEXEC_BIN),
+            admin_bin: resolve_system_bin("vpn-admin"),
+            master_bin: resolve_system_bin("vpn-master"),
+            pkexec_bin: resolve_pkexec_bin(),
         }
     }
 }

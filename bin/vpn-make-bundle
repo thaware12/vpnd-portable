@@ -5,8 +5,22 @@ VER="${1:-$(date +%Y%m%d-%H%M%S)}"
 OUT="$HOME/vpnd-review-${VER}.txt"
 SELFTEST_LOG="/tmp/vpnd-selftest-${VER}.log"
 
+SCRIPT_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+if [[ "$SCRIPT_SELF" == /usr/bin/* ]] || [ -x /usr/bin/vpn-selftest ]; then
+  PREFIX="/usr"
+  UNIT_PATH="/usr/lib/systemd/system/vpnd.service"
+  POLKIT_DIR="/usr/share/polkit-1/rules.d"
+else
+  PREFIX="/usr/local"
+  UNIT_PATH="/etc/systemd/system/vpnd.service"
+  POLKIT_DIR="/etc/polkit-1/rules.d"
+fi
+BINDIR="$PREFIX/bin"
+LIBDIR="$PREFIX/lib/vpnd"
+DESKTOP_FILE="$PREFIX/share/applications/vpnd-manager.desktop"
+
 sudo -v || exit 1
-sudo /usr/local/bin/vpn-selftest | tee "$SELFTEST_LOG"
+sudo "$BINDIR/vpn-selftest" | tee "$SELFTEST_LOG"
 TEST_RC=${PIPESTATUS[0]}
 
 if [ "$TEST_RC" -ne 0 ]; then
@@ -19,26 +33,28 @@ fi
 for f in \
   /etc/nftables.conf \
   /etc/systemd/system/nftables.service.d/vpnd.conf \
-  /etc/systemd/system/vpnd.service \
+  "$UNIT_PATH" \
   /etc/vpnd/config.json \
   /etc/vpnd/autostart.json \
   /etc/vpnd/services.json \
   /var/lib/vpnd/state.json \
   /var/lib/vpnd/service-history.json \
-  /usr/local/lib/vpnd/vpnd.py \
-  /usr/local/lib/vpnd/vpnd_dbus_proxy.py \
-  /usr/local/lib/vpnd/vpnd_ebpf.py \
-  /usr/local/bin/vpn-run \
-  /usr/local/bin/vpn-ctl \
-  /usr/local/bin/vpn-master \
-  /usr/local/bin/vpn-admin \
-  /usr/local/bin/vpn-sync-desktop \
-  /usr/local/bin/vpn-sync-all-users \
-  /usr/local/bin/vpn-selftest \
-  /usr/local/bin/vpn-make-bundle \
+  "$LIBDIR/vpnd.py" \
+  "$LIBDIR/vpnd_dbus_proxy.py" \
+  "$LIBDIR/vpnd_ebpf.py" \
+  "$BINDIR/vpn-run" \
+  "$BINDIR/vpn-ctl" \
+  "$BINDIR/vpn-master" \
+  "$BINDIR/vpn-admin" \
+  "$BINDIR/vpn-setup" \
+  "$BINDIR/vpn-sync-desktop" \
+  "$BINDIR/vpn-sync-all-users" \
+  "$BINDIR/vpn-selftest" \
+  "$BINDIR/vpn-make-bundle" \
+  "$DESKTOP_FILE" \
   /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook \
-  /etc/polkit-1/rules.d/50-vpnd-master.rules \
-  /etc/polkit-1/rules.d/50-vpnd-admin.rules \
+  "$POLKIT_DIR/50-vpnd-master.rules" \
+  "$POLKIT_DIR/50-vpnd-admin.rules" \
   /etc/systemd/user/vpn-tray.service \
   "$HOME/.config/systemd/user/vpn-tray.service"
 do
@@ -58,6 +74,8 @@ done < <(sudo find /etc/vpnd/profiles -maxdepth 1 -type f -name '*.conf' | sort)
 
 printf "\n==================== FRESH POST-BOOT SNAPSHOT & 25-point SELFTEST ====================\n" >> "$OUT"
 {
+  echo "--- prefix ---"
+  echo "PREFIX=$PREFIX BINDIR=$BINDIR LIBDIR=$LIBDIR"
   echo "--- boot & uptime ---"
   cat /proc/sys/kernel/random/boot_id
   uptime
@@ -66,9 +84,9 @@ printf "\n==================== FRESH POST-BOOT SNAPSHOT & 25-point SELFTEST ====
   systemctl is-active nftables.service vpnd.service
   systemctl --user is-active vpn-tray.service
   echo "--- rust gui & tray binaries ---"
-  ls -la /usr/local/bin/vpnd-manager /usr/local/bin/vpnd-picker /usr/local/bin/vpnd-tray 2>&1 || true
-  /usr/local/bin/vpnd-tray --version 2>&1 || true
-  /usr/local/bin/vpnd-manager --version 2>&1 || true
+  ls -la "$BINDIR/vpnd-manager" "$BINDIR/vpnd-picker" "$BINDIR/vpnd-tray" 2>&1 || true
+  "$BINDIR/vpnd-tray" --version 2>&1 || true
+  "$BINDIR/vpnd-manager" --version 2>&1 || true
   echo "--- post-boot startup journal (nftables & vpnd) ---"
   journalctl -b 0 -u nftables.service -u vpnd.service --no-pager -n 50
   echo "--- ip netns list ---"
