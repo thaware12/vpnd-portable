@@ -22,11 +22,22 @@ jobs:
 
       - name: Determine release version label
         id: meta
+        env:
+          INPUT_TAG_LABEL: ${{ inputs.tag_label }}
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            if [[ -z "${GITHUB_REF_NAME:-}" ]]; then
+              echo "GITHUB_REF_NAME is unset for tag ref" >&2
+              exit 1
+            fi
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${{ inputs.tag_label || 'dev' }}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            if [[ -z "${GITHUB_SHA:-}" ]]; then
+              echo "GITHUB_SHA is unset" >&2
+              exit 1
+            fi
+            label="${INPUT_TAG_LABEL:-dev}"
+            echo "version=${label}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Skia/Slint link dependencies
@@ -53,8 +64,9 @@ jobs:
             strip --strip-all "dist/$b"
             chmod 0755 "dist/$b"
             cp "dist/$b" "out/${b}-linux-x86_64"
-            file "out/${b}-linux-x86_64"
-            file "out/${b}-linux-x86_64" | grep -q "stripped"
+            file_out="$(file "out/${b}-linux-x86_64")"
+            printf '%s\n' "$file_out"
+            grep -q "stripped" <<< "$file_out"
             ls -lh "out/${b}-linux-x86_64"
           done
 
@@ -71,20 +83,31 @@ jobs:
           '
 
       - name: Package fresh-Arch portable release bundle & checksums
+        env:
+          ver: ${{ steps.meta.outputs.version }}
         run: |
-          ver="${{ steps.meta.outputs.version }}"
+          if [[ -z "${ver:-}" ]]; then
+            echo "Release version output is empty" >&2
+            exit 1
+          fi
           bundle="out/vpnd-portable-${ver}-linux-x86_64.tar.gz"
           stage="stage/vpnd-portable-${ver}"
           mkdir -p "$stage/ui"
           cp -a bin etc lib packaging tests install.sh uninstall.sh README.md LICENSE dist "$stage/"
           cp -a ui/themes "$stage/ui/"
           tar -C stage -czf "$bundle" "vpnd-portable-${ver}"
-          (cd out && sha256sum vpnd-manager-linux-x86_64 vpnd-tray-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          (
+            cd out
+            sha256sum "vpnd-portable-${ver}-linux-x86_64.tar.gz" > "vpnd-portable-${ver}-linux-x86_64.tar.gz.sha256"
+            sha256sum vpnd-manager-linux-x86_64 vpnd-tray-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt
+          )
           cat out/SHA256SUMS.txt
 
-          bundle_sha="$(sha256sum "$bundle" | awk '{print $1}')"
+          bundle_sha="$(sha256sum "$bundle")"
+          bundle_sha="${bundle_sha%% *}"
           pkgver_clean="${ver#v}"
           pkgver_clean="${pkgver_clean//-/_}"
+          pkgver_clean="${pkgver_clean//[\/: ]/_}"
           mkdir -p out/aur-vpnd-portable-bin
           cp packaging/arch/vpnd-portable-bin.install out/aur-vpnd-portable-bin/
           sed -e "s|^pkgver=.*|pkgver=${pkgver_clean}|" \
@@ -92,26 +115,77 @@ jobs:
               packaging/arch/PKGBUILD > out/aur-vpnd-portable-bin/PKGBUILD
           bash -n out/aur-vpnd-portable-bin/PKGBUILD out/aur-vpnd-portable-bin/vpnd-portable-bin.install
 
-      - name: Verify Arch PKGBUILD packaging in fresh Arch Linux container
+      - name: Build and verify Arch PKGBUILD package in fresh Arch Linux container
+        env:
+          ver: ${{ steps.meta.outputs.version }}
         run: |
-          ver="${{ steps.meta.outputs.version }}"
-          docker run --rm -v "$PWD/out:/out:ro" -v "$PWD/packaging/arch:/arch:ro" archlinux:latest bash -euo pipefail -c '
-            pacman -Syu --noconfirm --needed base-devel
-            useradd -m builder
-            mkdir -p /tmp/pkgbuild
-            cp /arch/PKGBUILD /arch/vpnd-portable-bin.install /tmp/pkgbuild/
-            ver_clean="${ver#v}"
-            ver_clean="${ver_clean//-/_}"
-            bundle="/out/vpnd-portable-${ver}-linux-x86_64.tar.gz"
-            sha="$(sha256sum "$bundle" | awk "{print \$1}")"
-            cp "$bundle" "/tmp/pkgbuild/vpnd-portable-v${ver_clean}-linux-x86_64.tar.gz"
-            sed -i -e "s|^pkgver=.*|pkgver=${ver_clean}|" -e "s|^sha256sums=.*|sha256sums=(\"${sha}\")|" /tmp/pkgbuild/PKGBUILD
-            chown -R builder:builder /tmp/pkgbuild
-            su - builder -c "cd /tmp/pkgbuild && makepkg -fd --nodeps"
-            pkgfile="$(ls /tmp/pkgbuild/vpnd-portable-bin-*.pkg.tar.*)"
-            pacman -Qlp "$pkgfile"
-            pacman -Qip "$pkgfile"
-          '
+          if [[ -z "${ver:-}" ]]; then
+            echo "Release version output is empty" >&2
+            exit 1
+          fi
+          mkdir -p pkg-out
+          docker run --rm \
+            -e ver="$ver" \
+            -v "$PWD/out:/out:ro" \
+            -v "$PWD/packaging/arch:/arch:ro" \
+            -v "$PWD/pkg-out:/pkg-out" \
+            archlinux:latest \
+            bash -euo pipefail -c '
+              if [[ -z "${ver:-}" ]]; then
+                echo "ver environment variable is required" >&2
+                exit 1
+              fi
+              pacman -Syu --noconfirm --needed base-devel
+              useradd -m -s /bin/bash builder
+              mkdir -p /tmp/pkgbuild
+              cp /arch/PKGBUILD /arch/vpnd-portable-bin.install /tmp/pkgbuild/
+              ver_clean="${ver#v}"
+              ver_clean="${ver_clean//-/_}"
+              ver_clean="${ver_clean//[\/: ]/_}"
+              bundle="/out/vpnd-portable-${ver}-linux-x86_64.tar.gz"
+              if [[ ! -f "$bundle" ]]; then
+                echo "Missing bundle: $bundle" >&2
+                exit 1
+              fi
+              sha="$(sha256sum "$bundle")"
+              sha="${sha%% *}"
+              if [[ "v${ver_clean}" == "${ver}" ]]; then
+                cp "$bundle" "/tmp/pkgbuild/vpnd-portable-v${ver_clean}-linux-x86_64.tar.gz"
+              else
+                cp "$bundle" "/tmp/pkgbuild/vpnd-portable-${ver}-linux-x86_64.tar.gz"
+                sed -i "s|vpnd-portable-v\${pkgver}|vpnd-portable-${ver}|g" /tmp/pkgbuild/PKGBUILD
+              fi
+              sed -i -e "s|^pkgver=.*|pkgver=${ver_clean}|" -e "s|^sha256sums=.*|sha256sums=(\"${sha}\")|" /tmp/pkgbuild/PKGBUILD
+              chown -R builder:builder /tmp/pkgbuild
+              su - builder -c "cd /tmp/pkgbuild && makepkg -fd --nodeps PKGEXT=.pkg.tar.zst"
+              shopt -s nullglob
+              pkgfiles=(/tmp/pkgbuild/vpnd-portable-bin-*.pkg.tar.zst)
+              if [[ ${#pkgfiles[@]} -ne 1 ]]; then
+                echo "Expected 1 built package, found ${#pkgfiles[@]}" >&2
+                ls -la /tmp/pkgbuild >&2
+                exit 1
+              fi
+              pkgfile="${pkgfiles[0]}"
+              pacman -Qlp "$pkgfile"
+              pacman -Qip "$pkgfile"
+              install -m 0644 "$pkgfile" /pkg-out/
+              chown --reference=/pkg-out "/pkg-out/$(basename "$pkgfile")"
+            '
+          shopt -s nullglob
+          pkgfiles=(pkg-out/vpnd-portable-bin-*.pkg.tar.zst)
+          if [[ ${#pkgfiles[@]} -ne 1 ]]; then
+            echo "Expected 1 package in pkg-out/, found ${#pkgfiles[@]}" >&2
+            exit 1
+          fi
+          cp "${pkgfiles[0]}" out/
+          pkg_base="$(basename "${pkgfiles[0]}")"
+          (
+            cd out
+            sha256sum "$pkg_base" > "${pkg_base}.sha256"
+            sha256sum vpnd-manager-linux-x86_64 vpnd-tray-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" "$pkg_base" > SHA256SUMS.txt
+          )
+          cat out/SHA256SUMS.txt
+          ls -lh out/
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -123,5 +197,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/*
+          files: |
+            out/vpnd-manager-linux-x86_64
+            out/vpnd-tray-linux-x86_64
+            out/vpnd-portable-*-linux-x86_64.tar.gz
+            out/vpnd-portable-*-linux-x86_64.tar.gz.sha256
+            out/vpnd-portable-bin-*.pkg.tar.zst
+            out/vpnd-portable-bin-*.pkg.tar.zst.sha256
+            out/SHA256SUMS.txt
+          fail_on_unmatched_files: true
           generate_release_notes: true
