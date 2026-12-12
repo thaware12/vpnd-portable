@@ -18,11 +18,13 @@ import {
     TunnelItem,
 } from "types.slint";
 import {
-    GlassCard,
     GlassInput,
     MacButton,
+    ModalGlassCard,
+    SectionHeader,
     SidebarNavItem,
     StatusPill,
+    ThemeModePill,
     TopRightWindowControls,
 } from "components.slint";
 import { OverviewView } from "views/overview.slint";
@@ -62,13 +64,32 @@ export component AppWindow inherits Window {
     background: transparent;
     preferred-width: 1080px;
     preferred-height: 700px;
-    min-width: 760px;
-    min-height: 540px;
+    min-width: 820px;
+    min-height: 580px;
 
     // Navigation & window state
     // 0=Overview, 1=Applications, 2=VPN Profiles, 3=Settings, 4=External/Separated, 5=Diagnostics&Logs, 6=Services
     in-out property <int> active-tab: 0;
+    in-out property <bool> nav-morphing: false;
+    in-out property <bool> nav-holding: false;
+    in-out property <length> nav-pull-x: 0px;
+    in-out property <length> nav-pull-y: 0px;
     in-out property <bool> window-maximized: false;
+
+    changed active-tab => {
+        if (Theme.glass-accents) {
+            root.nav-morphing = true;
+            nav-morph-timer.restart();
+        }
+    }
+
+    nav-morph-timer := Timer {
+        interval: 240ms;
+        running: root.nav-morphing;
+        triggered => {
+            root.nav-morphing = false;
+        }
+    }
 
     // Master & Daemon state
     in-out property <string> master-state-raw: "on";
@@ -93,6 +114,7 @@ export component AppWindow inherits Window {
     in-out property <bool> always-open-picker: false;
     in-out property <[RouteOptionItem]> global-route-options: [];
     in-out property <[RouteOptionItem]> app-route-options: [];
+    in-out property <[RouteOptionItem]> app-default-route-options: [];
     in-out property <string> overview-notice: "";
     in-out property <bool> overview-notice-ok: true;
     in-out property <[TunnelItem]> tunnels: [];
@@ -267,8 +289,20 @@ export component AppWindow inherits Window {
     callback save-autostart();
     callback discard-autostart();
 
+    callback save-all-dirty();
+    callback discard-all-dirty();
+
+    // Appearance (Theme v2) callbacks
+    callback set-theme-mode(string);
+    callback set-theme-accent(string);
+    callback set-theme-density(string);
+    callback set-theme-glass-accents(bool);
+    callback step-theme-corner-radius(int);
+    callback step-theme-font-size(int);
+    callback set-theme-window-opacity(float);
     callback import-theme();
     callback export-theme();
+    callback reset-theme();
 
     // Diagnostics callbacks
     callback refresh-diagnostics(int);
@@ -287,496 +321,784 @@ export component AppWindow inherits Window {
     callback fallback-confirm(string);
     callback fallback-cancel();
 
+    property <bool> contextual-pill-visible: root.config-dirty || root.autostart-dirty;
+
     shell := Rectangle {
         width: 100%;
         height: 100%;
         border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
         background: Theme.window-bg;
         border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
-        border-color: Theme.border-subtle;
+        border-color: Theme.ssd-mode
+            ? transparent
+            : (Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle);
         clip: true;
 
         HorizontalLayout {
-            // Frosted Sidebar
-            sidebar := Rectangle {
-                width: 224px;
-                background: Theme.sidebar-bg;
-                border-width: 0px;
+            // Column 1: Floating Inset Sidebar Container
+            sidebar-slot := Rectangle {
+                width: 242px;
+                background: transparent;
 
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
+                sidebar := Rectangle {
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 14px;
+                    height: parent.height - 20px;
+                    border-radius: Theme.card-radius-px;
+                    background: Theme.sidebar-bg;
+                    border-width: 1px;
+                    border-color: Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle;
+                    drop-shadow-blur: Theme.glass-accents ? 14px : 6px;
+                    drop-shadow-offset-y: 2px;
+                    drop-shadow-color: Theme.shadow-color;
+                    clip: true;
 
-                    // Sidebar Header (draggable when frameless; window buttons moved to top-right)
-                    Rectangle {
-                        height: 44px;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: Theme.compact-density ? 3px : 4px;
 
-                        WindowMoveArea {
-                            enabled: !Theme.ssd-mode;
-                        }
+                        // Brand Header (draggable when CSD)
+                        Rectangle {
+                            height: 40px;
 
-                        VerticalLayout {
-                            spacing: 2px;
-                            alignment: center;
-
-                            Text {
-                                text: "VPND MANAGER";
-                                color: Theme.text-muted;
-                                font-size: 10.5px;
-                                font-weight: 700;
-                                letter-spacing: 0.8px;
-                            }
-                            Text {
-                                text: "Stage-2 Controller";
-                                color: Theme.text-primary;
-                                font-size: Theme.base-font-size + 1.5px;
-                                font-weight: 700;
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: Theme.border-subtle; }
-
-                    SidebarNavItem {
-                        title: "Overview";
-                        badge: root.master-state-label;
-                        badge-color: root.master-state-raw == "on"
-                            ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
-                            : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
-                        active: root.active-tab == 0;
-                        clicked => {
-                            root.active-tab = 0;
-                            root.tab-changed(0);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "Applications";
-                        badge: root.active-apps.length > 0 ? root.active-apps.length + "" : "";
-                        active: root.active-tab == 1;
-                        clicked => {
-                            root.active-tab = 1;
-                            root.tab-changed(1);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "VPN Profiles";
-                        badge: root.profiles.length + "";
-                        badge-color: root.pending-reload ? Theme.status-warn : Theme.accent-hover;
-                        active: root.active-tab == 2;
-                        clicked => {
-                            root.active-tab = 2;
-                            root.tab-changed(2);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "Settings";
-                        badge: (root.config-dirty || root.autostart-dirty) ? "*" : "";
-                        badge-color: Theme.status-warn;
-                        active: root.active-tab == 3;
-                        clicked => {
-                            root.active-tab = 3;
-                            root.tab-changed(3);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "External / Separated";
-                        badge: root.external-warning-active
-                            ? "!"
-                            : (root.containers.length + root.external-vpns.length > 0
-                                ? (root.containers.length + root.external-vpns.length) + ""
-                                : "");
-                        badge-color: root.external-warning-active ? Theme.status-warn : Theme.accent-hover;
-                        active: root.active-tab == 4;
-                        clicked => {
-                            root.active-tab = 4;
-                            root.tab-changed(4);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "Diagnostics & Logs";
-                        badge: (root.daemon-online && (!root.firewall-ok || !root.direct-cgroups-ok)) ? "ERR" : "";
-                        badge-color: Theme.status-err;
-                        active: root.active-tab == 5;
-                        clicked => {
-                            root.active-tab = 5;
-                            root.tab-changed(5);
-                        }
-                    }
-                    SidebarNavItem {
-                        title: "Services";
-                        badge: root.services-needs-restart-count > 0
-                            ? "!"
-                            : (root.total-services-count > 0 ? root.total-services-count + "" : "");
-                        badge-color: root.services-needs-restart-count > 0 ? Theme.status-warn : Theme.accent-hover;
-                        active: root.active-tab == 6;
-                        clicked => {
-                            root.active-tab = 6;
-                            root.tab-changed(6);
-                        }
-                    }
-
-                    Rectangle { vertical-stretch: 1; }
-
-                    // Sidebar Footer Telemetry
-                    GlassCard {
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 5px;
-
-                            StatusPill {
-                                text: root.daemon-online ? "Daemon Active" : ("Master " + root.master-state-label);
-                                dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
+                            WindowMoveArea {
+                                enabled: !Theme.ssd-mode;
                             }
 
-                            Text {
-                                text: "Global: " + root.effective-global;
-                                color: Theme.text-secondary;
-                                font-size: Theme.base-font-size - 1.5px;
-                                wrap: word-wrap;
+                            VerticalLayout {
+                                spacing: 1px;
+                                alignment: center;
+
+                                Text {
+                                    text: "VPND MANAGER";
+                                    color: Theme.text-muted;
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.9px;
+                                }
+                                Text {
+                                    text: "Default-Deny VPN";
+                                    color: Theme.text-primary;
+                                    font-size: Theme.base-font-size + 1px;
+                                    font-weight: 700;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        nav-area := Rectangle {
+                            property <length> hdr-top: 20px;
+                            property <length> hdr-mid: 22px;
+                            property <length> nav-h: Theme.compact-density ? 30px : 34px;
+                            property <length> nav-gap: Theme.compact-density ? 3px : 4px;
+                            property <length> active-nav-y:
+                                root.active-tab == 0 ? (self.hdr-top + self.nav-gap) :
+                                root.active-tab == 1 ? (self.hdr-top + self.nav-h + self.nav-gap * 2) :
+                                root.active-tab == 6 ? (self.hdr-top + self.nav-h * 2 + self.nav-gap * 3) :
+                                root.active-tab == 2 ? (self.hdr-top + self.hdr-mid + self.nav-h * 3 + self.nav-gap * 5) :
+                                root.active-tab == 4 ? (self.hdr-top + self.hdr-mid + self.nav-h * 4 + self.nav-gap * 6) :
+                                root.active-tab == 5 ? (self.hdr-top + self.hdr-mid * 2 + self.nav-h * 5 + self.nav-gap * 8) :
+                                                       (self.hdr-top + self.hdr-mid * 2 + self.nav-h * 6 + self.nav-gap * 9);
+                            property <bool> is-glass-nav-pop: Theme.glass-accents && (root.nav-morphing || root.nav-holding);
+
+                            vertical-stretch: 0;
+                            height: self.hdr-top + self.hdr-mid * 2 + self.nav-h * 7 + self.nav-gap * 9;
+                            clip: false;
+
+                            // Single shared floating pure neutral Liquid Glass selection capsule with spring glide & pull physics
+                            Rectangle {
+                                property <length> px: (Theme.glass-accents && root.nav-holding) ? root.nav-pull-x : 0px;
+                                property <length> py: (Theme.glass-accents && root.nav-holding) ? root.nav-pull-y : 0px;
+
+                                x: (nav-area.is-glass-nav-pop ? -2px : 0px) + px;
+                                y: nav-area.active-nav-y - (nav-area.is-glass-nav-pop ? 1.5px : 0px) + py;
+                                width: parent.width + (nav-area.is-glass-nav-pop ? 4px : 0px) + Math.abs(px) * 0.4;
+                                height: nav-area.nav-h + (nav-area.is-glass-nav-pop ? 3px : 0px) + Math.abs(py) * 0.25;
+                                border-radius: min(11px, Theme.control-radius-px + 2px);
+                                background: Theme.is-dark
+                                    ? (nav-area.is-glass-nav-pop ? #353A46E0 : #2C303A)
+                                    : (nav-area.is-glass-nav-pop ? #FFFFFFE8 : Theme.card-bg);
+                                border-width: 1px;
+                                border-color: Theme.glass-accents
+                                    ? (nav-area.is-glass-nav-pop
+                                        ? (Theme.is-dark ? #FFFFFF54 : #FFFFFFFF)
+                                        : (Theme.is-dark ? #FFFFFF32 : #FFFFFFEE))
+                                    : Theme.border-strong;
+                                drop-shadow-blur: Theme.glass-accents ? (nav-area.is-glass-nav-pop ? 14px : 10px) : 1px;
+                                drop-shadow-offset-y: Theme.glass-accents ? 2px : 1px;
+                                drop-shadow-color: Theme.shadow-color;
+
+                                animate y { duration: 280ms; easing: spring(0.28); }
+                                animate x, width, height { duration: 240ms; easing: spring(0.28); }
+                                animate background, border-color, drop-shadow-blur { duration: 160ms; easing: ease-out; }
+
+                                if Theme.glass-accents : Rectangle {
+                                    property <length> spec-x: (root.nav-holding) ? clamp(root.nav-pull-x * 1.4, -5px, 5px) : 0px;
+                                    property <length> spec-y: (root.nav-holding) ? clamp(root.nav-pull-y * 0.5, -1px, 2px) : 0px;
+
+                                    width: 100%;
+                                    height: 100%;
+                                    border-radius: parent.border-radius;
+                                    background: Theme.is-dark
+                                        ? @linear-gradient(180deg, #FFFFFF26 0%, #FFFFFF05 55%, #FFFFFF12 100%)
+                                        : @linear-gradient(180deg, #FFFFFFFA 0%, #FFFFFF68 58%, #FFFFFFA8 100%);
+                                    clip: true;
+
+                                    Rectangle {
+                                        x: parent.border-radius * 0.7 + parent.spec-x;
+                                        y: 1px + max(0px, parent.spec-y);
+                                        width: max(0px, parent.width - parent.border-radius * 1.4);
+                                        height: 1px;
+                                        background: Theme.is-dark ? #FFFFFF3C : #FFFFFFFF;
+                                    }
+                                }
                             }
 
-                            Text {
-                                text: Theme.active-backend;
-                                color: Theme.text-muted;
-                                font-size: Theme.base-font-size - 2px;
-                                font-family: "monospace";
-                                wrap: word-wrap;
+                            VerticalLayout {
+                                width: 100%;
+                                height: 100%;
+                                spacing: nav-area.nav-gap;
+                                padding: 0px;
+
+                                // CONTROL group
+                                Rectangle {
+                                    height: nav-area.hdr-top;
+                                    vertical-stretch: 0;
+                                    SectionHeader {
+                                        x: 4px;
+                                        y: 6px;
+                                        text: "CONTROL";
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "Overview";
+                                    badge: root.master-state-raw == "on"
+                                        ? "ON"
+                                        : (root.master-state-raw == "off" ? "OFF" : "ERR");
+                                    badge-color: root.master-state-raw == "on"
+                                        ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                                        : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                                    active: root.active-tab == 0;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 0;
+                                        root.tab-changed(0);
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "Applications";
+                                    badge: root.active-apps.length > 0 ? root.active-apps.length + "" : "";
+                                    active: root.active-tab == 1;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 1;
+                                        root.tab-changed(1);
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "Services";
+                                    badge: root.services-needs-restart-count > 0
+                                        ? "!"
+                                        : (root.total-services-count > 0 ? root.total-services-count + "" : "");
+                                    badge-color: root.services-needs-restart-count > 0 ? Theme.status-warn : Theme.accent-hover;
+                                    active: root.active-tab == 6;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 6;
+                                        root.tab-changed(6);
+                                    }
+                                }
+
+                                // NETWORK group
+                                Rectangle {
+                                    height: nav-area.hdr-mid;
+                                    vertical-stretch: 0;
+                                    SectionHeader {
+                                        x: 4px;
+                                        y: 8px;
+                                        text: "NETWORK";
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "VPN Profiles";
+                                    badge: root.profiles.length + "";
+                                    badge-color: root.pending-reload ? Theme.status-warn : Theme.accent-hover;
+                                    active: root.active-tab == 2;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 2;
+                                        root.tab-changed(2);
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "External / Separated";
+                                    badge: root.external-warning-active
+                                        ? "!"
+                                        : (root.containers.length + root.external-vpns.length > 0
+                                            ? (root.containers.length + root.external-vpns.length) + ""
+                                            : "");
+                                    badge-color: root.external-warning-active ? Theme.status-warn : Theme.accent-hover;
+                                    active: root.active-tab == 4;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 4;
+                                        root.tab-changed(4);
+                                    }
+                                }
+
+                                // SYSTEM group
+                                Rectangle {
+                                    height: nav-area.hdr-mid;
+                                    vertical-stretch: 0;
+                                    SectionHeader {
+                                        x: 4px;
+                                        y: 8px;
+                                        text: "SYSTEM";
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "Diagnostics & Logs";
+                                    badge: (root.daemon-online && (!root.firewall-ok || !root.direct-cgroups-ok)) ? "ERR" : "";
+                                    badge-color: Theme.status-err;
+                                    active: root.active-tab == 5;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 5;
+                                        root.tab-changed(5);
+                                    }
+                                }
+                                SidebarNavItem {
+                                    title: "Settings";
+                                    badge: (root.config-dirty || root.autostart-dirty) ? "*" : "";
+                                    badge-color: Theme.status-warn;
+                                    active: root.active-tab == 3;
+                                    nav-pressed(p) => { root.nav-holding = p; }
+                                    nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
+                                    clicked => {
+                                        root.active-tab = 3;
+                                        root.tab-changed(3);
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        // Pinned bottom-left Master Status mini-card (Liquid Glass floating surface)
+                        Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: min(12px, Theme.control-radius-px + 3px);
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.glass-accents
+                                ? (Theme.is-dark ? #FFFFFF28 : #FFFFFFEB)
+                                : Theme.border-subtle;
+                            drop-shadow-blur: Theme.glass-accents ? 10px : 3px;
+                            drop-shadow-offset-y: 2px;
+                            drop-shadow-color: Theme.shadow-color;
+                            clip: true;
+
+                            if Theme.glass-accents : Rectangle {
+                                x: 10px;
+                                y: 1px;
+                                width: max(0px, parent.width - 20px);
+                                height: 1px;
+                                background: Theme.rim-highlight;
+                            }
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 5px;
+
+                                StatusPill {
+                                    text: root.master-state-raw == "on"
+                                        ? (root.daemon-online ? "Master ON · Active" : "Master ON · Offline")
+                                        : (root.master-state-raw == "off" ? "Master OFF · Bypass" : "Master Degraded");
+                                    dot-color: root.master-state-raw == "on"
+                                        ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                                        : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                                }
+
+                                Text {
+                                    text: "Global: " + root.effective-global;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.base-font-size - 1.5px;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: Theme.active-backend;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.base-font-size - 2px;
+                                    font-family: "monospace";
+                                    overflow: elide;
+                                }
                             }
                         }
                     }
-                }
-
-                // Right hairline divider
-                Rectangle {
-                    x: parent.width - 1px;
-                    width: 1px;
-                    height: 100%;
-                    background: Theme.border-subtle;
                 }
             }
 
-            // Main Content Column
-            VerticalLayout {
+            // Column 2: Main Content Column (Slim Top Utility Bar + Scrollable Body + Contextual Bottom Pill)
+            main-col := Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
+                background: transparent;
 
-                // Top Toolbar with drag spacer and TOP-RIGHT macOS window controls
-                toolbar := Rectangle {
-                    height: 52px;
-                    background: transparent;
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+
+                    // Slim Top Utility Bar
+                    toolbar := Rectangle {
+                        height: 48px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            width: 100%;
+                            height: 100%;
+                            padding-left: 14px;
+                            padding-right: 16px;
+                            spacing: 10px;
+
+                            Text {
+                                horizontal-stretch: 0;
+                                text: root.active-tab == 0 ? "Overview"
+                                    : root.active-tab == 1 ? "Applications"
+                                    : root.active-tab == 2 ? "VPN Profiles"
+                                    : root.active-tab == 3 ? "Settings"
+                                    : root.active-tab == 4 ? "External / Separated"
+                                    : root.active-tab == 5 ? "Diagnostics & Logs"
+                                    : "Services";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size + 2px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 16px;
+                                height: 48px;
+
+                                WindowMoveArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: !Theme.ssd-mode;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                alignment: end;
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    ThemeModePill {
+                                        is-dark: Theme.is-dark;
+                                        select-mode(m) => { root.set-theme-mode(m); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    MacButton {
+                                        label: "Refresh";
+                                        compact: true;
+                                        pill: true;
+                                        clicked => { root.refresh-all(); }
+                                    }
+                                }
+
+                                if !Theme.ssd-mode : VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    width: 1px;
+                                    Rectangle {
+                                        width: 1px;
+                                        height: 18px;
+                                        background: Theme.border-subtle;
+                                    }
+                                }
+
+                                if !Theme.ssd-mode : VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    TopRightWindowControls {
+                                        window-maximized: root.window-maximized;
+                                        minimize-clicked => { root.minimize-window(); }
+                                        maximize-clicked => { root.toggle-maximize-window(); }
+                                        close-clicked => { root.close-window(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: 14px;
+                            y: parent.height - 1px;
+                            width: max(0px, parent.width - 30px);
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+                    }
+
+                    // Scrollable Body constrained strictly to visible-width
+                    body-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        VerticalLayout {
+                            width: body-scroll.visible-width;
+                            padding-top: 14px;
+                            padding-bottom: root.contextual-pill-visible ? 82px : 22px;
+                            padding-left: 14px;
+                            padding-right: 22px;
+                            spacing: Theme.compact-density ? 11px : 14px;
+
+                            if root.active-tab == 0 : OverviewView {
+                                master-state-raw: root.master-state-raw;
+                                master-state-label: root.master-state-label;
+                                master-reason: root.master-reason;
+                                master-busy: root.master-busy;
+                                pending-disabled-nics: root.pending-disabled-nics;
+                                master-feedback: root.master-feedback;
+                                master-feedback-ok: root.master-feedback-ok;
+                                daemon-online: root.daemon-online;
+                                daemon-status-text: root.daemon-status-text;
+                                firewall-ok: root.firewall-ok;
+                                firewall-text: root.firewall-text;
+                                direct-cgroups-ok: root.direct-cgroups-ok;
+                                direct-cgroups-text: root.direct-cgroups-text;
+                                global-enabled: root.global-enabled;
+                                global-route: root.global-route;
+                                effective-global: root.effective-global;
+                                follow-global: root.follow-global;
+                                always-open-picker: root.always-open-picker;
+                                route-options: root.global-route-options;
+                                overview-notice: root.overview-notice;
+                                overview-notice-ok: root.overview-notice-ok;
+                                external-warning-active: root.external-warning-active;
+                                external-warning-message: root.external-warning-message;
+                                tunnels: root.tunnels;
+                                active-apps: root.active-apps;
+
+                                toggle-master(en) => { root.toggle-master(en); }
+                                set-global-enabled(en) => { root.set-global-enabled(en); }
+                                select-global-route(r) => { root.select-global-route(r); }
+                                set-follow-global(en) => { root.set-follow-global(en); }
+                                set-always-open-picker(en) => { root.set-always-open-picker(en); }
+                                reload-daemon-configs => { root.reload-daemon-configs(); }
+                                open-external-tab => {
+                                    root.active-tab = 4;
+                                    root.tab-changed(4);
+                                }
+                            }
+
+                            if root.active-tab == 1 : AppsView {
+                                daemon-online: root.daemon-online;
+                                follow-global: root.follow-global;
+                                always-open-picker: root.always-open-picker;
+                                effective-global: root.effective-global;
+                                resync-busy: root.resync-busy;
+                                apps-status-text: root.apps-status-text;
+                                apps-status-ok: root.apps-status-ok;
+                                search-query <=> root.apps-search-query;
+                                filter-mode <=> root.apps-filter-mode;
+                                apps: root.desktop-apps;
+                                route-options: root.app-route-options;
+                                default-route-options: root.app-default-route-options;
+                                total-apps-count: root.total-apps-count;
+
+                                set-follow-global(en) => { root.set-follow-global(en); }
+                                set-always-open-picker(en) => { root.set-always-open-picker(en); }
+                                set-app-default(id, r) => { root.set-app-default(id, r); }
+                                resync-wrappers => { root.resync-wrappers(); }
+                                search-changed(q) => { root.apps-search-changed(q); }
+                                filter-changed(m) => { root.apps-filter-changed(m); }
+                            }
+
+                            if root.active-tab == 2 : ProfilesView {
+                                daemon-online: root.daemon-online;
+                                pending-reload: root.pending-reload;
+                                profile-errors: root.profile-errors;
+                                profiles: root.profiles;
+                                admin-busy: root.admin-busy;
+                                profile-action-status: root.profile-action-status;
+                                profile-action-ok: root.profile-action-ok;
+                                preview-loaded: root.preview-loaded;
+                                preview-error: root.preview-error;
+                                preview-file-path: root.preview-file-path;
+                                import-name-input <=> root.import-name-input;
+                                import-overwrite <=> root.import-overwrite;
+                                import-name-collision: root.import-name-collision;
+                                preview-pubkey: root.preview-pubkey;
+                                preview-addresses: root.preview-addresses;
+                                preview-dns: root.preview-dns;
+                                preview-mtu: root.preview-mtu;
+                                preview-listen-port: root.preview-listen-port;
+                                preview-endpoints: root.preview-endpoints;
+                                preview-peers-summary: root.preview-peers-summary;
+                                preview-stripped: root.preview-stripped;
+                                preview-warnings: root.preview-warnings;
+                                preview-private-key-badge: root.preview-private-key-badge;
+                                preview-psk-badge: root.preview-psk-badge;
+
+                                pick-conf-portal => { root.pick-conf-portal(); }
+                                pick-conf-fallback => { root.pick-conf-fallback(); }
+                                install-previewed-profile(name, ow) => { root.install-previewed-profile(name, ow); }
+                                clear-preview => { root.clear-preview(); }
+                                set-global-profile(name) => { root.select-global-route(name); }
+                                request-remove-profile(name) => {
+                                    root.confirm-remove-name = name;
+                                    root.confirm-remove-visible = true;
+                                }
+                                reload-profiles => { root.reload-daemon-configs(); }
+                                import-name-edited(txt) => { root.import-name-edited(txt); }
+                            }
+
+                            if root.active-tab == 3 : SettingsView {
+                                daemon-online: root.daemon-online;
+                                config-matches-running: root.config-matches-running;
+                                config-error: root.config-error;
+                                autostart-error: root.autostart-error;
+                                admin-busy: root.admin-busy;
+                                config-dirty: root.config-dirty;
+                                direct-dns: root.direct-dns;
+                                single-instance-policy: root.single-instance-policy;
+                                emergency-nic-scope: root.emergency-nic-scope;
+                                terminal-input <=> root.terminal-input;
+                                multi-instance-apps: root.multi-instance-apps;
+                                lo-tcp-ports: root.lo-tcp-ports;
+                                lo-udp-ports: root.lo-udp-ports;
+                                config-status-text: root.config-status-text;
+                                config-status-ok: root.config-status-ok;
+                                autostart-dirty: root.autostart-dirty;
+                                autostart-entries: root.autostart-entries;
+                                discovered-autostart: root.discovered-autostart;
+                                route-options: root.app-route-options;
+                                autostart-status-text: root.autostart-status-text;
+                                autostart-status-ok: root.autostart-status-ok;
+                                theme-status-text: root.theme-status-text;
+                                theme-status-ok: root.theme-status-ok;
+                                theme-metrics-text: root.theme-metrics-text;
+
+                                add-direct-dns(ip) => { root.add-direct-dns(ip); }
+                                remove-direct-dns(ip) => { root.remove-direct-dns(ip); }
+                                set-single-instance-policy(p) => { root.set-single-instance-policy(p); }
+                                set-emergency-nic-scope(s) => { root.set-emergency-nic-scope(s); }
+                                terminal-edited(t) => { root.terminal-edited(t); }
+                                add-multi-instance-app(a) => { root.add-multi-instance-app(a); }
+                                remove-multi-instance-app(a) => { root.remove-multi-instance-app(a); }
+                                add-tcp-port(p) => { root.add-tcp-port(p); }
+                                remove-tcp-port(p) => { root.remove-tcp-port(p); }
+                                add-udp-port(p) => { root.add-udp-port(p); }
+                                remove-udp-port(p) => { root.remove-udp-port(p); }
+                                save-config => { root.save-config(); }
+                                discard-config => { root.discard-config(); }
+
+                                add-or-update-autostart(id, r) => { root.add-or-update-autostart(id, r); }
+                                remove-autostart(id) => { root.remove-autostart(id); }
+                                save-autostart => { root.save-autostart(); }
+                                discard-autostart => { root.discard-autostart(); }
+
+                                set-theme-mode(m) => { root.set-theme-mode(m); }
+                                set-theme-accent(a) => { root.set-theme-accent(a); }
+                                set-theme-density(d) => { root.set-theme-density(d); }
+                                set-theme-glass-accents(g) => { root.set-theme-glass-accents(g); }
+                                step-theme-corner-radius(delta) => { root.step-theme-corner-radius(delta); }
+                                step-theme-font-size(delta) => { root.step-theme-font-size(delta); }
+                                set-theme-window-opacity(op) => { root.set-theme-window-opacity(op); }
+                                import-theme => { root.import-theme(); }
+                                export-theme => { root.export-theme(); }
+                                reset-theme => { root.reset-theme(); }
+                            }
+
+                            if root.active-tab == 4 : ExternalView {
+                                daemon-online: root.daemon-online;
+                                separated-label: root.separated-label;
+                                warning-active: root.external-warning-active;
+                                warning-message: root.external-warning-message;
+                                warning-interfaces: root.external-warning-interfaces;
+                                external-vpns: root.external-vpns;
+                                runtimes: root.container-runtimes;
+                                containers: root.containers;
+                                bridges: root.bridges;
+                                default-routes: root.default-routes;
+                                veth-count: root.veth-count;
+                            }
+
+                            if root.active-tab == 5 : DiagnosticsView {
+                                daemon-online: root.daemon-online;
+                                daemon-pid-uptime: root.daemon-pid-uptime;
+                                systemd-cgroup-text: root.systemd-cgroup-text;
+                                master-summary: root.master-summary;
+                                emergency-scope: root.emergency-scope;
+                                firewall-active: root.firewall-ok;
+                                firewall-summary: root.firewall-summary;
+                                firewall-sets-summary: root.firewall-sets-summary;
+                                direct-cgroups-list: root.direct-cgroups-list;
+                                missing-direct-summary: root.missing-direct-summary;
+                                tamper-summary: root.tamper-summary;
+                                resolv-summary: root.resolv-summary;
+                                dns-probe-summary: root.dns-probe-summary;
+                                dns-gens-summary: root.dns-gens-summary;
+                                nm-conn-summary: root.nm-conn-summary;
+                                orphan-netns-summary: root.orphan-netns-summary;
+                                profile-errors-summary: root.profile-errors-summary;
+                                log-lines-limit <=> root.diag-log-lines-limit;
+                                log-filter <=> root.diag-log-filter;
+                                log-lines: root.diag-logs;
+
+                                refresh-diagnostics(n) => { root.refresh-diagnostics(n); }
+                                log-filter-changed(f) => { root.diag-log-filter-changed(f); }
+                            }
+
+                            if root.active-tab == 6 : ServicesView {
+                                daemon-online: root.daemon-online;
+                                ebpf-active: root.ebpf-active;
+                                ebpf-error: root.ebpf-error;
+                                system-critical-label: root.system-critical-label;
+                                effective-global: root.effective-global;
+                                external-observed-count: root.external-observed-count;
+                                services-error: root.services-error;
+                                admin-busy: root.admin-busy;
+                                services-status-text: root.services-status-text;
+                                services-status-ok: root.services-status-ok;
+                                search-query <=> root.services-search-query;
+                                filter-mode <=> root.services-filter-mode;
+                                services: root.service-entries;
+                                system-critical: root.system-critical-services;
+                                service-route-options: root.service-route-options;
+                                total-services-count: root.total-services-count;
+                                needs-restart-count: root.services-needs-restart-count;
+
+                                set-service-policy(unit, pol, restart) => { root.set-service-policy(unit, pol, restart); }
+                                remove-service-policy(unit, restart) => { root.remove-service-policy(unit, restart); }
+                                restart-service(unit) => { root.restart-service(unit); }
+                                search-changed(q) => { root.services-search-changed(q); }
+                                filter-changed(m) => { root.services-filter-changed(m); }
+                                open-external-tab => {
+                                    root.active-tab = 4;
+                                    root.tab-changed(4);
+                                }
+                            }
+
+                            // Trailing spacer keeps cards compact at natural height on short tabs
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                    }
+                }
+
+                // Contextual Floating Bottom Pill (only when Settings has unsaved config/autostart changes)
+                contextual-pill := Rectangle {
+                    visible: self.opacity > 0.01;
+                    opacity: root.contextual-pill-visible ? 1.0 : 0.0;
+                    width: min(560px, parent.width - 36px);
+                    height: 46px;
+                    x: (parent.width - self.width) / 2;
+                    y: root.contextual-pill-visible
+                        ? (parent.height - self.height - 14px)
+                        : (parent.height - self.height - 4px);
+                    border-radius: 23px;
+                    background: Theme.glass-pill-bg;
+                    backdrop-blur: Theme.backdrop-blur-px;
+                    border-width: 1px;
+                    border-color: Theme.glass-accents
+                        ? (Theme.is-dark ? #FFFFFF38 : #FFFFFFF0)
+                        : Theme.border-strong;
+                    drop-shadow-blur: 20px;
+                    drop-shadow-offset-y: 4px;
+                    drop-shadow-color: Theme.shadow-color;
+
+                    animate opacity, y { duration: 150ms; easing: cubic-bezier(0.33, 1.0, 0.68, 1.0); }
+
+                    if Theme.glass-accents : Rectangle {
+                        x: 20px;
+                        y: 1px;
+                        width: max(0px, parent.width - 40px);
+                        height: 1px;
+                        background: Theme.is-dark ? #FFFFFF38 : #FFFFFFFF;
+                    }
 
                     HorizontalLayout {
                         width: 100%;
                         height: 100%;
-                        padding-left: 20px;
-                        padding-right: 16px;
-                        spacing: 10px;
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.status-warn;
+                            }
+                        }
 
                         Text {
-                            horizontal-stretch: 0;
-                            text: root.active-tab == 0 ? "Overview & Master Control"
-                                : root.active-tab == 1 ? "Applications & Per-App Routes"
-                                : root.active-tab == 2 ? "WireGuard VPN Profiles"
-                                : root.active-tab == 3 ? "Structured Settings & Appearance"
-                                : root.active-tab == 4 ? "External / Separated Workloads"
-                                : root.active-tab == 5 ? "Diagnostics & Logs"
-                                : "Background Services";
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: (root.config-dirty && root.autostart-dirty)
+                                ? "Unsaved daemon & autostart changes"
+                                : (root.config-dirty ? "Unsaved daemon config" : "Unsaved autostart policy");
                             color: Theme.text-primary;
-                            font-size: Theme.base-font-size + 1.5px;
+                            font-size: Theme.base-font-size - 0.5px;
                             font-weight: 600;
                             vertical-alignment: center;
-                            min-width: 0px;
                             overflow: elide;
                         }
 
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            min-width: 16px;
-                            height: 52px;
-
-                            WindowMoveArea {
-                                width: 100%;
-                                height: 100%;
-                                enabled: !Theme.ssd-mode;
-                            }
-                        }
-
-                        HorizontalLayout {
-                            horizontal-stretch: 0;
-                            alignment: end;
-                            spacing: 10px;
-
-                            VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                MacButton {
-                                    label: "Refresh";
-                                    compact: true;
-                                    clicked => { root.refresh-all(); }
-                                }
-                            }
-
-                            if !Theme.ssd-mode : VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                width: 1px;
-                                Rectangle {
-                                    width: 1px;
-                                    height: 18px;
-                                    background: Theme.border-subtle;
-                                }
-                            }
-
-                            if !Theme.ssd-mode : VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                TopRightWindowControls {
-                                    window-maximized: root.window-maximized;
-                                    minimize-clicked => { root.minimize-window(); }
-                                    maximize-clicked => { root.toggle-maximize-window(); }
-                                    close-clicked => { root.close-window(); }
+                        if root.active-tab != 3 : VerticalLayout {
+                            alignment: center;
+                            MacButton {
+                                label: "Review";
+                                compact: true;
+                                pill: true;
+                                enabled: root.contextual-pill-visible;
+                                clicked => {
+                                    root.active-tab = 3;
+                                    root.tab-changed(3);
                                 }
                             }
                         }
-                    }
 
-                    Rectangle {
-                        y: parent.height - 1px;
-                        width: 100%;
-                        height: 1px;
-                        background: Theme.border-subtle;
-                    }
-                }
-
-                // Scrollable Body constrained strictly to visible-width (prevents right-edge clipping)
-                body-scroll := ScrollView {
-                    vertical-stretch: 1;
-                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-
-                    VerticalLayout {
-                        width: body-scroll.visible-width;
-                        padding-top: 18px;
-                        padding-bottom: 24px;
-                        padding-left: 20px;
-                        padding-right: 24px;
-                        spacing: 14px;
-
-                        if root.active-tab == 0 : OverviewView {
-                            master-state-raw: root.master-state-raw;
-                            master-state-label: root.master-state-label;
-                            master-reason: root.master-reason;
-                            master-busy: root.master-busy;
-                            pending-disabled-nics: root.pending-disabled-nics;
-                            master-feedback: root.master-feedback;
-                            master-feedback-ok: root.master-feedback-ok;
-                            daemon-online: root.daemon-online;
-                            daemon-status-text: root.daemon-status-text;
-                            firewall-ok: root.firewall-ok;
-                            firewall-text: root.firewall-text;
-                            direct-cgroups-ok: root.direct-cgroups-ok;
-                            direct-cgroups-text: root.direct-cgroups-text;
-                            global-enabled: root.global-enabled;
-                            global-route: root.global-route;
-                            effective-global: root.effective-global;
-                            follow-global: root.follow-global;
-                            always-open-picker: root.always-open-picker;
-                            route-options: root.global-route-options;
-                            overview-notice: root.overview-notice;
-                            overview-notice-ok: root.overview-notice-ok;
-                            external-warning-active: root.external-warning-active;
-                            external-warning-message: root.external-warning-message;
-                            tunnels: root.tunnels;
-                            active-apps: root.active-apps;
-
-                            toggle-master(en) => { root.toggle-master(en); }
-                            set-global-enabled(en) => { root.set-global-enabled(en); }
-                            select-global-route(r) => { root.select-global-route(r); }
-                            set-follow-global(en) => { root.set-follow-global(en); }
-                            set-always-open-picker(en) => { root.set-always-open-picker(en); }
-                            reload-daemon-configs => { root.reload-daemon-configs(); }
-                            open-external-tab => {
-                                root.active-tab = 4;
-                                root.tab-changed(4);
+                        VerticalLayout {
+                            alignment: center;
+                            MacButton {
+                                label: "Discard";
+                                compact: true;
+                                pill: true;
+                                enabled: root.contextual-pill-visible && !root.admin-busy;
+                                clicked => { root.discard-all-dirty(); }
                             }
                         }
 
-                        if root.active-tab == 1 : AppsView {
-                            daemon-online: root.daemon-online;
-                            follow-global: root.follow-global;
-                            always-open-picker: root.always-open-picker;
-                            effective-global: root.effective-global;
-                            resync-busy: root.resync-busy;
-                            apps-status-text: root.apps-status-text;
-                            apps-status-ok: root.apps-status-ok;
-                            search-query <=> root.apps-search-query;
-                            filter-mode <=> root.apps-filter-mode;
-                            apps: root.desktop-apps;
-                            route-options: root.app-route-options;
-                            total-apps-count: root.total-apps-count;
-
-                            set-follow-global(en) => { root.set-follow-global(en); }
-                            set-always-open-picker(en) => { root.set-always-open-picker(en); }
-                            set-app-default(id, r) => { root.set-app-default(id, r); }
-                            resync-wrappers => { root.resync-wrappers(); }
-                            search-changed(q) => { root.apps-search-changed(q); }
-                            filter-changed(m) => { root.apps-filter-changed(m); }
-                        }
-
-                        if root.active-tab == 2 : ProfilesView {
-                            daemon-online: root.daemon-online;
-                            pending-reload: root.pending-reload;
-                            profile-errors: root.profile-errors;
-                            profiles: root.profiles;
-                            admin-busy: root.admin-busy;
-                            profile-action-status: root.profile-action-status;
-                            profile-action-ok: root.profile-action-ok;
-                            preview-loaded: root.preview-loaded;
-                            preview-error: root.preview-error;
-                            preview-file-path: root.preview-file-path;
-                            import-name-input <=> root.import-name-input;
-                            import-overwrite <=> root.import-overwrite;
-                            import-name-collision: root.import-name-collision;
-                            preview-pubkey: root.preview-pubkey;
-                            preview-addresses: root.preview-addresses;
-                            preview-dns: root.preview-dns;
-                            preview-mtu: root.preview-mtu;
-                            preview-listen-port: root.preview-listen-port;
-                            preview-endpoints: root.preview-endpoints;
-                            preview-peers-summary: root.preview-peers-summary;
-                            preview-stripped: root.preview-stripped;
-                            preview-warnings: root.preview-warnings;
-                            preview-private-key-badge: root.preview-private-key-badge;
-                            preview-psk-badge: root.preview-psk-badge;
-
-                            pick-conf-portal => { root.pick-conf-portal(); }
-                            pick-conf-fallback => { root.pick-conf-fallback(); }
-                            install-previewed-profile(name, ow) => { root.install-previewed-profile(name, ow); }
-                            clear-preview => { root.clear-preview(); }
-                            set-global-profile(name) => { root.select-global-route(name); }
-                            request-remove-profile(name) => {
-                                root.confirm-remove-name = name;
-                                root.confirm-remove-visible = true;
-                            }
-                            reload-profiles => { root.reload-daemon-configs(); }
-                            import-name-edited(txt) => { root.import-name-edited(txt); }
-                        }
-
-                        if root.active-tab == 3 : SettingsView {
-                            daemon-online: root.daemon-online;
-                            config-matches-running: root.config-matches-running;
-                            config-error: root.config-error;
-                            autostart-error: root.autostart-error;
-                            admin-busy: root.admin-busy;
-                            config-dirty: root.config-dirty;
-                            direct-dns: root.direct-dns;
-                            single-instance-policy: root.single-instance-policy;
-                            emergency-nic-scope: root.emergency-nic-scope;
-                            terminal-input <=> root.terminal-input;
-                            multi-instance-apps: root.multi-instance-apps;
-                            lo-tcp-ports: root.lo-tcp-ports;
-                            lo-udp-ports: root.lo-udp-ports;
-                            config-status-text: root.config-status-text;
-                            config-status-ok: root.config-status-ok;
-                            autostart-dirty: root.autostart-dirty;
-                            autostart-entries: root.autostart-entries;
-                            discovered-autostart: root.discovered-autostart;
-                            route-options: root.app-route-options;
-                            autostart-status-text: root.autostart-status-text;
-                            autostart-status-ok: root.autostart-status-ok;
-                            theme-status-text: root.theme-status-text;
-                            theme-status-ok: root.theme-status-ok;
-                            theme-metrics-text: root.theme-metrics-text;
-
-                            add-direct-dns(ip) => { root.add-direct-dns(ip); }
-                            remove-direct-dns(ip) => { root.remove-direct-dns(ip); }
-                            set-single-instance-policy(p) => { root.set-single-instance-policy(p); }
-                            set-emergency-nic-scope(s) => { root.set-emergency-nic-scope(s); }
-                            terminal-edited(t) => { root.terminal-edited(t); }
-                            add-multi-instance-app(a) => { root.add-multi-instance-app(a); }
-                            remove-multi-instance-app(a) => { root.remove-multi-instance-app(a); }
-                            add-tcp-port(p) => { root.add-tcp-port(p); }
-                            remove-tcp-port(p) => { root.remove-tcp-port(p); }
-                            add-udp-port(p) => { root.add-udp-port(p); }
-                            remove-udp-port(p) => { root.remove-udp-port(p); }
-                            save-config => { root.save-config(); }
-                            discard-config => { root.discard-config(); }
-
-                            add-or-update-autostart(id, r) => { root.add-or-update-autostart(id, r); }
-                            remove-autostart(id) => { root.remove-autostart(id); }
-                            save-autostart => { root.save-autostart(); }
-                            discard-autostart => { root.discard-autostart(); }
-
-                            import-theme => { root.import-theme(); }
-                            export-theme => { root.export-theme(); }
-                        }
-
-                        if root.active-tab == 4 : ExternalView {
-                            daemon-online: root.daemon-online;
-                            separated-label: root.separated-label;
-                            warning-active: root.external-warning-active;
-                            warning-message: root.external-warning-message;
-                            warning-interfaces: root.external-warning-interfaces;
-                            external-vpns: root.external-vpns;
-                            runtimes: root.container-runtimes;
-                            containers: root.containers;
-                            bridges: root.bridges;
-                            default-routes: root.default-routes;
-                            veth-count: root.veth-count;
-                        }
-
-                        if root.active-tab == 5 : DiagnosticsView {
-                            daemon-online: root.daemon-online;
-                            daemon-pid-uptime: root.daemon-pid-uptime;
-                            systemd-cgroup-text: root.systemd-cgroup-text;
-                            master-summary: root.master-summary;
-                            emergency-scope: root.emergency-scope;
-                            firewall-active: root.firewall-ok;
-                            firewall-summary: root.firewall-summary;
-                            firewall-sets-summary: root.firewall-sets-summary;
-                            direct-cgroups-list: root.direct-cgroups-list;
-                            missing-direct-summary: root.missing-direct-summary;
-                            tamper-summary: root.tamper-summary;
-                            resolv-summary: root.resolv-summary;
-                            dns-probe-summary: root.dns-probe-summary;
-                            dns-gens-summary: root.dns-gens-summary;
-                            nm-conn-summary: root.nm-conn-summary;
-                            orphan-netns-summary: root.orphan-netns-summary;
-                            profile-errors-summary: root.profile-errors-summary;
-                            log-lines-limit <=> root.diag-log-lines-limit;
-                            log-filter <=> root.diag-log-filter;
-                            log-lines: root.diag-logs;
-
-                            refresh-diagnostics(n) => { root.refresh-diagnostics(n); }
-                            log-filter-changed(f) => { root.diag-log-filter-changed(f); }
-                        }
-
-                        if root.active-tab == 6 : ServicesView {
-                            daemon-online: root.daemon-online;
-                            ebpf-active: root.ebpf-active;
-                            ebpf-error: root.ebpf-error;
-                            system-critical-label: root.system-critical-label;
-                            effective-global: root.effective-global;
-                            external-observed-count: root.external-observed-count;
-                            services-error: root.services-error;
-                            admin-busy: root.admin-busy;
-                            services-status-text: root.services-status-text;
-                            services-status-ok: root.services-status-ok;
-                            search-query <=> root.services-search-query;
-                            filter-mode <=> root.services-filter-mode;
-                            services: root.service-entries;
-                            system-critical: root.system-critical-services;
-                            service-route-options: root.service-route-options;
-                            total-services-count: root.total-services-count;
-                            needs-restart-count: root.services-needs-restart-count;
-
-                            set-service-policy(unit, pol, restart) => { root.set-service-policy(unit, pol, restart); }
-                            remove-service-policy(unit, restart) => { root.remove-service-policy(unit, restart); }
-                            restart-service(unit) => { root.restart-service(unit); }
-                            search-changed(q) => { root.services-search-changed(q); }
-                            filter-changed(m) => { root.services-filter-changed(m); }
-                            open-external-tab => {
-                                root.active-tab = 4;
-                                root.tab-changed(4);
+                        VerticalLayout {
+                            alignment: center;
+                            MacButton {
+                                label: root.admin-busy ? "Saving…" : "Save (pkexec)";
+                                compact: true;
+                                pill: true;
+                                primary: true;
+                                enabled: root.contextual-pill-visible && !root.admin-busy;
+                                clicked => { root.save-all-dirty(); }
                             }
                         }
                     }
@@ -793,12 +1115,11 @@ export component AppWindow inherits Window {
 
             TouchArea { }
 
-            GlassCard {
+            ModalGlassCard {
                 width: min(440px, parent.width - 48px);
                 height: 185px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                use-blur: true;
 
                 VerticalLayout {
                     padding: 18px;
@@ -850,34 +1171,37 @@ export component AppWindow inherits Window {
 
             TouchArea { }
 
-            GlassCard {
+            ModalGlassCard {
                 width: min(640px, parent.width - 48px);
                 height: min(460px, parent.height - 48px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                use-blur: true;
 
                 VerticalLayout {
                     padding: 16px;
                     spacing: 10px;
 
-                    FlexboxLayout {
-                        flex-direction: row;
-                        flex-wrap: wrap;
-                        alignment: space-between;
+                    HorizontalLayout {
                         spacing: 8px;
 
                         Text {
+                            horizontal-stretch: 1;
                             text: root.fallback-title + " (Minimal-WM Fallback)";
                             color: Theme.text-primary;
                             font-size: Theme.base-font-size + 1px;
                             font-weight: 700;
+                            wrap: word-wrap;
+                            min-width: 0px;
                             vertical-alignment: center;
                         }
-                        MacButton {
-                            label: "Up (..)";
-                            compact: true;
-                            clicked => { root.fallback-up(); }
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            MacButton {
+                                label: "Up (..)";
+                                compact: true;
+                                clicked => { root.fallback-up(); }
+                            }
                         }
                     }
 
@@ -891,8 +1215,8 @@ export component AppWindow inherits Window {
 
                     Rectangle {
                         vertical-stretch: 1;
-                        border-radius: 8px;
-                        background: Theme.window-bg.with-alpha(0.75);
+                        border-radius: Theme.control-radius-px;
+                        background: Theme.input-bg;
                         border-width: 1px;
                         border-color: Theme.border-subtle;
                         clip: true;
@@ -908,7 +1232,7 @@ export component AppWindow inherits Window {
 
                                 for entry in root.fallback-entries : Rectangle {
                                     height: 28px;
-                                    border-radius: 6px;
+                                    border-radius: max(4px, Theme.control-radius-px - 2px);
                                     background: entry-ta.has-hover ? Theme.card-hover-bg : transparent;
 
                                     entry-ta := TouchArea {

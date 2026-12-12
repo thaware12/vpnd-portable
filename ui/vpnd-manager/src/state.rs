@@ -1,4 +1,4 @@
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +17,33 @@ use crate::{
     DiscoveredAutostartItem, ExternalVpnItem, LogLineItem, ProfileItem, RouteOptionItem,
     RuntimeStatusItem, ServiceEntryItem, SystemCriticalServiceItem, TunnelItem,
 };
+
+pub(crate) fn update_model_in_place<T: Clone + PartialEq + 'static>(
+    current: ModelRc<T>,
+    next: Vec<T>,
+    id_eq: impl Fn(&T, &T) -> bool,
+    setter: impl FnOnce(ModelRc<T>),
+) {
+    if let Some(vec_model) = current.as_any().downcast_ref::<VecModel<T>>()
+        && vec_model.row_count() == next.len()
+        && next
+            .iter()
+            .enumerate()
+            .all(|(idx, item)| vec_model.row_data(idx).is_some_and(|cur| id_eq(&cur, item)))
+    {
+        for (idx, item) in next.into_iter().enumerate() {
+            if vec_model.row_data(idx).as_ref() != Some(&item) {
+                vec_model.set_row_data(idx, item);
+            }
+        }
+        return;
+    }
+    setter(ModelRc::from(Rc::new(VecModel::from(next))));
+}
+
+pub(crate) fn route_opt_eq(a: &RouteOptionItem, b: &RouteOptionItem) -> bool {
+    a.key == b.key && a.label == b.label
+}
 
 #[derive(Debug, Default)]
 pub struct ControllerState {
@@ -270,7 +297,12 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             key: SharedString::from("offline"),
             label: SharedString::from("No Internet"),
         });
-        ui.set_global_route_options(ModelRc::from(Rc::new(VecModel::from(g_opts.clone()))));
+        update_model_in_place(
+            ui.get_global_route_options(),
+            g_opts.clone(),
+            route_opt_eq,
+            |m| ui.set_global_route_options(m),
+        );
 
         let mut app_opts = Vec::with_capacity(g_opts.len() + 1);
         app_opts.push(RouteOptionItem {
@@ -278,7 +310,21 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             label: SharedString::from("Global"),
         });
         app_opts.extend(g_opts);
-        ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(app_opts))));
+        let mut app_default_opts = Vec::with_capacity(app_opts.len() + 1);
+        app_default_opts.push(RouteOptionItem {
+            key: SharedString::from(""),
+            label: SharedString::from("Ask (Unset)"),
+        });
+        app_default_opts.extend(app_opts.iter().cloned());
+        update_model_in_place(ui.get_app_route_options(), app_opts, route_opt_eq, |m| {
+            ui.set_app_route_options(m)
+        });
+        update_model_in_place(
+            ui.get_app_default_route_options(),
+            app_default_opts,
+            route_opt_eq,
+            |m| ui.set_app_default_route_options(m),
+        );
 
         let mut svc_opts = vec![
             RouteOptionItem {
@@ -300,7 +346,12 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
                 label: SharedString::from(format!("{prof}.conf")),
             });
         }
-        ui.set_service_route_options(ModelRc::from(Rc::new(VecModel::from(svc_opts))));
+        update_model_in_place(
+            ui.get_service_route_options(),
+            svc_opts,
+            route_opt_eq,
+            |m| ui.set_service_route_options(m),
+        );
 
         let active_items: Vec<ActiveAppItem> = status
             .active_units
@@ -366,7 +417,24 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
                 label: SharedString::from("No Internet"),
             },
         ];
-        ui.set_app_route_options(ModelRc::from(Rc::new(VecModel::from(fallback_opts))));
+        let mut fallback_default_opts = Vec::with_capacity(fallback_opts.len() + 1);
+        fallback_default_opts.push(RouteOptionItem {
+            key: SharedString::from(""),
+            label: SharedString::from("Ask (Unset)"),
+        });
+        fallback_default_opts.extend(fallback_opts.iter().cloned());
+        update_model_in_place(
+            ui.get_app_route_options(),
+            fallback_opts,
+            route_opt_eq,
+            |m| ui.set_app_route_options(m),
+        );
+        update_model_in_place(
+            ui.get_app_default_route_options(),
+            fallback_default_opts,
+            route_opt_eq,
+            |m| ui.set_app_default_route_options(m),
+        );
 
         let fallback_svc_opts = vec![
             RouteOptionItem {
@@ -382,7 +450,12 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
                 label: SharedString::from("Follow Global"),
             },
         ];
-        ui.set_service_route_options(ModelRc::from(Rc::new(VecModel::from(fallback_svc_opts))));
+        update_model_in_place(
+            ui.get_service_route_options(),
+            fallback_svc_opts,
+            route_opt_eq,
+            |m| ui.set_service_route_options(m),
+        );
     }
 
     // Tunnels
@@ -636,8 +709,14 @@ pub fn build_desktop_app_items(st: &ControllerState) -> (Vec<DesktopAppItem>, us
 
 pub fn sync_apps_list_to_ui(ui: &AppWindow, st: &ControllerState) {
     let (items, total) = build_desktop_app_items(st);
+    ui.set_apps_filter_mode(st.apps_filter);
     ui.set_total_apps_count(total as i32);
-    ui.set_desktop_apps(ModelRc::from(Rc::new(VecModel::from(items))));
+    update_model_in_place(
+        ui.get_desktop_apps(),
+        items,
+        |a, b| a.app_id == b.app_id,
+        |m| ui.set_desktop_apps(m),
+    );
 }
 
 pub fn sync_config_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
@@ -698,7 +777,12 @@ pub fn sync_autostart_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
             route: SharedString::from(route.as_str()),
         })
         .collect();
-    ui.set_autostart_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+    update_model_in_place(
+        ui.get_autostart_entries(),
+        entries,
+        |a, b| a.app_id == b.app_id,
+        |m| ui.set_autostart_entries(m),
+    );
 
     let disc: Vec<DiscoveredAutostartItem> = st
         .discovered_autostart
@@ -1176,11 +1260,18 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
         ));
         let (svc_items, crit_items, total, needs_restart_count) =
             build_service_items(st, now_epoch);
+        ui.set_services_filter_mode(st.services_filter);
         ui.set_total_services_count(total as i32);
         ui.set_services_needs_restart_count(needs_restart_count as i32);
-        ui.set_service_entries(ModelRc::from(Rc::new(VecModel::from(svc_items))));
+        update_model_in_place(
+            ui.get_service_entries(),
+            svc_items,
+            |a, b| a.unit == b.unit,
+            |m| ui.set_service_entries(m),
+        );
         ui.set_system_critical_services(ModelRc::from(Rc::new(VecModel::from(crit_items))));
     } else {
+        ui.set_services_filter_mode(st.services_filter);
         ui.set_ebpf_active(false);
         ui.set_ebpf_error(SharedString::from(""));
         ui.set_system_critical_label(SharedString::from(SYSTEM_CRITICAL_LABEL));

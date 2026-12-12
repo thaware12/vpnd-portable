@@ -1,27 +1,46 @@
+import { RouteOptionItem } from "types.slint";
+
 export global Theme {
-    in-out property <color> window-bg: #181B22D6;
-    in-out property <color> sidebar-bg: #1F242EB8;
-    in-out property <color> card-bg: #262C38C2;
-    in-out property <color> card-hover-bg: #2E3645C8;
-    in-out property <color> border-subtle: #FFFFFF24;
-    in-out property <color> text-primary: #F5F7FA;
-    in-out property <color> text-secondary: #C0C7D6;
-    in-out property <color> text-muted: #8791A6;
+    in-out property <color> window-bg: #16171B;
+    in-out property <color> sidebar-bg: #1D1F25;
+    in-out property <color> card-bg: #22242B;
+    in-out property <color> card-elevated-bg: #282B34;
+    in-out property <color> card-hover-bg: #2E323D;
+    in-out property <color> input-bg: #191B20;
+    in-out property <color> glass-pill-bg: #262932DB;
+    in-out property <color> border-subtle: #FFFFFF17;
+    in-out property <color> border-strong: #FFFFFF2B;
+    in-out property <color> rim-highlight: #FFFFFF26;
+    in-out property <color> shadow-color: #00000052;
+    in-out property <color> text-primary: #F3F4F6;
+    in-out property <color> text-secondary: #B4BAC6;
+    in-out property <color> text-muted: #7F8694;
     in-out property <color> accent: #0A84FF;
     in-out property <color> accent-hover: #409CFF;
-    in-out property <color> status-ok: #30D158;
+    in-out property <color> accent-soft: #0A84FF38;
+    in-out property <color> on-accent: #FFFFFF;
+    in-out property <color> status-ok: #32D74B;
     in-out property <color> status-warn: #FFD60A;
     in-out property <color> status-err: #FF453A;
 
-    in-out property <length> backdrop-blur-px: 24px;
-    in-out property <length> window-radius-px: 14px;
-    in-out property <length> card-radius-px: 10px;
+    in-out property <length> backdrop-blur-px: 18px;
+    in-out property <length> window-radius-px: 16px;
+    in-out property <length> card-radius-px: 12px;
+    in-out property <length> control-radius-px: 8px;
     in-out property <length> border-width-px: 1px;
     in-out property <length> base-font-size: 13px;
     in-out property <bool> compact-density: false;
+    in-out property <bool> glass-accents: true;
+    in-out property <bool> is-dark: true;
+    in-out property <float> window-opacity: 1.0;
+    in-out property <float> corner-radius-val: 12.0;
 
-    in-out property <string> theme-name: "macOS Sequoia Dark";
+    in-out property <string> theme-name: "macOS Dark · Blue";
     in-out property <string> appearance-mode: "dark";
+    in-out property <string> accent-key: "blue";
+    in-out property <string> density-mode: "comfortable";
     in-out property <string> active-backend: "winit-skia (default)";
     in-out property <bool> ssd-mode: false;
+
+    pure callback route-index([RouteOptionItem], string) -> int;
 }

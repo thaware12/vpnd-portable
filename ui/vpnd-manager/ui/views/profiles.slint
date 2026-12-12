@@ -48,7 +48,7 @@ export component ProfilesView inherits VerticalLayout {
     callback reload-profiles();
     callback import-name-edited(string);
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.pending-reload : AlertBanner {
         severity: "warn";
@@ -73,7 +73,7 @@ export component ProfilesView inherits VerticalLayout {
     // Import & Safe Validation Card
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
             Text {
@@ -81,6 +81,7 @@ export component ProfilesView inherits VerticalLayout {
                 color: Theme.text-primary;
                 font-size: Theme.base-font-size + 0.5px;
                 font-weight: 600;
+                wrap: word-wrap;
             }
 
             Text {
@@ -132,35 +133,30 @@ export component ProfilesView inherits VerticalLayout {
     // Sanitized Preview & Install Confirmation Card
     if root.preview-loaded : GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
+
+            Text {
+                text: "Sanitized Profile Preview";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
 
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                alignment: space-between;
-                spacing: 8px;
+                alignment: start;
+                spacing: 6px;
 
-                Text {
-                    text: "Sanitized Profile Preview";
-                    color: Theme.text-primary;
-                    font-size: Theme.base-font-size + 0.5px;
-                    font-weight: 600;
+                StatusPill {
+                    text: root.preview-private-key-badge;
+                    dot-color: Theme.status-ok;
                 }
-
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    spacing: 6px;
-
-                    StatusPill {
-                        text: root.preview-private-key-badge;
-                        dot-color: Theme.status-ok;
-                    }
-                    StatusPill {
-                        text: root.preview-psk-badge;
-                        dot-color: Theme.accent;
-                    }
+                StatusPill {
+                    text: root.preview-psk-badge;
+                    dot-color: Theme.accent;
                 }
             }
 
@@ -184,8 +180,12 @@ export component ProfilesView inherits VerticalLayout {
 
                 if root.import-name-collision : HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked <=> root.import-overwrite;
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked <=> root.import-overwrite;
+                        }
                     }
                     Text {
                         text: "Overwrite existing '" + root.import-name-input + ".conf'";
@@ -195,12 +195,16 @@ export component ProfilesView inherits VerticalLayout {
                     }
                 }
 
-                MacButton {
-                    label: root.admin-busy ? "Installing…" : "Install Profile (pkexec)";
-                    primary: true;
-                    enabled: !root.admin-busy && root.import-name-input != "" && (!root.import-name-collision || root.import-overwrite);
-                    clicked => {
-                        root.install-previewed-profile(root.import-name-input, root.import-overwrite);
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    MacButton {
+                        label: root.admin-busy ? "Installing…" : "Install Profile (pkexec)";
+                        primary: true;
+                        enabled: !root.admin-busy && root.import-name-input != "" && (!root.import-name-collision || root.import-overwrite);
+                        clicked => {
+                            root.install-previewed-profile(root.import-name-input, root.import-overwrite);
+                        }
                     }
                 }
             }
@@ -251,26 +255,31 @@ export component ProfilesView inherits VerticalLayout {
     // Installed Profiles List
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "Installed Profiles (" + root.profiles.length + ")";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
-                MacButton {
-                    label: "Reload Profiles";
-                    compact: true;
-                    enabled: root.daemon-online && !root.admin-busy;
-                    clicked => { root.reload-profiles(); }
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    MacButton {
+                        label: "Reload Profiles";
+                        compact: true;
+                        enabled: root.daemon-online && !root.admin-busy;
+                        clicked => { root.reload-profiles(); }
+                    }
                 }
             }
 
@@ -284,46 +293,36 @@ export component ProfilesView inherits VerticalLayout {
             }
 
             for prof in root.profiles : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
-                border-color: prof.is-global-route ? Theme.accent.with-alpha(0.5) : Theme.border-subtle;
+                border-color: prof.is-global-route ? Theme.accent.with-alpha(0.55) : Theme.border-subtle;
 
                 VerticalLayout {
                     padding: 13px;
                     spacing: 8px;
 
-                    FlexboxLayout {
-                        flex-direction: row;
-                        flex-wrap: wrap;
-                        alignment: space-between;
+                    HorizontalLayout {
                         spacing: 8px;
 
                         Text {
+                            horizontal-stretch: 1;
                             text: prof.name + ".conf";
                             color: Theme.text-primary;
                             font-size: Theme.base-font-size + 0.5px;
                             font-weight: 700;
                             font-family: "monospace";
+                            wrap: word-wrap;
+                            min-width: 0px;
+                            overflow: elide;
+                            vertical-alignment: center;
                         }
 
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
                             spacing: 6px;
 
-                            if prof.is-global-route : StatusPill {
-                                text: "Global Route";
-                                dot-color: Theme.accent;
-                            }
-                            StatusPill {
-                                text: prof.has-private-key ? "PrivateKey: Hidden" : "PrivateKey: Missing";
-                                dot-color: prof.has-private-key ? Theme.status-ok : Theme.status-err;
-                            }
-                            StatusPill {
-                                text: prof.file-status;
-                                dot-color: prof.file-ok ? Theme.status-ok : Theme.status-warn;
-                            }
                             if !prof.is-global-route : MacButton {
                                 label: "Set Global";
                                 compact: true;
@@ -337,6 +336,26 @@ export component ProfilesView inherits VerticalLayout {
                                 enabled: !root.admin-busy;
                                 clicked => { root.request-remove-profile(prof.name); }
                             }
+                        }
+                    }
+
+                    FlexboxLayout {
+                        flex-direction: row;
+                        flex-wrap: wrap;
+                        alignment: start;
+                        spacing: 6px;
+
+                        if prof.is-global-route : StatusPill {
+                            text: "Global Route";
+                            dot-color: Theme.accent;
+                        }
+                        StatusPill {
+                            text: prof.has-private-key ? "PrivateKey: Hidden" : "PrivateKey: Missing";
+                            dot-color: prof.has-private-key ? Theme.status-ok : Theme.status-err;
+                        }
+                        StatusPill {
+                            text: prof.file-status;
+                            dot-color: prof.file-ok ? Theme.status-ok : Theme.status-warn;
                         }
                     }
 

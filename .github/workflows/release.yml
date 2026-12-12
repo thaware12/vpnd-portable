@@ -75,8 +75,9 @@ jobs:
           ver="${{ steps.meta.outputs.version }}"
           bundle="out/vpnd-portable-${ver}-linux-x86_64.tar.gz"
           stage="stage/vpnd-portable-${ver}"
-          mkdir -p "$stage"
+          mkdir -p "$stage/ui"
           cp -a bin etc lib tests install.sh uninstall.sh README.md LICENSE dist "$stage/"
+          cp -a ui/themes "$stage/ui/"
           tar -C stage -czf "$bundle" "vpnd-portable-${ver}"
           (cd out && sha256sum vpnd-manager-linux-x86_64 vpnd-tray-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt

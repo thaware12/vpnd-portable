@@ -10,7 +10,11 @@ import {
     GlassInput,
     MacButton,
     MacChip,
+    MacSwitch,
     SectionHeader,
+    SegmentedPair,
+    SlidingAccentBar,
+    SlidingGlassBar,
     StatusPill,
 } from "../components.slint";
 
@@ -47,7 +51,7 @@ export component SettingsView inherits VerticalLayout {
     in property <string> autostart-status-text: "";
     in property <bool> autostart-status-ok: true;
 
-    // Appearance (STRICTLY ONLY Import Theme Config and Export Theme Config)
+    // Appearance (Theme v2 structured controls + Import / Export / Reset, NO raw text editor)
     in property <string> theme-status-text: "";
     in property <bool> theme-status-ok: true;
     in property <string> theme-metrics-text: "";
@@ -71,10 +75,18 @@ export component SettingsView inherits VerticalLayout {
     callback save-autostart();
     callback discard-autostart();
 
+    callback set-theme-mode(string);
+    callback set-theme-accent(string);
+    callback set-theme-density(string);
+    callback set-theme-glass-accents(bool);
+    callback step-theme-corner-radius(int);
+    callback step-theme-font-size(int);
+    callback set-theme-window-opacity(float);
     callback import-theme();
     callback export-theme();
+    callback reset-theme();
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if !root.config-matches-running && root.daemon-online : AlertBanner {
         severity: "warn";
@@ -91,44 +103,43 @@ export component SettingsView inherits VerticalLayout {
     // 1. Direct DNS & Instance Policy
     GlassCard {
         VerticalLayout {
-            padding: 16px;
-            spacing: 12px;
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: Theme.compact-density ? 10px : 12px;
+
+            Text {
+                text: "Daemon Configuration (/etc/vpnd/config.json)";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
 
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                alignment: space-between;
+                alignment: start;
                 spacing: 8px;
 
-                Text {
-                    text: "Daemon Configuration (/etc/vpnd/config.json)";
-                    color: Theme.text-primary;
-                    font-size: Theme.base-font-size + 0.5px;
-                    font-weight: 600;
-                }
-
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    spacing: 8px;
-
-                    if root.config-dirty : StatusPill {
+                if root.config-dirty : VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
                         text: "Unsaved changes";
                         dot-color: Theme.status-warn;
                     }
-                    MacButton {
-                        label: "Discard";
-                        compact: true;
-                        enabled: root.config-dirty && !root.admin-busy;
-                        clicked => { root.discard-config(); }
-                    }
-                    MacButton {
-                        label: root.admin-busy ? "Saving…" : "Save Config (pkexec)";
-                        compact: true;
-                        primary: true;
-                        enabled: root.config-dirty && !root.admin-busy;
-                        clicked => { root.save-config(); }
-                    }
+                }
+                MacButton {
+                    label: "Discard";
+                    compact: true;
+                    enabled: root.config-dirty && !root.admin-busy;
+                    clicked => { root.discard-config(); }
+                }
+                MacButton {
+                    label: root.admin-busy ? "Saving…" : "Save Config (pkexec)";
+                    compact: true;
+                    primary: true;
+                    enabled: root.config-dirty && !root.admin-busy;
+                    clicked => { root.save-config(); }
                 }
             }
 
@@ -185,24 +196,14 @@ export component SettingsView inherits VerticalLayout {
 
             SectionHeader { text: "SINGLE-INSTANCE POLICY"; }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                spacing: 8px;
-                alignment: start;
-
-                MacButton {
-                    label: "Block Unmanaged Duplicates (Recommended)";
-                    compact: true;
-                    active-pill: root.single-instance-policy == "block";
-                    clicked => { root.set-single-instance-policy("block"); }
-                }
-                MacButton {
-                    label: "Allow Unmanaged Duplicates";
-                    compact: true;
-                    active-pill: root.single-instance-policy == "allow";
-                    clicked => { root.set-single-instance-policy("allow"); }
-                }
+            SegmentedPair {
+                width: min(440px, max(280px, parent.width));
+                left-label: "Block Unmanaged (Recommended)";
+                right-label: "Allow Unmanaged";
+                left-selected: root.single-instance-policy == "block";
+                compact: true;
+                left-clicked => { root.set-single-instance-policy("block"); }
+                right-clicked => { root.set-single-instance-policy("allow"); }
             }
 
             SectionHeader { text: "MULTI-INSTANCE APPLICATIONS (BYPASS SINGLE-INSTANCE CHECK)"; }
@@ -269,23 +270,14 @@ export component SettingsView inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 4px;
                     SectionHeader { text: "EMERGENCY LOCKDOWN NIC SCOPE"; }
-                    FlexboxLayout {
-                        flex-direction: row;
-                        flex-wrap: wrap;
-                        spacing: 6px;
-
-                        MacButton {
-                            label: "All Non-Loopback";
-                            compact: true;
-                            active-pill: root.emergency-nic-scope == "all_non_loopback";
-                            clicked => { root.set-emergency-nic-scope("all_non_loopback"); }
-                        }
-                        MacButton {
-                            label: "Physical Only";
-                            compact: true;
-                            active-pill: root.emergency-nic-scope == "physical_only";
-                            clicked => { root.set-emergency-nic-scope("physical_only"); }
-                        }
+                    SegmentedPair {
+                        width: 290px;
+                        left-label: "All Non-Loopback";
+                        right-label: "Physical Only";
+                        left-selected: root.emergency-nic-scope == "all_non_loopback";
+                        compact: true;
+                        left-clicked => { root.set-emergency-nic-scope("all_non_loopback"); }
+                        right-clicked => { root.set-emergency-nic-scope("physical_only"); }
                     }
                 }
             }
@@ -390,44 +382,43 @@ export component SettingsView inherits VerticalLayout {
     // 2. Autostart Policy (/etc/vpnd/autostart.json)
     GlassCard {
         VerticalLayout {
-            padding: 16px;
-            spacing: 10px;
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: Theme.compact-density ? 8px : 10px;
+
+            Text {
+                text: "Autostart Policy (/etc/vpnd/autostart.json)";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
 
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                alignment: space-between;
+                alignment: start;
                 spacing: 8px;
 
-                Text {
-                    text: "Autostart Policy (/etc/vpnd/autostart.json)";
-                    color: Theme.text-primary;
-                    font-size: Theme.base-font-size + 0.5px;
-                    font-weight: 600;
-                }
-
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    spacing: 8px;
-
-                    if root.autostart-dirty : StatusPill {
+                if root.autostart-dirty : VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
                         text: "Unsaved changes";
                         dot-color: Theme.status-warn;
                     }
-                    MacButton {
-                        label: "Discard";
-                        compact: true;
-                        enabled: root.autostart-dirty && !root.admin-busy;
-                        clicked => { root.discard-autostart(); }
-                    }
-                    MacButton {
-                        label: root.admin-busy ? "Saving…" : "Save Autostart (pkexec)";
-                        compact: true;
-                        primary: true;
-                        enabled: root.autostart-dirty && !root.admin-busy;
-                        clicked => { root.save-autostart(); }
-                    }
+                }
+                MacButton {
+                    label: "Discard";
+                    compact: true;
+                    enabled: root.autostart-dirty && !root.admin-busy;
+                    clicked => { root.discard-autostart(); }
+                }
+                MacButton {
+                    label: root.admin-busy ? "Saving…" : "Save Autostart (pkexec)";
+                    compact: true;
+                    primary: true;
+                    enabled: root.autostart-dirty && !root.admin-busy;
+                    clicked => { root.save-autostart(); }
                 }
             }
 
@@ -452,16 +443,14 @@ export component SettingsView inherits VerticalLayout {
             }
 
             for item in root.autostart-entries : Rectangle {
-                border-radius: 7px;
-                background: Theme.window-bg.with-alpha(0.5);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
-                FlexboxLayout {
+                VerticalLayout {
                     padding: 10px;
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    alignment: space-between;
                     spacing: 8px;
 
                     Text {
@@ -469,26 +458,32 @@ export component SettingsView inherits VerticalLayout {
                         color: Theme.text-primary;
                         font-size: Theme.base-font-size - 0.5px;
                         font-family: "monospace";
-                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
                     }
 
-                    FlexboxLayout {
-                        flex-direction: row;
-                        flex-wrap: wrap;
-                        spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
 
-                        for opt in root.route-options : MacButton {
-                            label: opt.label;
+                        SlidingGlassBar {
+                            horizontal-stretch: 1;
+                            options: root.route-options;
+                            selected-key: item.route;
                             compact: true;
-                            active-pill: item.route == opt.key;
-                            clicked => { root.add-or-update-autostart(item.app-id, opt.key); }
+                            prominent: true;
+                            selected(r) => { root.add-or-update-autostart(item.app-id, r); }
                         }
 
-                        MacButton {
-                            label: "Remove";
-                            compact: true;
-                            danger: true;
-                            clicked => { root.remove-autostart(item.app-id); }
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            MacButton {
+                                label: "Remove";
+                                compact: true;
+                                danger: true;
+                                clicked => { root.remove-autostart(item.app-id); }
+                            }
                         }
                     }
                 }
@@ -506,76 +501,300 @@ export component SettingsView inherits VerticalLayout {
                     for disc in root.discovered-autostart : MacButton {
                         label: disc.app-id;
                         compact: true;
+                        pill: true;
                         active-pill: root.new-autostart-app == disc.app-id;
                         clicked => { root.new-autostart-app = disc.app-id; }
                     }
                 }
             }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
+            VerticalLayout {
                 spacing: 8px;
-                alignment: start;
 
-                GlassInput {
-                    width: 220px;
-                    text <=> root.new-autostart-app;
-                    placeholder: "Autostart app_id…";
-                    monospace: true;
-                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
 
-                for opt in root.route-options : MacButton {
-                    label: opt.label;
-                    compact: true;
-                    active-pill: root.new-autostart-route == opt.key;
-                    clicked => { root.new-autostart-route = opt.key; }
-                }
-
-                MacButton {
-                    label: "Add / Update";
-                    compact: true;
-                    primary: true;
-                    enabled: root.new-autostart-app != "";
-                    clicked => {
-                        root.add-or-update-autostart(root.new-autostart-app, root.new-autostart-route);
-                        root.new-autostart-app = "";
+                    GlassInput {
+                        width: 240px;
+                        text <=> root.new-autostart-app;
+                        placeholder: "Autostart app_id…";
+                        monospace: true;
                     }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: "Add / Update";
+                            compact: true;
+                            primary: true;
+                            enabled: root.new-autostart-app != "";
+                            clicked => {
+                                root.add-or-update-autostart(root.new-autostart-app, root.new-autostart-route);
+                                root.new-autostart-app = "";
+                            }
+                        }
+                    }
+                }
+
+                SlidingGlassBar {
+                    options: root.route-options;
+                    selected-key: root.new-autostart-route;
+                    compact: true;
+                    prominent: true;
+                    selected(r) => { root.new-autostart-route = r; }
                 }
             }
         }
     }
 
-    // 3. Appearance (STRICTLY ONLY Import Theme Config & Export Theme Config)
+    // 3. Appearance (Structured Theme v2 Controls + Import / Export / Reset; NO raw text editor)
     GlassCard {
         VerticalLayout {
-            padding: 16px;
-            spacing: 10px;
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: Theme.compact-density ? 10px : 12px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
-                    text: "Appearance";
+                    horizontal-stretch: 1;
+                    text: "Appearance & Theme v2";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                StatusPill {
-                    text: Theme.theme-name + " (" + Theme.appearance-mode + ")";
-                    dot-color: root.theme-status-ok ? Theme.status-ok : Theme.status-warn;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: Theme.theme-name;
+                        dot-color: root.theme-status-ok ? Theme.accent : Theme.status-warn;
+                    }
                 }
             }
 
             Text {
-                text: "Validated theme.toml schema (clamped colors/opacity/blur/radii, zero executable code). Strictly separated from WireGuard .conf and vpnd config.json.";
+                text: "Lightweight declarative theme.toml v2 (opaque by default across all compositors; strictly separated from WireGuard .conf and vpnd config.json).";
                 color: Theme.text-secondary;
-                font-size: Theme.base-font-size - 0.5px;
+                font-size: Theme.base-font-size - 1px;
                 wrap: word-wrap;
+            }
+
+            // Mode & Density
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 16px;
+                alignment: start;
+
+                VerticalLayout {
+                    spacing: 5px;
+                    SectionHeader { text: "APPEARANCE MODE"; }
+                    SegmentedPair {
+                        width: 210px;
+                        left-label: "Light";
+                        right-label: "Dark";
+                        left-selected: !Theme.is-dark;
+                        compact: true;
+                        left-clicked => { root.set-theme-mode("light"); }
+                        right-clicked => { root.set-theme-mode("dark"); }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    SectionHeader { text: "LAYOUT DENSITY"; }
+                    SegmentedPair {
+                        width: 230px;
+                        left-label: "Comfortable";
+                        right-label: "Compact";
+                        left-selected: !Theme.compact-density;
+                        compact: true;
+                        left-clicked => { root.set-theme-density("comfortable"); }
+                        right-clicked => { root.set-theme-density("compact"); }
+                    }
+                }
+            }
+
+            // Accent Presets
+            VerticalLayout {
+                spacing: 6px;
+                SectionHeader { text: "ACCENT COLOR"; }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    SlidingAccentBar {
+                        selected-accent: Theme.accent-key;
+                        selected(a) => { root.set-theme-accent(a); }
+                    }
+
+                    if Theme.accent-key == "custom" : VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        StatusPill {
+                            text: "Custom Hex Active";
+                            dot-color: Theme.accent;
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Selective Liquid Glass + Radius / Font Size / Window Opacity
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 18px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: Theme.glass-accents;
+                            toggled(en) => { root.set-theme-glass-accents(en); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "Selective Liquid Glass Accents";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size - 0.5px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Specular 1px rims & frosted floating pills";
+                            color: Theme.text-muted;
+                            font-size: Theme.base-font-size - 2px;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    SectionHeader { text: "CORNER RADIUS (8–20 PX)"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        MacButton {
+                            label: "−";
+                            compact: true;
+                            square: true;
+                            pill: true;
+                            enabled: Theme.corner-radius-val > 8.1;
+                            clicked => { root.step-theme-corner-radius(-2); }
+                        }
+                        Rectangle {
+                            width: 54px;
+                            height: Theme.compact-density ? 24px : 27px;
+                            vertical-stretch: 0;
+                            border-radius: self.height / 2;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle;
+                            Text {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+                                text: Math.round(Theme.corner-radius-val) + "px";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size - 1.5px;
+                                font-family: "monospace";
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        MacButton {
+                            label: "+";
+                            compact: true;
+                            square: true;
+                            pill: true;
+                            enabled: Theme.corner-radius-val < 19.9;
+                            clicked => { root.step-theme-corner-radius(2); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    SectionHeader { text: "FONT SIZE (11–15 PX)"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        MacButton {
+                            label: "−";
+                            compact: true;
+                            square: true;
+                            pill: true;
+                            enabled: Theme.base-font-size > 11.1px;
+                            clicked => { root.step-theme-font-size(-1); }
+                        }
+                        Rectangle {
+                            width: 54px;
+                            height: Theme.compact-density ? 24px : 27px;
+                            vertical-stretch: 0;
+                            border-radius: self.height / 2;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle;
+                            Text {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+                                text: Math.round(Theme.base-font-size / 1px) + "px";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size - 1.5px;
+                                font-family: "monospace";
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        MacButton {
+                            label: "+";
+                            compact: true;
+                            square: true;
+                            pill: true;
+                            enabled: Theme.base-font-size < 14.9px;
+                            clicked => { root.step-theme-font-size(1); }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                SectionHeader { text: "WINDOW OPACITY (OPT-IN)"; }
+                SlidingGlassBar {
+                    options: [
+                        { key: "opaque", label: "Opaque" },
+                        { key: "92", label: "92%" },
+                        { key: "84", label: "84%" },
+                    ];
+                    selected-index: Theme.window-opacity > 0.98 ? 0 : (Theme.window-opacity >= 0.88 ? 1 : 2);
+                    compact: true;
+                    selected-idx(i) => {
+                        if (i == 0) {
+                            root.set-theme-window-opacity(1.0);
+                        } else if (i == 1) {
+                            root.set-theme-window-opacity(0.92);
+                        } else {
+                            root.set-theme-window-opacity(0.84);
+                        }
+                    }
+                }
             }
 
             if root.theme-metrics-text != "" : Text {
@@ -589,7 +808,7 @@ export component SettingsView inherits VerticalLayout {
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                spacing: 10px;
+                spacing: 8px;
                 alignment: start;
 
                 MacButton {
@@ -600,6 +819,10 @@ export component SettingsView inherits VerticalLayout {
                 MacButton {
                     label: "Export Theme Config";
                     clicked => { root.export-theme(); }
+                }
+                MacButton {
+                    label: "Reset Default";
+                    clicked => { root.reset-theme(); }
                 }
             }
 

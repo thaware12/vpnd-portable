@@ -24,7 +24,7 @@ export component ExternalView inherits VerticalLayout {
     in property <[string]> default-routes: [];
     in property <int> veth-count: 0;
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.warning-active : AlertBanner {
         severity: "warn";
@@ -41,24 +41,29 @@ export component ExternalView inherits VerticalLayout {
     // External VPNs & Mesh Tools
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "External VPNs & Mesh Tools";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
-                StatusPill {
-                    text: root.separated-label;
-                    dot-color: Theme.accent;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.separated-label;
+                        dot-color: Theme.accent;
+                    }
                 }
             }
 
@@ -72,8 +77,9 @@ export component ExternalView inherits VerticalLayout {
             }
 
             for vpn in root.external-vpns : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
@@ -81,32 +87,29 @@ export component ExternalView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
 
+                    Text {
+                        text: vpn.name + "  (" + vpn.tool + ")";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
+                        alignment: start;
+                        spacing: 6px;
 
-                        Text {
-                            text: vpn.name + "  (" + vpn.tool + ")";
-                            color: Theme.text-primary;
-                            font-size: Theme.base-font-size;
-                            font-weight: 600;
+                        StatusPill {
+                            text: vpn.state;
+                            dot-color: vpn.state == "active" ? Theme.status-warn : Theme.text-muted;
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-
-                            StatusPill {
-                                text: vpn.state;
-                                dot-color: vpn.state == "active" ? Theme.status-warn : Theme.text-muted;
-                            }
-                            StatusPill {
-                                text: vpn.label;
-                                dot-color: Theme.accent;
-                            }
+                        StatusPill {
+                            text: vpn.label;
+                            dot-color: Theme.accent;
                         }
                     }
 
@@ -128,24 +131,29 @@ export component ExternalView inherits VerticalLayout {
     // Containers (Docker / Podman / Gluetun)
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "Detected Containers & Runtimes";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
-                StatusPill {
-                    text: root.separated-label;
-                    dot-color: Theme.accent;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.separated-label;
+                        dot-color: Theme.accent;
+                    }
                 }
             }
 
@@ -171,8 +179,9 @@ export component ExternalView inherits VerticalLayout {
             }
 
             for c in root.containers : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
@@ -180,37 +189,34 @@ export component ExternalView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
 
+                    Text {
+                        text: c.name + "  [" + c.runtime + ":" + c.id + "]";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 600;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
+                        alignment: start;
+                        spacing: 6px;
 
-                        Text {
-                            text: c.name + "  [" + c.runtime + ":" + c.id + "]";
-                            color: Theme.text-primary;
-                            font-size: Theme.base-font-size;
-                            font-weight: 600;
-                            font-family: "monospace";
+                        if c.is-gluetun : StatusPill {
+                            text: "Gluetun (External)";
+                            dot-color: Theme.status-warn;
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-
-                            if c.is-gluetun : StatusPill {
-                                text: "Gluetun (External)";
-                                dot-color: Theme.status-warn;
-                            }
-                            StatusPill {
-                                text: c.state;
-                                dot-color: c.state == "running" ? Theme.status-ok : Theme.text-muted;
-                            }
-                            StatusPill {
-                                text: c.label;
-                                dot-color: Theme.accent;
-                            }
+                        StatusPill {
+                            text: c.state;
+                            dot-color: c.state == "running" ? Theme.status-ok : Theme.text-muted;
+                        }
+                        StatusPill {
+                            text: c.label;
+                            dot-color: Theme.accent;
                         }
                     }
 
@@ -237,8 +243,8 @@ export component ExternalView inherits VerticalLayout {
     // Host Bridges & Default Routes
     GlassCard {
         VerticalLayout {
-            padding: 16px;
-            spacing: 8px;
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: Theme.compact-density ? 6px : 8px;
 
             Text {
                 text: "Host Default Routes & Container Bridges";
@@ -254,7 +260,7 @@ export component ExternalView inherits VerticalLayout {
             }
             KeyValueRow {
                 label: "Container Bridges";
-                value: root.bridges.length == 0 ? "None" : "";
+                value: root.bridges.length == 0 ? "None" : (root.bridges.length + " detected");
             }
             for b in root.bridges : Text {
                 text: "  • " + b;
@@ -262,11 +268,12 @@ export component ExternalView inherits VerticalLayout {
                 font-size: Theme.base-font-size - 1px;
                 font-family: "monospace";
                 wrap: word-wrap;
+                overflow: elide;
             }
 
             KeyValueRow {
                 label: "Main Default Routes";
-                value: root.default-routes.length == 0 ? "None" : "";
+                value: root.default-routes.length == 0 ? "None" : (root.default-routes.length + " active");
             }
             for r in root.default-routes : Text {
                 text: "  • " + r;
@@ -274,6 +281,7 @@ export component ExternalView inherits VerticalLayout {
                 font-size: Theme.base-font-size - 1px;
                 font-family: "monospace";
                 wrap: word-wrap;
+                overflow: elide;
             }
         }
     }

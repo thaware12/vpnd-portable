@@ -148,6 +148,26 @@ done
 # Clean legacy Python tray / prototype binary when upgrading to Rust vpnd-tray
 rm -f /usr/local/bin/vpn-tray /usr/local/bin/vpnd-tray-proto
 
+resolve_cargo_bin() {
+  if command -v cargo >/dev/null 2>&1; then
+    command -v cargo
+    return 0
+  fi
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    local sudo_home
+    sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    if [ -n "$sudo_home" ] && [ -x "$sudo_home/.cargo/bin/cargo" ]; then
+      echo "$sudo_home/.cargo/bin/cargo"
+      return 0
+    fi
+  fi
+  if [ -x /root/.cargo/bin/cargo ]; then
+    echo "/root/.cargo/bin/cargo"
+    return 0
+  fi
+  return 1
+}
+
 install_rust_bin() {
   local pkg="$1"
   local dest="$2"
@@ -167,18 +187,28 @@ install_rust_bin() {
   elif [ "$BUILD_MANAGER" -eq 0 ] && [ -f "$SCRIPT_DIR/ui/target/release/$pkg" ]; then
     resolved_bin="$SCRIPT_DIR/ui/target/release/$pkg"
   elif [ -f "$SCRIPT_DIR/ui/Cargo.toml" ]; then
-    if [ "$BUILD_MANAGER" -eq 1 ] && ! command -v cargo >/dev/null 2>&1; then
-      pacman -S --needed --noconfirm rust
+    local cargo_bin=""
+    cargo_bin="$(resolve_cargo_bin || true)"
+    if [ "$BUILD_MANAGER" -eq 1 ]; then
+      local missing_pkgs=()
+      [ -n "$cargo_bin" ] || missing_pkgs+=(rust)
+      command -v pkg-config >/dev/null 2>&1 || missing_pkgs+=(pkgconf)
+      if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+        pacman -S --needed --noconfirm "${missing_pkgs[@]}"
+        cargo_bin="$(resolve_cargo_bin || true)"
+      fi
     fi
-    if command -v cargo >/dev/null 2>&1; then
+    if [ -n "$cargo_bin" ]; then
+      local cargo_dir
+      cargo_dir="$(dirname "$cargo_bin")"
       echo "Building stripped release binary for $pkg..."
       local build_ok=0
       if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        if sudo -u "$SUDO_USER" cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
+        if sudo -u "$SUDO_USER" env "PATH=$cargo_dir:$PATH" "$cargo_bin" build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
           build_ok=1
         fi
       else
-        if cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
+        if env "PATH=$cargo_dir:$PATH" "$cargo_bin" build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
           build_ok=1
         fi
       fi
@@ -515,14 +545,18 @@ install -Dm644 "$SCRIPT_DIR/etc/pacman.d/hooks/95-vpnd-desktop-sync.hook" /etc/p
 echo "[5/5] Enabling services and verifying default-deny firewall via vpn-master on..."
 systemctl daemon-reload
 systemctl enable nftables.service vpnd.service
-systemctl --global enable vpn-tray.service
-if [ ! -L /etc/systemd/user/default.target.wants/vpn-tray.service ]; then
-  echo "Error: Global tray symlink /etc/systemd/user/default.target.wants/vpn-tray.service was not created." >&2
-  exit 1
+if [ -x /usr/local/bin/vpnd-tray ]; then
+  systemctl --global enable vpn-tray.service
+  if [ ! -L /etc/systemd/user/default.target.wants/vpn-tray.service ]; then
+    echo "Error: Global tray symlink /etc/systemd/user/default.target.wants/vpn-tray.service was not created." >&2
+    exit 1
+  fi
+else
+  echo "NOTE: /usr/local/bin/vpnd-tray not installed; skipping global vpn-tray.service enable."
 fi
 /usr/local/bin/vpn-master on --wait
 
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+if [ -x /usr/local/bin/vpnd-tray ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   SUDO_UID="$(id -u "$SUDO_USER")"
   if [ -S "/run/user/${SUDO_UID}/bus" ]; then
     sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/${SUDO_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${SUDO_UID}/bus" \

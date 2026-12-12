@@ -11,6 +11,7 @@ import {
     MacButton,
     MacSwitch,
     SectionHeader,
+    SlidingGlassBar,
     StatusPill,
 } from "../components.slint";
 
@@ -53,7 +54,7 @@ export component OverviewView inherits VerticalLayout {
     callback reload-daemon-configs();
     callback open-external-tab();
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.external-warning-active : AlertBanner {
         severity: "warn";
@@ -90,57 +91,61 @@ export component OverviewView inherits VerticalLayout {
     // Master & Daemon Status Card
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "VPN System (Master)";
-                        color: Theme.text-primary;
-                        font-size: Theme.base-font-size + 1px;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: root.daemon-status-text;
-                        color: Theme.text-secondary;
-                        font-size: Theme.base-font-size - 0.5px;
-                        wrap: word-wrap;
-                    }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "VPN System (Master)";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 1px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
+                HorizontalLayout {
+                    horizontal-stretch: 0;
                     spacing: 8px;
-                    alignment: start;
 
-                    StatusPill {
-                        text: "Master: " + root.master-state-label;
-                        dot-color: root.master-state-raw == "on"
-                            ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
-                            : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        StatusPill {
+                            text: "Master: " + root.master-state-label;
+                            dot-color: root.master-state-raw == "on"
+                                ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                                : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                        }
                     }
 
-                    MacButton {
-                        label: root.master-busy
-                            ? "Switching…"
-                            : (root.master-state-raw == "on" ? "Turn Master OFF" : "Turn Master ON");
-                        primary: root.master-state-raw != "on";
-                        danger: root.master-state-raw == "on";
-                        enabled: !root.master-busy;
-                        clicked => {
-                            root.toggle-master(root.master-state-raw != "on");
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: root.master-busy
+                                ? "Switching…"
+                                : (root.master-state-raw == "on" ? "Turn Master OFF" : "Turn Master ON");
+                            primary: root.master-state-raw != "on";
+                            danger: root.master-state-raw == "on";
+                            enabled: !root.master-busy;
+                            clicked => {
+                                root.toggle-master(root.master-state-raw != "on");
+                            }
                         }
                     }
                 }
+            }
+
+            Text {
+                text: root.daemon-status-text;
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
             }
 
             if root.master-feedback != "" : Text {
@@ -176,38 +181,26 @@ export component OverviewView inherits VerticalLayout {
     // Global Route Switcher Card
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 12px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 10px;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "Global Routing Policy";
-                        color: Theme.text-primary;
-                        font-size: Theme.base-font-size + 0.5px;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: root.global-enabled
-                            ? "Global VPN enabled — apps following Global use the selected route below."
-                            : "Global VPN disabled — apps following Global fall back to Direct Internet.";
-                        color: Theme.text-secondary;
-                        font-size: Theme.base-font-size - 1px;
-                        wrap: word-wrap;
-                    }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Global Routing Policy";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
+                HorizontalLayout {
+                    horizontal-stretch: 0;
                     spacing: 10px;
-                    alignment: start;
 
                     Text {
                         text: root.global-enabled ? "Global VPN ON" : "Global VPN OFF";
@@ -216,36 +209,47 @@ export component OverviewView inherits VerticalLayout {
                         font-weight: 600;
                         vertical-alignment: center;
                     }
-                    MacSwitch {
-                        checked: root.global-enabled;
-                        enabled: root.daemon-online;
-                        toggled(val) => { root.set-global-enabled(val); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.global-enabled;
+                            enabled: root.daemon-online;
+                            toggled(val) => { root.set-global-enabled(val); }
+                        }
                     }
-                    MacButton {
-                        label: "Reload Configs";
-                        compact: true;
-                        enabled: root.daemon-online;
-                        clicked => { root.reload-daemon-configs(); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: "Reload Configs";
+                            compact: true;
+                            enabled: root.daemon-online;
+                            clicked => { root.reload-daemon-configs(); }
+                        }
                     }
                 }
+            }
+
+            Text {
+                text: root.global-enabled
+                    ? "Global VPN enabled — apps following Global use the selected route below."
+                    : "Global VPN disabled — apps following Global fall back to Direct Internet.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
             }
 
             SectionHeader {
                 text: "SELECT GLOBAL ROUTE";
             }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                spacing: 8px;
-                alignment: start;
-
-                for opt in root.route-options : MacButton {
-                    label: opt.label;
-                    active-pill: root.global-route == opt.key;
-                    enabled: root.daemon-online;
-                    clicked => { root.select-global-route(opt.key); }
-                }
+            SlidingGlassBar {
+                options: root.route-options;
+                selected-key: root.global-route;
+                prominent: true;
+                enabled: root.daemon-online;
+                selected(r) => { root.select-global-route(r); }
             }
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -258,10 +262,14 @@ export component OverviewView inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked: root.follow-global;
-                        enabled: root.daemon-online;
-                        toggled(val) => { root.set-follow-global(val); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.follow-global;
+                            enabled: root.daemon-online;
+                            toggled(val) => { root.set-follow-global(val); }
+                        }
                     }
                     Text {
                         text: "Follow Global VPN (desktop apps)";
@@ -273,10 +281,14 @@ export component OverviewView inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked: root.always-open-picker;
-                        enabled: root.daemon-online && !root.follow-global;
-                        toggled(val) => { root.set-always-open-picker(val); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.always-open-picker;
+                            enabled: root.daemon-online && !root.follow-global;
+                            toggled(val) => { root.set-always-open-picker(val); }
+                        }
                     }
                     Text {
                         text: root.follow-global
@@ -301,24 +313,29 @@ export component OverviewView inherits VerticalLayout {
     // Active Tunnels
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "Active WireGuard Tunnels";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
-                StatusPill {
-                    text: root.tunnels.length + " namespace(s)";
-                    dot-color: root.tunnels.length > 0 ? Theme.status-ok : Theme.text-muted;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.tunnels.length + " namespace(s)";
+                        dot-color: root.tunnels.length > 0 ? Theme.status-ok : Theme.text-muted;
+                    }
                 }
             }
 
@@ -332,8 +349,9 @@ export component OverviewView inherits VerticalLayout {
             }
 
             for tun in root.tunnels : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
@@ -341,33 +359,29 @@ export component OverviewView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
 
+                    Text {
+                        text: tun.name + ".conf  (" + tun.namespace + ")";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 600;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
-
-                        Text {
-                            text: tun.name + ".conf  (" + tun.namespace + ")";
-                            color: Theme.text-primary;
-                            font-size: Theme.base-font-size;
-                            font-weight: 600;
-                            font-family: "monospace";
-                            wrap: word-wrap;
+                        alignment: start;
+                        spacing: 6px;
+                        StatusPill {
+                            text: "Handshake: " + tun.handshake;
+                            dot-color: tun.handshake == "no handshake" ? Theme.status-warn : Theme.status-ok;
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-                            StatusPill {
-                                text: "Handshake: " + tun.handshake;
-                                dot-color: tun.handshake == "no handshake" ? Theme.status-warn : Theme.status-ok;
-                            }
-                            StatusPill {
-                                text: "↓" + tun.rx + "  ↑" + tun.tx;
-                                dot-color: Theme.accent;
-                            }
+                        StatusPill {
+                            text: "↓" + tun.rx + "  ↑" + tun.tx;
+                            dot-color: Theme.accent;
                         }
                     }
 
@@ -389,24 +403,29 @@ export component OverviewView inherits VerticalLayout {
     // Active Routed Apps Summary
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "Active Routed Application Units";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
-                StatusPill {
-                    text: root.active-apps.length + " running";
-                    dot-color: root.active-apps.length > 0 ? Theme.accent : Theme.text-muted;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.active-apps.length + " running";
+                        dot-color: root.active-apps.length > 0 ? Theme.accent : Theme.text-muted;
+                    }
                 }
             }
 
@@ -424,31 +443,37 @@ export component OverviewView inherits VerticalLayout {
             }
 
             for app in root.active-apps : Rectangle {
-                border-radius: 7px;
-                background: Theme.window-bg.with-alpha(0.5);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
-                FlexboxLayout {
+                HorizontalLayout {
                     padding: 10px;
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    alignment: space-between;
                     spacing: 8px;
 
                     Text {
+                        horizontal-stretch: 1;
                         text: app.app-id + "  (" + app.unit + ")";
                         color: Theme.text-primary;
                         font-size: Theme.base-font-size - 0.5px;
                         font-family: "monospace";
                         wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
+                        vertical-alignment: center;
                     }
 
-                    StatusPill {
-                        text: app.route + (app.namespace != "" ? " · " + app.namespace : "");
-                        dot-color: app.route == "offline"
-                            ? Theme.status-err
-                            : (app.route == "direct" ? Theme.status-warn : Theme.status-ok);
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        StatusPill {
+                            text: app.route + (app.namespace != "" ? " · " + app.namespace : "");
+                            dot-color: app.route == "offline"
+                                ? Theme.status-err
+                                : (app.route == "direct" ? Theme.status-warn : Theme.status-ok);
+                        }
                     }
                 }
             }

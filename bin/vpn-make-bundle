@@ -56,7 +56,7 @@ while IFS= read -r p; do
   sudo sed -E 's/^([[:space:]]*(Private|Preshared)Key[[:space:]]*=[[:space:]]*).*/\1[REDACTED]/I' "$p" >> "$OUT"
 done < <(sudo find /etc/vpnd/profiles -maxdepth 1 -type f -name '*.conf' | sort)
 
-printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====================\n" >> "$OUT"
+printf "\n==================== FRESH POST-BOOT SNAPSHOT & 25-point SELFTEST ====================\n" >> "$OUT"
 {
   echo "--- boot & uptime ---"
   cat /proc/sys/kernel/random/boot_id
@@ -71,8 +71,6 @@ printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====
   /usr/local/bin/vpnd-manager --version 2>&1 || true
   echo "--- post-boot startup journal (nftables & vpnd) ---"
   journalctl -b 0 -u nftables.service -u vpnd.service --no-pager -n 50
-  echo "--- shojiwm vpn-run keybinds ---"
-  grep -n -A 1 -E 'terminal|browser|dolphin|vpn-run' "$HOME/.config/shojiwm/src/index.tsx" 2>/dev/null || true
   echo "--- ip netns list ---"
   sudo ip netns list
   echo "--- nft list table inet app_gate ---"
@@ -90,7 +88,7 @@ printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====
   vpn-ctl services 2>&1 || true
   echo "--- service drop-ins (90-vpnd-route.conf) ---"
   find /etc/systemd/system -maxdepth 2 -type f -name '90-vpnd-route.conf' -print -exec cat {} \; 2>/dev/null || true
-  echo "--- vpn-selftest (20-point non-root, fresh post-boot) ---"
+  echo "--- vpn-selftest (25-point non-root, fresh post-boot) ---"
   cat "$SELFTEST_LOG"
 } >> "$OUT"
 

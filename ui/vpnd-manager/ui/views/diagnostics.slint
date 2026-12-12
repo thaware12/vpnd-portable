@@ -7,6 +7,7 @@ import {
     GlassInput,
     KeyValueRow,
     MacButton,
+    SlidingGlassBar,
     StatusPill,
 } from "../components.slint";
 
@@ -38,7 +39,7 @@ export component DiagnosticsView inherits VerticalLayout {
     callback refresh-diagnostics(int);
     callback log-filter-changed(string);
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.tamper-summary != "" : AlertBanner {
         severity: "warn";
@@ -55,35 +56,30 @@ export component DiagnosticsView inherits VerticalLayout {
     // Daemon & Firewall Health
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 8px;
+
+            Text {
+                text: "Daemon & Firewall Health";
+                color: Theme.text-primary;
+                font-size: Theme.base-font-size + 0.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
 
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                alignment: space-between;
-                spacing: 8px;
+                alignment: start;
+                spacing: 6px;
 
-                Text {
-                    text: "Daemon & Firewall Health";
-                    color: Theme.text-primary;
-                    font-size: Theme.base-font-size + 0.5px;
-                    font-weight: 600;
+                StatusPill {
+                    text: root.daemon-online ? "Daemon Online" : "Daemon Offline";
+                    dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
                 }
-
-                FlexboxLayout {
-                    flex-direction: row;
-                    flex-wrap: wrap;
-                    spacing: 6px;
-
-                    StatusPill {
-                        text: root.daemon-online ? "Daemon Online" : "Daemon Offline";
-                        dot-color: root.daemon-online ? Theme.status-ok : Theme.status-warn;
-                    }
-                    StatusPill {
-                        text: root.firewall-active ? "app_gate Active" : "Firewall Unavailable";
-                        dot-color: root.firewall-active ? Theme.status-ok : Theme.status-err;
-                    }
+                StatusPill {
+                    text: root.firewall-active ? "app_gate Active" : "Firewall Unavailable";
+                    dot-color: root.firewall-active ? Theme.status-ok : Theme.status-err;
                 }
             }
 
@@ -99,7 +95,7 @@ export component DiagnosticsView inherits VerticalLayout {
     // DNS & Runtime Diagnostics
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 8px;
 
             Text {
@@ -107,6 +103,7 @@ export component DiagnosticsView inherits VerticalLayout {
                 color: Theme.text-primary;
                 font-size: Theme.base-font-size + 0.5px;
                 font-weight: 600;
+                wrap: word-wrap;
             }
 
             KeyValueRow { label: "Host /etc/resolv.conf"; value: root.resolv-summary; monospace: true; }
@@ -126,7 +123,7 @@ export component DiagnosticsView inherits VerticalLayout {
     // Recent Journal Logs
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
             Text {
@@ -137,44 +134,42 @@ export component DiagnosticsView inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
 
-                MacButton {
-                    label: "50 lines";
+                SlidingGlassBar {
+                    options: [
+                        { key: "50", label: "50 lines" },
+                        { key: "100", label: "100 lines" },
+                        { key: "200", label: "200 lines" },
+                    ];
+                    selected-index: root.log-lines-limit == 50 ? 0 : (root.log-lines-limit == 100 ? 1 : (root.log-lines-limit == 200 ? 2 : -1));
                     compact: true;
-                    active-pill: root.log-lines-limit == 50;
-                    clicked => {
-                        root.log-lines-limit = 50;
-                        root.refresh-diagnostics(50);
+                    selected-idx(i) => {
+                        if (i == 0) {
+                            root.log-lines-limit = 50;
+                            root.refresh-diagnostics(50);
+                        } else if (i == 1) {
+                            root.log-lines-limit = 100;
+                            root.refresh-diagnostics(100);
+                        } else {
+                            root.log-lines-limit = 200;
+                            root.refresh-diagnostics(200);
+                        }
                     }
                 }
-                MacButton {
-                    label: "100 lines";
-                    compact: true;
-                    active-pill: root.log-lines-limit == 100;
-                    clicked => {
-                        root.log-lines-limit = 100;
-                        root.refresh-diagnostics(100);
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    MacButton {
+                        label: "Reload Logs";
+                        compact: true;
+                        primary: true;
+                        enabled: root.daemon-online;
+                        clicked => { root.refresh-diagnostics(root.log-lines-limit); }
                     }
-                }
-                MacButton {
-                    label: "200 lines";
-                    compact: true;
-                    active-pill: root.log-lines-limit == 200;
-                    clicked => {
-                        root.log-lines-limit = 200;
-                        root.refresh-diagnostics(200);
-                    }
-                }
-                MacButton {
-                    label: "Reload Logs";
-                    compact: true;
-                    primary: true;
-                    enabled: root.daemon-online;
-                    clicked => { root.refresh-diagnostics(root.log-lines-limit); }
                 }
             }
 
@@ -186,8 +181,9 @@ export component DiagnosticsView inherits VerticalLayout {
 
             Rectangle {
                 height: 260px;
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.78);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.input-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
                 clip: true;
@@ -218,6 +214,7 @@ export component DiagnosticsView inherits VerticalLayout {
                             font-size: Theme.base-font-size - 2px;
                             font-family: "monospace";
                             wrap: word-wrap;
+                            overflow: elide;
                         }
                     }
                 }

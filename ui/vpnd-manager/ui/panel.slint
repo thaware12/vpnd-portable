@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { RouteOptionItem } from "types.slint";
-import { AlertBanner, GlassCard, MacButton, MacSwitch, StatusPill } from "components.slint";
+import { AlertBanner, GlassCard, MacButton, MacSwitch, SlidingGlassBar, StatusPill } from "components.slint";
 
 export component PanelWindow inherits Window {
     title: "VPN Controller";
@@ -52,13 +52,15 @@ export component PanelWindow inherits Window {
         }
 
         frame := Rectangle {
-            width: 100%;
-            height: 100%;
+            width: max(root.min-width, parent.width);
+            height: max(root.min-height, parent.height);
             border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
             background: Theme.window-bg;
             border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
-            border-color: Theme.border-subtle;
-            backdrop-blur: Theme.backdrop-blur-px;
+            border-color: Theme.ssd-mode
+                ? transparent
+                : (Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle);
+            backdrop-blur: (Theme.glass-accents && Theme.window-opacity < 0.999) ? Theme.backdrop-blur-px : 0px;
             clip: true;
 
             VerticalLayout {
@@ -69,6 +71,14 @@ export component PanelWindow inherits Window {
                 Rectangle {
                     height: 48px;
                     background: Theme.sidebar-bg;
+
+                    if Theme.glass-accents : Rectangle {
+                        x: Theme.window-radius-px;
+                        y: 1px;
+                        width: max(0px, parent.width - Theme.window-radius-px * 2);
+                        height: 1px;
+                        background: Theme.rim-highlight;
+                    }
 
                     HorizontalLayout {
                         width: 100%;
@@ -197,10 +207,14 @@ export component PanelWindow inherits Window {
                                             wrap: word-wrap;
                                         }
                                     }
-                                    MacSwitch {
-                                        checked: root.master-state-raw == "on";
-                                        enabled: !root.master-busy;
-                                        toggled(en) => { root.toggle-master(en); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        MacSwitch {
+                                            checked: root.master-state-raw == "on";
+                                            enabled: !root.master-busy;
+                                            toggled(en) => { root.toggle-master(en); }
+                                        }
                                     }
                                 }
 
@@ -216,10 +230,14 @@ export component PanelWindow inherits Window {
                                         font-weight: 600;
                                         vertical-alignment: center;
                                     }
-                                    MacSwitch {
-                                        checked: root.global-enabled;
-                                        enabled: root.daemon-online;
-                                        toggled(en) => { root.set-global-enabled(en); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        MacSwitch {
+                                            checked: root.global-enabled;
+                                            enabled: root.daemon-online;
+                                            toggled(en) => { root.set-global-enabled(en); }
+                                        }
                                     }
                                 }
 
@@ -231,18 +249,14 @@ export component PanelWindow inherits Window {
                                     letter-spacing: 0.7px;
                                 }
 
-                                FlexboxLayout {
-                                    flex-direction: row;
-                                    flex-wrap: wrap;
-                                    spacing: 6px;
-
-                                    for opt in root.route-options : MacButton {
-                                        label: opt.label;
-                                        compact: true;
-                                        active-pill: root.global-route == opt.key;
-                                        enabled: root.daemon-online;
-                                        clicked => { root.select-global-route(opt.key); }
-                                    }
+                                SlidingGlassBar {
+                                    options: root.route-options;
+                                    selected-key: root.global-route;
+                                    compact: true;
+                                    prominent: true;
+                                    max-inline-count: 4;
+                                    enabled: root.daemon-online;
+                                    selected(r) => { root.select-global-route(r); }
                                 }
 
                                 Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -256,10 +270,14 @@ export component PanelWindow inherits Window {
                                         font-size: Theme.base-font-size - 0.5px;
                                         vertical-alignment: center;
                                     }
-                                    MacSwitch {
-                                        checked: root.follow-global;
-                                        enabled: root.daemon-online;
-                                        toggled(en) => { root.set-follow-global(en); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        MacSwitch {
+                                            checked: root.follow-global;
+                                            enabled: root.daemon-online;
+                                            toggled(en) => { root.set-follow-global(en); }
+                                        }
                                     }
                                 }
 
@@ -272,10 +290,14 @@ export component PanelWindow inherits Window {
                                         font-size: Theme.base-font-size - 0.5px;
                                         vertical-alignment: center;
                                     }
-                                    MacSwitch {
-                                        checked: root.always-open-picker;
-                                        enabled: root.daemon-online && !root.follow-global;
-                                        toggled(en) => { root.set-always-open-picker(en); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        MacSwitch {
+                                            checked: root.always-open-picker;
+                                            enabled: root.daemon-online && !root.follow-global;
+                                            toggled(en) => { root.set-always-open-picker(en); }
+                                        }
                                     }
                                 }
                             }
@@ -312,23 +334,27 @@ export component PanelWindow inherits Window {
                             MacButton {
                                 label: "Refresh";
                                 compact: true;
+                                pill: true;
                                 clicked => { root.refresh-now(); }
                             }
                             MacButton {
                                 label: "Reload Configs";
                                 compact: true;
+                                pill: true;
                                 enabled: root.daemon-online;
                                 clicked => { root.reload-configs(); }
                             }
                             MacButton {
                                 label: "Open Manager";
                                 compact: true;
+                                pill: true;
                                 primary: true;
                                 clicked => { root.open-full-manager(); }
                             }
                             MacButton {
                                 label: "Close";
                                 compact: true;
+                                pill: true;
                                 clicked => { root.close-panel(); }
                             }
                         }

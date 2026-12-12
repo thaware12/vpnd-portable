@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { RouteOptionItem } from "types.slint";
 
 // Top-right macOS window controls in exact left-to-right order: Minimize, Maximize, Close
 export component TopRightWindowControls inherits HorizontalLayout {
@@ -27,7 +28,13 @@ export component TopRightWindowControls inherits HorizontalLayout {
             border-width: 0.5px;
             border-color: #00000033;
 
+            animate background { duration: 120ms; easing: ease-out; }
+
             Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
                 text: min-hit.has-hover ? "−" : "";
                 color: #6B4700;
                 font-size: 10px;
@@ -55,7 +62,13 @@ export component TopRightWindowControls inherits HorizontalLayout {
             border-width: 0.5px;
             border-color: #00000033;
 
+            animate background { duration: 120ms; easing: ease-out; }
+
             Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
                 text: max-hit.has-hover ? (root.window-maximized ? "↙" : "+") : "";
                 color: #004D0F;
                 font-size: 9px;
@@ -83,7 +96,13 @@ export component TopRightWindowControls inherits HorizontalLayout {
             border-width: 0.5px;
             border-color: #00000033;
 
+            animate background { duration: 120ms; easing: ease-out; }
+
             Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
                 text: close-hit.has-hover ? "×" : "";
                 color: #4D0000;
                 font-size: 10px;
@@ -95,30 +114,52 @@ export component TopRightWindowControls inherits HorizontalLayout {
     }
 }
 
+// macOS Liquid Glass navigation label item (active floating glass capsule renders behind in app.slint)
 export component SidebarNavItem inherits Rectangle {
     in property <string> title;
     in property <string> badge: "";
     in property <color> badge-color: Theme.accent-hover;
     in property <bool> active: false;
     callback clicked();
+    callback nav-pressed(bool);
+    callback nav-pull(length, length);
 
     height: Theme.compact-density ? 30px : 34px;
-    border-radius: 8px;
+    vertical-stretch: 0;
+    border-radius: min(11px, Theme.control-radius-px + 2px);
     background: root.active
-        ? Theme.accent.with-alpha(0.22)
-        : (ta.has-hover ? Theme.card-hover-bg : transparent);
-    border-width: root.active ? 1px : 0px;
-    border-color: Theme.accent.with-alpha(0.45);
+        ? transparent
+        : (ta.pressed
+            ? Theme.card-hover-bg.with-alpha(0.72)
+            : (ta.has-hover ? Theme.card-hover-bg.with-alpha(0.55) : transparent));
+    border-width: 1px;
+    border-color: (!root.active && ta.has-hover) ? Theme.border-subtle : transparent;
 
-    animate background { duration: 120ms; }
+    animate background, border-color { duration: 140ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed pressed => {
+            root.nav-pressed(self.pressed);
+            if (!self.pressed) {
+                root.nav-pull(0px, 0px);
+            }
+        }
+        moved => {
+            if (self.pressed && Theme.glass-accents) {
+                root.nav-pull(
+                    clamp((self.mouse-x - self.pressed-x) * 0.16, -4px, 4px),
+                    clamp((self.mouse-y - self.pressed-y) * 0.18, -4.5px, 4.5px)
+                );
+            }
+        }
         clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
-        padding-left: 11px;
+        width: 100%;
+        height: 100%;
+        padding-left: 12px;
         padding-right: 9px;
         spacing: 6px;
 
@@ -131,22 +172,35 @@ export component SidebarNavItem inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             overflow: elide;
+
+            animate color { duration: 160ms; easing: ease-out; }
         }
 
-        if root.badge != "" : Rectangle {
-            height: 18px;
-            min-width: 22px;
-            border-radius: 9px;
-            background: root.badge-color.with-alpha(0.18);
+        if root.badge != "" : VerticalLayout {
+            horizontal-stretch: 0;
+            vertical-stretch: 0;
+            alignment: center;
 
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                Text {
+            Rectangle {
+                height: 18px;
+                width: Math.max(22px, badge-lbl.preferred-width + 12px);
+                vertical-stretch: 0;
+                horizontal-stretch: 0;
+                border-radius: 9px;
+                background: Theme.card-elevated-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                badge-lbl := Text {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
                     text: root.badge;
                     color: root.badge-color;
                     font-size: 10px;
-                    font-weight: 600;
+                    font-weight: 700;
+                    horizontal-alignment: center;
                     vertical-alignment: center;
                 }
             }
@@ -154,59 +208,135 @@ export component SidebarNavItem inherits Rectangle {
     }
 }
 
+// Crisp opaque elevated content card (never washed out by backdrop blur; vertical-stretch: 0 prevents empty gaps)
 export component GlassCard inherits Rectangle {
-    in property <bool> use-blur: false;
+    vertical-stretch: 0;
     border-radius: Theme.card-radius-px;
     background: Theme.card-bg;
     border-width: Theme.border-width-px;
     border-color: Theme.border-subtle;
-    backdrop-blur: root.use-blur ? Theme.backdrop-blur-px : 0px;
+    drop-shadow-blur: Theme.is-dark ? 8px : 12px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: Theme.shadow-color;
+    clip: true;
+
+    // Subtle top 1px specular rim inside card between rounded corners when glass accents are enabled
+    if Theme.glass-accents : Rectangle {
+        x: Theme.card-radius-px;
+        y: 1px;
+        width: max(0px, parent.width - Theme.card-radius-px * 2);
+        height: 1px;
+        background: Theme.rim-highlight;
+    }
+}
+
+// Modal / overlay card with selective backdrop blur
+export component ModalGlassCard inherits Rectangle {
+    border-radius: Theme.card-radius-px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.glass-accents ? Theme.rim-highlight : Theme.border-strong;
+    backdrop-blur: Theme.backdrop-blur-px;
+    drop-shadow-blur: 22px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: Theme.shadow-color;
     clip: true;
 }
 
 export component SectionHeader inherits Text {
     color: Theme.text-muted;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.7px;
+    letter-spacing: 0.75px;
     wrap: word-wrap;
 }
 
+// macOS Tahoe Liquid Glass button (.glassProminent when primary/active-pill; glass capsule when secondary)
 export component MacButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> danger: false;
     in property <bool> active-pill: false;
     in property <bool> compact: false;
+    in property <bool> pill: false;
+    in property <bool> square: false;
     in property <bool> enabled: true;
     callback clicked();
 
+    property <length> h-pad: root.square ? 4px : (root.compact ? 10px : 13px);
+    property <length> press-inset: (root.enabled && ta.pressed) ? 1px : 0px;
+
     height: root.compact ? (Theme.compact-density ? 24px : 27px) : (Theme.compact-density ? 28px : 32px);
-    border-radius: root.compact ? 6px : 7px;
+    min-width: root.square ? self.height : (btn-lbl.preferred-width + root.h-pad * 2);
+    preferred-width: self.min-width;
+    vertical-stretch: 0;
+    background: transparent;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.danger
-        ? (ta.pressed ? Theme.status-err.with-alpha(0.75) : (ta.has-hover ? Theme.status-err.with-alpha(0.28) : Theme.status-err.with-alpha(0.16)))
-        : (root.primary || root.active-pill
-            ? (ta.pressed ? Theme.accent : (ta.has-hover ? Theme.accent-hover : Theme.accent))
-            : (ta.pressed ? Theme.card-bg : (ta.has-hover ? Theme.card-hover-bg : Theme.card-bg)));
-    border-width: (root.primary || root.active-pill) ? 0px : Theme.border-width-px;
-    border-color: root.danger ? Theme.status-err.with-alpha(0.55) : Theme.border-subtle;
 
-    animate background { duration: 100ms; }
+    visual := Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: max(0px, parent.width - root.press-inset * 2);
+        height: max(0px, parent.height - root.press-inset * 2);
+        border-radius: root.pill ? (self.height / 2) : Theme.control-radius-px;
+        background: root.danger
+            ? (ta.pressed ? Theme.status-err.with-alpha(0.32) : (ta.has-hover ? Theme.status-err.with-alpha(0.24) : Theme.status-err.with-alpha(0.14)))
+            : (root.primary || root.active-pill
+                ? (ta.pressed ? Theme.accent.darker(0.10) : (ta.has-hover ? Theme.accent-hover : Theme.accent))
+                : (ta.pressed ? Theme.card-bg : (ta.has-hover ? Theme.card-hover-bg : Theme.card-elevated-bg)));
+        border-width: 1px;
+        border-color: root.danger
+            ? Theme.status-err.with-alpha(0.5)
+            : ((root.primary || root.active-pill)
+                ? (Theme.glass-accents ? #FFFFFF58 : Theme.accent.darker(0.12))
+                : (ta.has-hover && Theme.glass-accents
+                    ? (Theme.is-dark ? #FFFFFF32 : #FFFFFFF0)
+                    : (Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle)));
+        drop-shadow-blur: (Theme.glass-accents && (root.primary || root.active-pill || root.pill)) ? 6px : 0px;
+        drop-shadow-offset-y: (Theme.glass-accents && (root.primary || root.active-pill || root.pill)) ? 1px : 0px;
+        drop-shadow-color: Theme.shadow-color;
 
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
-    }
+        animate x, y, width, height { duration: 110ms; easing: cubic-bezier(0.33, 1.0, 0.68, 1.0); }
+        animate background, border-color { duration: 140ms; easing: ease-out; }
 
-    HorizontalLayout {
-        padding-left: root.compact ? 10px : 13px;
-        padding-right: root.compact ? 10px : 13px;
-        Text {
+        // Glass specular sheen overlay
+        if Theme.glass-accents : Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: parent.border-radius;
+            clip: true;
+            background: (root.primary || root.active-pill)
+                ? @linear-gradient(180deg, #FFFFFF3B 0%, #FFFFFF00 55%, #00000016 100%)
+                : (ta.pressed
+                    ? @linear-gradient(180deg, #00000010 0%, #FFFFFF08 100%)
+                    : (ta.has-hover
+                        ? (Theme.is-dark
+                            ? @linear-gradient(180deg, #FFFFFF22 0%, #FFFFFF06 60%, #FFFFFF0E 100%)
+                            : @linear-gradient(180deg, #FFFFFFDF 0%, #FFFFFF40 60%, #FFFFFF70 100%))
+                        : (Theme.is-dark
+                            ? @linear-gradient(180deg, #FFFFFF14 0%, #FFFFFF00 58%, #FFFFFF06 100%)
+                            : @linear-gradient(180deg, #FFFFFFA0 0%, #FFFFFF18 58%, #FFFFFF38 100%))));
+
+            // Bright top specular rim
+            Rectangle {
+                x: parent.border-radius * 0.65;
+                y: 1px;
+                width: max(0px, parent.width - parent.border-radius * 1.3);
+                height: 1px;
+                background: (root.primary || root.active-pill)
+                    ? #FFFFFF66
+                    : (Theme.is-dark ? #FFFFFF22 : #FFFFFFD8);
+            }
+        }
+
+        btn-lbl := Text {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
             text: root.label;
             color: (root.primary || root.active-pill)
-                ? #FFFFFF
+                ? Theme.on-accent
                 : (root.danger ? Theme.status-err : Theme.text-primary);
             font-size: root.compact ? (Theme.base-font-size - 1.5px) : (Theme.base-font-size - 0.5px);
             font-weight: 600;
@@ -214,38 +344,716 @@ export component MacButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 }
 
+export component SegmentedPair inherits Rectangle {
+    in property <string> left-label;
+    in property <string> right-label;
+    in property <bool> left-selected: true;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback left-clicked();
+    callback right-clicked();
+
+    in-out property <bool> morphing: false;
+    in-out property <bool> dragging: false;
+    in-out property <bool> suppress-next-click: false;
+    in-out property <bool> drag-left: true;
+    property <bool> effective-left: (seg-ta.pressed && root.dragging) ? root.drag-left : root.left-selected;
+    property <bool> is-glass-active: Theme.glass-accents && root.enabled && (seg-ta.pressed || root.morphing);
+
+    morph-timer := Timer {
+        interval: 220ms;
+        running: root.morphing;
+        triggered => {
+            root.morphing = false;
+        }
+    }
+
+    height: root.compact ? (Theme.compact-density ? 26px : 28px) : (Theme.compact-density ? 30px : 33px);
+    min-width: Math.max(left-lbl.preferred-width, right-lbl.preferred-width) * 2 + 28px;
+    vertical-stretch: 0;
+    clip: false;
+    border-radius: root.height / 2;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    // Floating pure neutral Liquid Glass sliding thumb with scrub & directional rubber-band physics
+    indicator := Rectangle {
+        property <length> base-w: max(0px, (parent.width - 6px) / 2);
+        property <length> rest-cx: root.effective-left ? (2px + base-w / 2) : (parent.width - 2px - base-w / 2);
+        property <length> over-left: min(0px, seg-ta.mouse-x - (2px + base-w / 2));
+        property <length> over-right: max(0px, seg-ta.mouse-x - (parent.width - 2px - base-w / 2));
+        property <length> edge-pull-x: (Theme.glass-accents && root.enabled && seg-ta.pressed)
+            ? (seg-ta.mouse-x < parent.width / 2
+                ? clamp(over-left * 0.22, -5px, 0px)
+                : clamp(over-right * 0.22, 0px, 5px))
+            : 0px;
+        property <length> pull-x: (Theme.glass-accents && root.enabled && seg-ta.pressed && !root.dragging)
+            ? clamp((seg-ta.mouse-x - seg-ta.pressed-x) * 0.22, -4px, 4px)
+            : edge-pull-x;
+        property <length> pull-y: (Theme.glass-accents && root.enabled && seg-ta.pressed)
+            ? clamp((seg-ta.mouse-y - parent.height / 2) * 0.20, -4.5px, 4.5px)
+            : 0px;
+        property <length> center-x: (root.enabled && seg-ta.pressed && root.dragging)
+            ? (clamp(seg-ta.mouse-x, 2px + base-w / 2, max(2px + base-w / 2, parent.width - 2px - base-w / 2)) + pull-x)
+            : (rest-cx + pull-x);
+        property <length> pop-x: root.is-glass-active ? 4px : 0px;
+        property <length> stretch-x: (Theme.glass-accents && root.enabled && seg-ta.pressed)
+            ? min(4.5px, Math.abs(pull-x) * 0.75 + (root.dragging ? 1.5px : 0px))
+            : 0px;
+        property <length> stretch-y: (Theme.glass-accents && root.enabled && seg-ta.pressed)
+            ? min(3.5px, Math.abs(pull-y) * 0.65)
+            : 0px;
+
+        width: min(parent.width + 6px, max(0px, base-w + pop-x + stretch-x - stretch-y * 0.35));
+        height: max(0px, (parent.height - 4px) + (root.is-glass-active ? 3px : 0px) + stretch-y - stretch-x * 0.25);
+        x: center-x - self.width / 2;
+        y: (parent.height - self.height) / 2 + pull-y;
+        border-radius: self.height / 2;
+        background: Theme.is-dark
+            ? (root.is-glass-active ? #353A46 : #2C303A)
+            : Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.glass-accents
+            ? (root.is-glass-active
+                ? (Theme.is-dark ? #FFFFFF52 : #FFFFFFFF)
+                : (Theme.is-dark ? #FFFFFF2E : #FFFFFFEA))
+            : Theme.border-strong;
+        drop-shadow-blur: Theme.glass-accents ? (root.is-glass-active ? 9px : 5px) : 1px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: Theme.shadow-color;
+
+        animate x, y, width, height { duration: 240ms; easing: spring(0.32); }
+        animate background, border-color, drop-shadow-blur { duration: 160ms; easing: ease-out; }
+
+        if Theme.glass-accents : Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: parent.border-radius;
+            clip: true;
+            background: Theme.is-dark
+                ? @linear-gradient(180deg, #FFFFFF26 0%, #FFFFFF06 55%, #FFFFFF14 100%)
+                : @linear-gradient(180deg, #FFFFFFF8 0%, #FFFFFF70 60%, #FFFFFFB0 100%);
+
+            Rectangle {
+                property <length> spec-x: seg-ta.pressed ? clamp((seg-ta.mouse-x - (indicator.x + indicator.width / 2)) * 0.16, -4px, 4px) : 0px;
+                property <length> spec-y: seg-ta.pressed ? clamp((seg-ta.mouse-y - root.height / 2) * 0.12, -1px, 2px) : 0px;
+                x: parent.border-radius * 0.65 + spec-x;
+                y: 1px + max(0px, spec-y);
+                width: max(0px, parent.width - parent.border-radius * 1.3);
+                height: 1px;
+                background: Theme.is-dark ? #FFFFFF3C : #FFFFFFFF;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: (root.height - 4px) / 2;
+            background: (!root.effective-left && seg-ta.has-hover && seg-ta.mouse-x < root.width / 2 && root.enabled)
+                ? Theme.card-hover-bg.with-alpha(0.42)
+                : transparent;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            left-lbl := Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                text: root.left-label;
+                color: root.effective-left ? Theme.text-primary : Theme.text-secondary;
+                font-size: root.compact ? (Theme.base-font-size - 1.5px) : (Theme.base-font-size - 0.5px);
+                font-weight: root.effective-left ? 600 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                animate color { duration: 160ms; easing: ease-out; }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: (root.height - 4px) / 2;
+            background: (root.effective-left && seg-ta.has-hover && seg-ta.mouse-x >= root.width / 2 && root.enabled)
+                ? Theme.card-hover-bg.with-alpha(0.42)
+                : transparent;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            right-lbl := Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                text: root.right-label;
+                color: !root.effective-left ? Theme.text-primary : Theme.text-secondary;
+                font-size: root.compact ? (Theme.base-font-size - 1.5px) : (Theme.base-font-size - 0.5px);
+                font-weight: !root.effective-left ? 600 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                animate color { duration: 160ms; easing: ease-out; }
+            }
+        }
+    }
+
+    seg-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+                root.drag-left = root.left-selected;
+            } else if (ev.kind == PointerEventKind.up) {
+                if (root.dragging) {
+                    root.suppress-next-click = true;
+                    if (Theme.glass-accents) {
+                        root.morphing = true;
+                        morph-timer.restart();
+                    }
+                    if (self.mouse-x < root.width / 2) {
+                        root.left-clicked();
+                    } else {
+                        root.right-clicked();
+                    }
+                }
+                root.dragging = false;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (Math.abs(self.mouse-x - self.pressed-x) > 4px) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    if (self.mouse-x < root.width * 0.48) {
+                        root.drag-left = true;
+                    } else if (self.mouse-x > root.width * 0.52) {
+                        root.drag-left = false;
+                    }
+                }
+            }
+        }
+        clicked => {
+            if (root.suppress-next-click) {
+                root.suppress-next-click = false;
+            } else {
+                if (Theme.glass-accents) {
+                    root.morphing = true;
+                    morph-timer.restart();
+                }
+                if (self.mouse-x < root.width / 2) {
+                    root.left-clicked();
+                } else {
+                    root.right-clicked();
+                }
+            }
+        }
+    }
+}
+
+// Compact Light / Dark glass capsule switcher for the top utility bar
+export component ThemeModePill inherits Rectangle {
+    in property <bool> is-dark: Theme.is-dark;
+    callback select-mode(string);
+
+    in-out property <bool> morphing: false;
+    in-out property <bool> dragging: false;
+    in-out property <bool> suppress-next-click: false;
+    in-out property <bool> drag-dark: Theme.is-dark;
+    property <bool> effective-dark: (mode-ta.pressed && root.dragging) ? root.drag-dark : root.is-dark;
+    property <bool> is-glass-active: Theme.glass-accents && (mode-ta.pressed || root.morphing);
+
+    morph-timer := Timer {
+        interval: 220ms;
+        running: root.morphing;
+        triggered => {
+            root.morphing = false;
+        }
+    }
+
+    width: 136px;
+    height: 28px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    clip: false;
+    border-radius: 14px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle;
+    drop-shadow-blur: Theme.glass-accents ? 6px : 0px;
+    drop-shadow-offset-y: Theme.glass-accents ? 1px : 0px;
+    drop-shadow-color: Theme.shadow-color;
+
+    // Sliding pure neutral Liquid Glass thumb with scrub & directional rubber-band physics
+    pill := Rectangle {
+        property <length> base-w: max(0px, (parent.width - 6px) / 2);
+        property <length> rest-cx: root.effective-dark ? (parent.width - 2px - base-w / 2) : (2px + base-w / 2);
+        property <length> over-left: min(0px, mode-ta.mouse-x - (2px + base-w / 2));
+        property <length> over-right: max(0px, mode-ta.mouse-x - (parent.width - 2px - base-w / 2));
+        property <length> edge-pull-x: (Theme.glass-accents && mode-ta.pressed)
+            ? (mode-ta.mouse-x < parent.width / 2
+                ? clamp(over-left * 0.22, -5px, 0px)
+                : clamp(over-right * 0.22, 0px, 5px))
+            : 0px;
+        property <length> pull-x: (Theme.glass-accents && mode-ta.pressed && !root.dragging)
+            ? clamp((mode-ta.mouse-x - mode-ta.pressed-x) * 0.22, -4px, 4px)
+            : edge-pull-x;
+        property <length> pull-y: (Theme.glass-accents && mode-ta.pressed)
+            ? clamp((mode-ta.mouse-y - parent.height / 2) * 0.20, -4.5px, 4.5px)
+            : 0px;
+        property <length> center-x: (mode-ta.pressed && root.dragging)
+            ? (clamp(mode-ta.mouse-x, 2px + base-w / 2, max(2px + base-w / 2, parent.width - 2px - base-w / 2)) + pull-x)
+            : (rest-cx + pull-x);
+        property <length> pop-x: root.is-glass-active ? 4px : 0px;
+        property <length> stretch-x: (Theme.glass-accents && mode-ta.pressed)
+            ? min(4.5px, Math.abs(pull-x) * 0.75 + (root.dragging ? 1.5px : 0px))
+            : 0px;
+        property <length> stretch-y: (Theme.glass-accents && mode-ta.pressed)
+            ? min(3.5px, Math.abs(pull-y) * 0.65)
+            : 0px;
+
+        width: min(parent.width + 6px, max(0px, base-w + pop-x + stretch-x - stretch-y * 0.35));
+        height: max(0px, (parent.height - 4px) + (root.is-glass-active ? 3px : 0px) + stretch-y - stretch-x * 0.25);
+        x: center-x - self.width / 2;
+        y: (parent.height - self.height) / 2 + pull-y;
+        border-radius: self.height / 2;
+        background: Theme.is-dark
+            ? (root.is-glass-active ? #353A46 : #2C303A)
+            : Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.glass-accents
+            ? (root.is-glass-active
+                ? (Theme.is-dark ? #FFFFFF52 : #FFFFFFFF)
+                : (Theme.is-dark ? #FFFFFF2E : #FFFFFFEA))
+            : Theme.border-strong;
+        drop-shadow-blur: Theme.glass-accents ? (root.is-glass-active ? 9px : 5px) : 2px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: Theme.shadow-color;
+
+        animate x, y, width, height { duration: 240ms; easing: spring(0.32); }
+        animate background, border-color, drop-shadow-blur { duration: 160ms; easing: ease-out; }
+
+        if Theme.glass-accents : Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: parent.border-radius;
+            clip: true;
+            background: Theme.is-dark
+                ? @linear-gradient(180deg, #FFFFFF28 0%, #FFFFFF06 55%, #FFFFFF14 100%)
+                : @linear-gradient(180deg, #FFFFFFF8 0%, #FFFFFF70 60%, #FFFFFFB0 100%);
+
+            Rectangle {
+                property <length> spec-x: mode-ta.pressed ? clamp((mode-ta.mouse-x - (pill.x + pill.width / 2)) * 0.16, -4px, 4px) : 0px;
+                property <length> spec-y: mode-ta.pressed ? clamp((mode-ta.mouse-y - root.height / 2) * 0.12, -1px, 2px) : 0px;
+                x: 8px + spec-x;
+                y: 1px + max(0px, spec-y);
+                width: max(0px, parent.width - 16px);
+                height: 1px;
+                background: Theme.is-dark ? #FFFFFF3C : #FFFFFFFF;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 12px;
+            background: (root.effective-dark && mode-ta.has-hover && mode-ta.mouse-x < root.width / 2)
+                ? Theme.card-hover-bg.with-alpha(0.45)
+                : transparent;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            HorizontalLayout {
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                spacing: 5px;
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: !root.effective-dark ? #F59E0B : Theme.text-muted;
+                        animate background { duration: 150ms; easing: ease-out; }
+                    }
+                }
+
+                Text {
+                    text: "Light";
+                    color: !root.effective-dark ? Theme.text-primary : Theme.text-muted;
+                    font-size: Theme.base-font-size - 1.5px;
+                    font-weight: !root.effective-dark ? 600 : 500;
+                    vertical-alignment: center;
+                    animate color { duration: 160ms; easing: ease-out; }
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 12px;
+            background: (!root.effective-dark && mode-ta.has-hover && mode-ta.mouse-x >= root.width / 2)
+                ? Theme.card-hover-bg.with-alpha(0.45)
+                : transparent;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            HorizontalLayout {
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                spacing: 5px;
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: root.effective-dark ? Theme.accent : Theme.text-muted;
+                        animate background { duration: 150ms; easing: ease-out; }
+                    }
+                }
+
+                Text {
+                    text: "Dark";
+                    color: root.effective-dark ? Theme.text-primary : Theme.text-muted;
+                    font-size: Theme.base-font-size - 1.5px;
+                    font-weight: root.effective-dark ? 600 : 500;
+                    vertical-alignment: center;
+                    animate color { duration: 160ms; easing: ease-out; }
+                }
+            }
+        }
+    }
+
+    mode-ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+                root.drag-dark = root.is-dark;
+            } else if (ev.kind == PointerEventKind.up) {
+                if (root.dragging) {
+                    root.suppress-next-click = true;
+                    if (Theme.glass-accents) {
+                        root.morphing = true;
+                        morph-timer.restart();
+                    }
+                    root.select-mode(self.mouse-x >= root.width / 2 ? "dark" : "light");
+                }
+                root.dragging = false;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (Math.abs(self.mouse-x - self.pressed-x) > 4px) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    if (self.mouse-x < root.width * 0.48) {
+                        root.drag-dark = false;
+                    } else if (self.mouse-x > root.width * 0.52) {
+                        root.drag-dark = true;
+                    }
+                }
+            }
+        }
+        clicked => {
+            if (root.suppress-next-click) {
+                root.suppress-next-click = false;
+            } else {
+                if (Theme.glass-accents) {
+                    root.morphing = true;
+                    morph-timer.restart();
+                }
+                root.select-mode(self.mouse-x >= root.width / 2 ? "dark" : "light");
+            }
+        }
+    }
+}
+
+export component AccentSwatchPill inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: Theme.compact-density ? 26px : 28px;
+    vertical-stretch: 0;
+    border-radius: self.height / 2;
+    background: root.selected
+        ? Theme.accent-soft
+        : (ta.has-hover ? Theme.card-hover-bg : Theme.card-elevated-bg);
+    border-width: 1px;
+    border-color: root.selected
+        ? (Theme.glass-accents ? (Theme.is-dark ? #FFFFFF3A : #FFFFFFEB) : Theme.accent.with-alpha(0.55))
+        : (Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle);
+
+    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        height: 100%;
+        padding-left: 9px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: root.swatch;
+                border-width: 1px;
+                border-color: #FFFFFF44;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.base-font-size - 1.5px;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Authentic macOS Tahoe (26) Liquid Glass capsule toggle switch with live scrubbing & rubber-band physics
 export component MacSwitch inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    width: 42px;
-    height: 24px;
-    border-radius: 12px;
-    opacity: root.enabled ? 1.0 : 0.45;
-    background: root.checked ? Theme.accent : Theme.border-subtle;
-    border-width: 1px;
-    border-color: root.checked ? Theme.accent-hover : Theme.border-subtle;
+    in-out property <bool> morphing: false;
+    in-out property <bool> dragging: false;
+    in-out property <bool> drag-preview: false;
+    in-out property <bool> suppress-next-click: false;
+    property <bool> visual-checked: (ta.pressed && root.dragging) ? root.drag-preview : root.checked;
+    property <bool> is-glass-active: Theme.glass-accents && root.enabled && (ta.pressed || root.morphing);
 
-    animate background { duration: 140ms; }
-
-    Rectangle {
-        width: 18px;
-        height: 18px;
-        border-radius: 9px;
-        x: root.checked ? parent.width - self.width - 3px : 3px;
-        y: (parent.height - self.height) / 2;
-        background: #FFFFFF;
-
-        animate x { duration: 140ms; easing: ease-out; }
+    morph-timer := Timer {
+        interval: 230ms;
+        running: root.morphing;
+        triggered => {
+            root.morphing = false;
+        }
     }
 
-    TouchArea {
+    width: 46px;
+    height: 24px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    clip: false;
+    border-radius: 12px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.visual-checked
+        ? Theme.accent
+        : (Theme.is-dark ? #2C303C : #D2D0CA);
+    border-width: 1px;
+    border-color: root.visual-checked
+        ? (Theme.glass-accents ? #FFFFFF40 : Theme.accent-hover)
+        : Theme.border-strong;
+
+    animate background, border-color { duration: 200ms; easing: cubic-bezier(0.33, 1.0, 0.68, 1.0); }
+
+    // Top specular track sheen when glass accents are enabled
+    if Theme.glass-accents : Rectangle {
+        x: 7px;
+        y: 1px;
+        width: parent.width - 14px;
+        height: 1px;
+        border-radius: 0.5px;
+        background: root.visual-checked ? #FFFFFF48 : Theme.rim-highlight;
+    }
+
+    // Swelling Liquid Glass droplet thumb (scrubbable, X/Y rubber-band jelly physics, spring(0.34) release)
+    thumb := Rectangle {
+        property <length> raw-over-x: ta.mouse-x > 33px
+            ? (ta.mouse-x - 33px)
+            : (ta.mouse-x < 13px ? (ta.mouse-x - 13px) : 0px);
+        property <length> pull-x: (Theme.glass-accents && root.enabled && ta.pressed)
+            ? (root.dragging
+                ? clamp(raw-over-x * 0.22, -5.5px, 5.5px)
+                : clamp((ta.mouse-x - ta.pressed-x) * 0.22, -4.5px, 4.5px))
+            : 0px;
+        property <length> pull-y: (Theme.glass-accents && root.enabled && ta.pressed)
+            ? clamp((ta.mouse-y - parent.height / 2) * 0.22, -5px, 5px)
+            : 0px;
+        property <length> scrub-cx: (root.enabled && ta.pressed && root.dragging)
+            ? (Theme.glass-accents ? clamp(ta.mouse-x, 13px, 33px) : clamp(ta.mouse-x, 15px, 31px))
+            : (root.visual-checked
+                ? (root.is-glass-active ? 33px : 31px)
+                : (root.is-glass-active ? 13px : 15px));
+        property <length> base-w: root.is-glass-active ? 30px : 24px;
+        property <length> base-h: root.is-glass-active ? 30px : 18px;
+        property <length> stretch-x: (Theme.glass-accents && root.enabled && ta.pressed)
+            ? min(5px, Math.abs(pull-x) * 0.8 + (root.dragging ? 1.5px : 0px))
+            : 0px;
+        property <length> stretch-y: (Theme.glass-accents && root.enabled && ta.pressed)
+            ? min(4px, Math.abs(pull-y) * 0.7)
+            : 0px;
+
+        width: max(0px, base-w + stretch-x - stretch-y * 0.35);
+        height: max(0px, base-h + stretch-y - stretch-x * 0.25);
+        border-radius: self.height / 2;
+        x: scrub-cx + pull-x - self.width / 2;
+        y: (parent.height - self.height) / 2 + pull-y;
+        background: root.is-glass-active ? #FFFFFF18 : #FFFFFF;
+        border-width: root.is-glass-active ? 1.4px : 0.5px;
+        border-color: root.is-glass-active ? #FFFFFFEB : #00000014;
+        drop-shadow-blur: root.is-glass-active ? 10px : (Theme.glass-accents ? 4px : 2px);
+        drop-shadow-offset-y: root.is-glass-active ? 2px : 1px;
+        drop-shadow-color: root.is-glass-active
+            ? #00000050
+            : (Theme.is-dark ? #00000055 : #0F172A30);
+
+        animate x, y, width, height { duration: 260ms; easing: spring(0.34); }
+        animate background, border-color, border-width { duration: 180ms; easing: ease-out; }
+
+        // Resting opaque white capsule surface
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: parent.border-radius;
+            background: #FFFFFF;
+            opacity: root.is-glass-active ? 0.0 : 1.0;
+
+            animate opacity { duration: 160ms; easing: ease-out; }
+        }
+
+        // Translucent Liquid Glass refractive lens + pointer-reactive upper gloss arc
+        Rectangle {
+            property <length> spec-x: (Theme.glass-accents && ta.pressed)
+                ? clamp((ta.mouse-x - (thumb.x + thumb.width / 2)) * 0.20, -3.5px, 3.5px)
+                : 0px;
+            property <length> spec-y: (Theme.glass-accents && ta.pressed)
+                ? clamp((ta.mouse-y - root.height / 2) * 0.16, -1.5px, 2px)
+                : 0px;
+
+            width: 100%;
+            height: 100%;
+            border-radius: parent.border-radius;
+            opacity: root.is-glass-active ? 1.0 : 0.0;
+            background: @linear-gradient(180deg, #FFFFFF7A 0%, #FFFFFF14 44%, #FFFFFF3E 100%);
+            clip: true;
+
+            animate opacity { duration: 160ms; easing: ease-out; }
+
+            // Upper inner gloss highlight arc (shifts subtly toward pointer pull)
+            Rectangle {
+                x: 4px + parent.spec-x;
+                y: 2px + max(-1px, parent.spec-y);
+                width: max(0px, parent.width - 8px);
+                height: 6px;
+                border-radius: 3px;
+                background: @linear-gradient(180deg, #FFFFFFCC 0%, #FFFFFF00 100%);
+            }
+
+            // Subtle lower caustic rim bounce
+            Rectangle {
+                x: 6px - parent.spec-x * 0.5;
+                y: parent.height - 4px;
+                width: max(0px, parent.width - 12px);
+                height: 2px;
+                border-radius: 1px;
+                background: #FFFFFF70;
+            }
+        }
+    }
+
+    ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.toggled(!root.checked); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+                root.drag-preview = root.checked;
+            } else if (ev.kind == PointerEventKind.up) {
+                if (root.dragging) {
+                    root.suppress-next-click = true;
+                    if (Theme.glass-accents) {
+                        root.morphing = true;
+                        morph-timer.restart();
+                    }
+                    if (root.drag-preview != root.checked) {
+                        root.toggled(root.drag-preview);
+                    }
+                }
+                root.dragging = false;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                root.suppress-next-click = false;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (Math.abs(self.mouse-x - self.pressed-x) > 4px) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    if (self.mouse-x > root.width * 0.56) {
+                        root.drag-preview = true;
+                    } else if (self.mouse-x < root.width * 0.44) {
+                        root.drag-preview = false;
+                    }
+                }
+            }
+        }
+        clicked => {
+            if (root.suppress-next-click) {
+                root.suppress-next-click = false;
+            } else {
+                if (Theme.glass-accents) {
+                    root.morphing = true;
+                    morph-timer.restart();
+                }
+                root.toggled(!root.checked);
+            }
+        }
     }
 }
 
@@ -254,22 +1062,28 @@ export component StatusPill inherits Rectangle {
     in property <color> dot-color: Theme.status-ok;
 
     height: 23px;
+    vertical-stretch: 0;
     border-radius: 11.5px;
-    background: root.dot-color.with-alpha(0.14);
+    background: Theme.card-elevated-bg;
     border-width: 1px;
-    border-color: root.dot-color.with-alpha(0.35);
+    border-color: Theme.border-subtle;
 
     HorizontalLayout {
-        padding-left: 8px;
+        height: 100%;
+        padding-left: 9px;
         padding-right: 9px;
         spacing: 6px;
 
-        Rectangle {
-            width: 7px;
-            height: 7px;
-            border-radius: 3.5px;
-            background: root.dot-color;
-            y: (parent.height - self.height) / 2;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.dot-color;
+            }
         }
 
         Text {
@@ -278,6 +1092,8 @@ export component StatusPill inherits Rectangle {
             font-size: Theme.base-font-size - 1.5px;
             font-weight: 500;
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
     }
 }
@@ -289,12 +1105,14 @@ export component MacChip inherits Rectangle {
     callback remove-clicked();
 
     height: 25px;
-    border-radius: 7px;
-    background: Theme.window-bg.with-alpha(0.7);
+    vertical-stretch: 0;
+    border-radius: Theme.control-radius-px;
+    background: Theme.card-elevated-bg;
     border-width: 1px;
     border-color: Theme.border-subtle;
 
     HorizontalLayout {
+        height: 100%;
         padding-left: 9px;
         padding-right: root.removable ? 6px : 9px;
         spacing: 6px;
@@ -307,26 +1125,36 @@ export component MacChip inherits Rectangle {
             vertical-alignment: center;
         }
 
-        if root.removable : rm-ta := TouchArea {
-            width: 16px;
-            height: 16px;
-            y: (parent.height - self.height) / 2;
-            mouse-cursor: pointer;
-            clicked => { root.remove-clicked(); }
+        if root.removable : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
 
-            Rectangle {
+            rm-ta := TouchArea {
                 width: 16px;
                 height: 16px;
-                border-radius: 8px;
-                background: rm-ta.has-hover ? Theme.status-err.with-alpha(0.25) : transparent;
+                mouse-cursor: pointer;
+                clicked => { root.remove-clicked(); }
 
-                Text {
-                    text: "×";
-                    color: rm-ta.has-hover ? Theme.status-err : Theme.text-muted;
-                    font-size: 11px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: rm-ta.has-hover ? Theme.status-err.with-alpha(0.22) : transparent;
+
+                    animate background { duration: 120ms; easing: ease-out; }
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        text: "×";
+                        color: rm-ta.has-hover ? Theme.status-err : Theme.text-muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -346,22 +1174,21 @@ export component AlertBanner inherits Rectangle {
             ? Theme.status-ok
             : (root.severity == "info" ? Theme.accent : Theme.status-warn));
 
+    vertical-stretch: 0;
     border-radius: Theme.card-radius-px;
-    background: root.tone.with-alpha(0.14);
+    background: root.tone.with-alpha(Theme.is-dark ? 0.14 : 0.10);
     border-width: 1px;
-    border-color: root.tone.with-alpha(0.42);
+    border-color: root.tone.with-alpha(Theme.is-dark ? 0.42 : 0.36);
 
     VerticalLayout {
-        padding: 13px;
+        padding: Theme.compact-density ? 11px : 13px;
         spacing: 6px;
 
-        FlexboxLayout {
-            flex-direction: row;
-            flex-wrap: wrap;
-            alignment: space-between;
+        HorizontalLayout {
             spacing: 8px;
 
             Text {
+                horizontal-stretch: 1;
                 text: root.title;
                 color: root.tone;
                 font-size: Theme.base-font-size;
@@ -371,10 +1198,14 @@ export component AlertBanner inherits Rectangle {
                 vertical-alignment: center;
             }
 
-            if root.action-label != "" : MacButton {
-                label: root.action-label;
-                compact: true;
-                clicked => { root.action-clicked(); }
+            if root.action-label != "" : VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                MacButton {
+                    label: root.action-label;
+                    compact: true;
+                    clicked => { root.action-clicked(); }
+                }
             }
         }
 
@@ -393,13 +1224,14 @@ export component KeyValueRow inherits Rectangle {
     in property <bool> monospace: false;
     in property <color> value-color: Theme.text-primary;
 
-    min-height: Math.max(Theme.compact-density ? 22px : 26px, Math.max(lbl.preferred-height, val.preferred-height) + 4px);
+    vertical-stretch: 0;
+    min-height: Math.max(Theme.compact-density ? 21px : 25px, Math.max(lbl.preferred-height, val.preferred-height) + 4px);
     preferred-height: self.min-height;
 
     lbl := Text {
         x: 0px;
         y: 1px;
-        width: 196px;
+        width: 168px;
         text: root.label;
         color: Theme.text-muted;
         font-size: Theme.base-font-size - 0.5px;
@@ -409,14 +1241,15 @@ export component KeyValueRow inherits Rectangle {
     }
 
     val := Text {
-        x: 208px;
+        x: 180px;
         y: 1px;
-        width: Math.max(60px, root.width - 208px);
+        width: Math.max(60px, root.width - 180px);
         text: root.value;
         color: root.value-color;
         font-size: Theme.base-font-size - 0.5px;
         font-family: root.monospace ? "monospace" : "";
         wrap: word-wrap;
+        overflow: elide;
         vertical-alignment: top;
     }
 }
@@ -430,11 +1263,14 @@ export component GlassInput inherits Rectangle {
     callback edited(string);
 
     height: Theme.compact-density ? 30px : 34px;
-    border-radius: 7px;
-    background: Theme.window-bg.with-alpha(0.75);
+    vertical-stretch: 0;
+    border-radius: Theme.control-radius-px;
+    background: Theme.input-bg;
     border-width: 1px;
     border-color: input.has-focus ? Theme.accent : Theme.border-subtle;
     clip: true;
+
+    animate border-color { duration: 120ms; easing: ease-out; }
 
     if root.text == "" && root.placeholder != "" : Text {
         x: 10px;
@@ -456,12 +1292,729 @@ export component GlassInput inherits Rectangle {
         enabled: root.enabled;
         single-line: true;
         color: Theme.text-primary;
-        selection-foreground-color: #FFFFFF;
+        selection-foreground-color: Theme.on-accent;
         selection-background-color: Theme.accent.with-alpha(0.45);
         font-size: Theme.base-font-size - 0.5px;
         font-family: root.monospace ? "monospace" : "";
         vertical-alignment: center;
         accepted => { root.accepted(self.text); }
         edited => { root.edited(self.text); }
+    }
+}
+
+// Unified multi-option macOS Tahoe Liquid Glass sliding selector
+// Always uses pure neutral frosted/crystal Liquid Glass, interactive scrub + rubber-band physics,
+// spring(0.32) bounce release, and an overflow-safe horizontal Flickable track.
+export component SlidingGlassBar inherits VerticalLayout {
+    in property <[RouteOptionItem]> options: [];
+    in property <string> selected-key: "";
+    in property <int> selected-index: -1;
+    in property <bool> prominent: false; // retained for API compatibility; always renders pure neutral glass
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <int> max-inline-count: 99; // retained for API compatibility; overflows pan horizontally
+    callback selected(string);
+    callback selected-idx(int);
+
+    property <int> active-idx: root.selected-index >= 0
+        ? root.selected-index
+        : Theme.route-index(root.options, root.selected-key);
+    property <length> h-pad: root.compact ? 10px : 13px;
+    property <length> bar-h: root.compact
+        ? (Theme.compact-density ? 27px : 29px)
+        : (Theme.compact-density ? 30px : 33px);
+
+    in-out property <bool> morphing: false;
+    in-out property <bool> seg-pressed: false;
+    in-out property <bool> dragging: false;
+    in-out property <bool> suppress-next-click: false;
+    in-out property <int> preview-idx: -1;
+    in-out property <string> drag-commit-key: "";
+    in-out property <length> drag-anchor-x: 0px;
+    in-out property <length> drag-ptr-x: 0px;
+    in-out property <length> drag-ptr-y: 0px;
+    in-out property <length> ind-x: 0px;
+    in-out property <length> ind-w: 0px;
+    property <int> display-idx: (root.seg-pressed && root.dragging && root.preview-idx >= 0)
+        ? root.preview-idx
+        : root.active-idx;
+    property <bool> is-glass-active: Theme.glass-accents && root.enabled && (root.seg-pressed || root.morphing);
+
+    changed display-idx => {
+        if (root.display-idx < 0) {
+            root.ind-w = 0px;
+        }
+    }
+
+    changed options => {
+        if (root.display-idx < 0) {
+            root.ind-w = 0px;
+        }
+        root.dragging = false;
+        root.preview-idx = -1;
+        flick.content-x = 0px;
+    }
+
+    changed ind-x => {
+        if (root.ind-w > 0px && flick.width > 8px && track-row.preferred-width > (flick.width - 8px) + 1px) {
+            let vis-w = flick.width - 8px;
+            if (root.ind-x + flick.content-x < 28px) {
+                flick.content-x = -max(0px, root.ind-x - 28px);
+            } else if (root.ind-x + root.ind-w + flick.content-x > vis-w - 28px) {
+                flick.content-x = max(
+                    -(track-row.preferred-width - vis-w),
+                    -(root.ind-x + root.ind-w + 28px - vis-w)
+                );
+            }
+        }
+    }
+
+    morph-timer := Timer {
+        interval: 220ms;
+        running: root.morphing;
+        triggered => {
+            root.morphing = false;
+        }
+    }
+
+    alignment: start;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    slot := Rectangle {
+        property <bool> has-overflow: root.options.length > 0 && self.width > 0px && track-row.preferred-width > (self.width + 1px);
+        property <length> vis-w: parent.width > 0px
+            ? min(parent.width, track-row.preferred-width)
+            : track-row.preferred-width;
+        visible: root.options.length > 0;
+        vertical-stretch: 0;
+        horizontal-stretch: 0;
+        height: root.options.length > 0 ? (root.bar-h + 12px) : 0px;
+        preferred-width: root.options.length > 0 ? track-row.preferred-width : 0px;
+        min-width: root.options.length > 0 ? min(160px, track-row.preferred-width) : 0px;
+        clip: false;
+
+        flick := Flickable {
+            x: -4px;
+            y: 0px;
+            width: slot.vis-w + 8px;
+            height: root.bar-h + 10px;
+            content-width: track-row.preferred-width + 8px;
+            content-height: root.bar-h + 10px;
+            interactive: slot.has-overflow;
+
+            track := Rectangle {
+                x: 4px;
+                y: 5px;
+                width: track-row.preferred-width;
+                height: root.bar-h;
+                border-radius: self.height / 2;
+                background: Theme.input-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: false;
+
+                // Single continuous floating pure neutral Liquid Glass active pill
+                if root.display-idx >= 0 && root.ind-w > 0px : indicator := Rectangle {
+                    property <length> flex-pad: root.is-glass-active ? 2px : 0px;
+                    property <length> over-l: min(0px, root.drag-ptr-x - 2px);
+                    property <length> over-r: max(0px, root.drag-ptr-x - max(2px, track.width - 2px));
+                    property <length> raw-pull-x: root.dragging
+                        ? (root.drag-ptr-x < 2px ? over-l : (root.drag-ptr-x > track.width - 2px ? over-r : 0px))
+                        : (root.drag-ptr-x - root.drag-anchor-x);
+                    property <length> pull-x: (Theme.glass-accents && root.enabled && root.seg-pressed)
+                        ? clamp(raw-pull-x * 0.22, -4px, 4px)
+                        : 0px;
+                    property <length> pull-y: (Theme.glass-accents && root.enabled && root.seg-pressed)
+                        ? clamp((root.drag-ptr-y - track.height / 2) * 0.18, -3.5px, 3.5px)
+                        : 0px;
+                    property <length> stretch-x: (Theme.glass-accents && root.enabled && root.seg-pressed)
+                        ? min(4px, Math.abs(pull-x) * 0.7 + (root.dragging ? 1.5px : 0px))
+                        : 0px;
+                    property <length> stretch-y: (Theme.glass-accents && root.enabled && root.seg-pressed)
+                        ? min(3px, Math.abs(pull-y) * 0.6)
+                        : 0px;
+
+                    width: min(max(0px, track.width + 4px), max(0px, root.ind-w + flex-pad * 2 + stretch-x - stretch-y * 0.35));
+                    height: max(0px, (parent.height - 4px) + (root.is-glass-active ? 3px : 0px) + stretch-y - stretch-x * 0.25);
+                    x: max(-4px, min(max(-4px, track.width - self.width + 4px), root.ind-x - flex-pad - stretch-x * 0.5 + pull-x));
+                    y: (parent.height - self.height) / 2 + pull-y;
+                    border-radius: self.height / 2;
+                    background: Theme.is-dark
+                        ? (root.is-glass-active ? #353A46 : #2C303A)
+                        : Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.glass-accents
+                        ? (root.is-glass-active
+                            ? (Theme.is-dark ? #FFFFFF52 : #FFFFFFFF)
+                            : (Theme.is-dark ? #FFFFFF30 : #FFFFFFEA))
+                        : Theme.border-strong;
+                    drop-shadow-blur: Theme.glass-accents ? (root.is-glass-active ? 9px : 5px) : 1px;
+                    drop-shadow-offset-y: 1px;
+                    drop-shadow-color: Theme.shadow-color;
+
+                    animate x, y, width, height { duration: 240ms; easing: spring(0.32); }
+                    animate background, border-color, drop-shadow-blur { duration: 160ms; easing: ease-out; }
+
+                    if Theme.glass-accents : Rectangle {
+                        property <length> spec-x: (root.seg-pressed)
+                            ? clamp((root.drag-ptr-x - (indicator.x + indicator.width / 2)) * 0.14, -4px, 4px)
+                            : 0px;
+                        property <length> spec-y: (root.seg-pressed)
+                            ? clamp((root.drag-ptr-y - track.height / 2) * 0.12, -1px, 2px)
+                            : 0px;
+
+                        width: 100%;
+                        height: 100%;
+                        border-radius: parent.border-radius;
+                        clip: true;
+                        background: Theme.is-dark
+                            ? @linear-gradient(180deg, #FFFFFF28 0%, #FFFFFF06 55%, #FFFFFF14 100%)
+                            : @linear-gradient(180deg, #FFFFFFF8 0%, #FFFFFF70 60%, #FFFFFFB0 100%);
+
+                        Rectangle {
+                            x: parent.border-radius * 0.6 + parent.spec-x;
+                            y: 1px + max(0px, parent.spec-y);
+                            width: max(0px, parent.width - parent.border-radius * 1.2);
+                            height: 1px;
+                            background: Theme.is-dark ? #FFFFFF3C : #FFFFFFFF;
+                        }
+                    }
+                }
+
+                track-row := HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding: 2px;
+                    spacing: 2px;
+
+                    for opt[idx] in root.options : seg := Rectangle {
+                        property <bool> is-preview: root.dragging && (
+                            root.options.length == 1
+                            || (idx == 0 && root.drag-ptr-x < self.x + self.width + 1px)
+                            || (idx == root.options.length - 1 && root.drag-ptr-x >= self.x - 1px)
+                            || (idx > 0 && idx < root.options.length - 1 && root.drag-ptr-x >= self.x - 1px && root.drag-ptr-x < self.x + self.width + 1px)
+                        );
+                        property <bool> is-displayed: root.dragging ? self.is-preview : (idx == root.active-idx);
+                        horizontal-stretch: 0;
+                        preferred-width: seg-sizer.preferred-width + root.h-pad * 2;
+                        min-width: self.preferred-width;
+                        border-radius: (root.bar-h - 4px) / 2;
+                        background: (!self.is-displayed && root.enabled)
+                            ? (seg-ta.pressed
+                                ? Theme.card-hover-bg.with-alpha(0.65)
+                                : (seg-ta.has-hover ? Theme.card-hover-bg.with-alpha(0.45) : transparent))
+                            : transparent;
+
+                        animate background { duration: 140ms; easing: ease-out; }
+
+                        seg-sizer := Text {
+                            visible: false;
+                            x: 0px;
+                            y: 0px;
+                            width: 0px;
+                            height: 0px;
+                            text: opt.label;
+                            font-size: root.compact ? (Theme.base-font-size - 1.5px) : (Theme.base-font-size - 0.5px);
+                            font-weight: 600;
+                        }
+
+                        changed is-displayed => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                                root.ind-w = self.width;
+                                root.preview-idx = idx;
+                                root.drag-commit-key = opt.key;
+                            }
+                        }
+                        changed x => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                            }
+                        }
+                        changed width => {
+                            if (self.is-displayed) {
+                                root.ind-w = self.width;
+                            }
+                        }
+                        init => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                                root.ind-w = self.width;
+                                root.preview-idx = idx;
+                                root.drag-commit-key = opt.key;
+                            }
+                        }
+
+                        seg-ta := TouchArea {
+                            enabled: root.enabled;
+                            mouse-cursor: root.enabled ? pointer : default;
+                            changed pressed => {
+                                root.seg-pressed = self.pressed;
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) {
+                                    root.dragging = false;
+                                    root.suppress-next-click = false;
+                                    root.preview-idx = idx;
+                                    root.drag-commit-key = opt.key;
+                                    root.drag-anchor-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-y = seg.y + self.mouse-y;
+                                } else if (ev.kind == PointerEventKind.up) {
+                                    if (root.dragging && root.preview-idx >= 0) {
+                                        root.suppress-next-click = true;
+                                        if (Theme.glass-accents) {
+                                            root.morphing = true;
+                                            morph-timer.restart();
+                                        }
+                                        root.selected(root.drag-commit-key);
+                                        root.selected-idx(root.preview-idx);
+                                    }
+                                    root.dragging = false;
+                                } else if (ev.kind == PointerEventKind.cancel) {
+                                    root.dragging = false;
+                                    root.suppress-next-click = false;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    root.drag-ptr-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-y = seg.y + self.mouse-y;
+                                    if (!slot.has-overflow && Math.abs(root.drag-ptr-x - root.drag-anchor-x) > 5px) {
+                                        root.dragging = true;
+                                    }
+                                }
+                            }
+                            clicked => {
+                                if (root.suppress-next-click) {
+                                    root.suppress-next-click = false;
+                                } else {
+                                    if (Theme.glass-accents) {
+                                        root.morphing = true;
+                                        morph-timer.restart();
+                                    }
+                                    root.selected(opt.key);
+                                    root.selected-idx(idx);
+                                }
+                            }
+                        }
+
+                        seg-lbl := Text {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 100%;
+                            text: opt.label;
+                            color: seg.is-displayed
+                                ? Theme.text-primary
+                                : (seg-ta.has-hover && root.enabled ? Theme.text-primary : Theme.text-secondary);
+                            font-size: root.compact ? (Theme.base-font-size - 1.5px) : (Theme.base-font-size - 0.5px);
+                            font-weight: seg.is-displayed ? 600 : 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+
+                            animate color { duration: 160ms; easing: ease-out; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subtle horizontal overflow indicator bar (only when overflowing)
+        if slot.has-overflow : Rectangle {
+            x: 8px;
+            y: root.bar-h + 9px;
+            width: max(0px, slot.vis-w - 16px);
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.border-subtle;
+
+            Rectangle {
+                x: (-flick.content-x / max(1px, track-row.preferred-width)) * parent.width;
+                y: 0px;
+                width: min(parent.width, max(24px, (slot.vis-w / max(1px, track-row.preferred-width)) * parent.width));
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.text-muted.with-alpha(0.55);
+            }
+        }
+
+        // Neutral glass horizontal scroll nudges (only visible when scrollable in that direction)
+        if slot.has-overflow && flick.content-x < -2px : Rectangle {
+            x: 2px;
+            y: 5px + (root.bar-h - self.height) / 2;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: Theme.is-dark ? #2C303AE8 : #FFFFFFEE;
+            border-width: 1px;
+            border-color: Theme.glass-accents ? (Theme.is-dark ? #FFFFFF38 : #FFFFFF) : Theme.border-strong;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-color;
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    flick.content-x = min(0px, flick.content-x + 150px);
+                }
+            }
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                text: "‹";
+                color: Theme.text-primary;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if slot.has-overflow && (track-row.preferred-width + flick.content-x - slot.vis-w) > 2px : Rectangle {
+            x: max(0px, slot.vis-w - self.width - 2px);
+            y: 5px + (root.bar-h - self.height) / 2;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: Theme.is-dark ? #2C303AE8 : #FFFFFFEE;
+            border-width: 1px;
+            border-color: Theme.glass-accents ? (Theme.is-dark ? #FFFFFF38 : #FFFFFF) : Theme.border-strong;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-color;
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    flick.content-x = max(
+                        -(track-row.preferred-width - slot.vis-w),
+                        flick.content-x - 150px
+                    );
+                }
+            }
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                text: "›";
+                color: Theme.text-primary;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// Unified Liquid Glass sliding bar for the 5 macOS Accent presets
+export component SlidingAccentBar inherits VerticalLayout {
+    in property <string> selected-accent: "blue";
+    callback selected(string);
+
+    property <int> active-idx:
+        root.selected-accent == "blue" ? 0 :
+        root.selected-accent == "indigo" ? 1 :
+        root.selected-accent == "emerald" ? 2 :
+        root.selected-accent == "amber" ? 3 :
+        root.selected-accent == "graphite" ? 4 : -1;
+    property <length> bar-h: Theme.compact-density ? 29px : 32px;
+
+    in-out property <bool> morphing: false;
+    in-out property <bool> seg-pressed: false;
+    in-out property <bool> dragging: false;
+    in-out property <bool> suppress-next-click: false;
+    in-out property <int> preview-idx: -1;
+    in-out property <string> drag-commit-key: "";
+    in-out property <length> drag-anchor-x: 0px;
+    in-out property <length> drag-ptr-x: 0px;
+    in-out property <length> drag-ptr-y: 0px;
+    in-out property <length> ind-x: 0px;
+    in-out property <length> ind-w: 0px;
+    property <int> display-idx: (root.seg-pressed && root.dragging && root.preview-idx >= 0)
+        ? root.preview-idx
+        : root.active-idx;
+    property <bool> is-glass-active: Theme.glass-accents && (root.seg-pressed || root.morphing);
+
+    changed display-idx => {
+        if (root.display-idx < 0) {
+            root.ind-w = 0px;
+        }
+    }
+
+    morph-timer := Timer {
+        interval: 220ms;
+        running: root.morphing;
+        triggered => {
+            root.morphing = false;
+        }
+    }
+
+    alignment: start;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+
+    accent-slot := Rectangle {
+        property <bool> has-overflow: self.width > 0px && row.preferred-width > (self.width + 1px);
+        property <length> vis-w: parent.width > 0px ? min(parent.width, row.preferred-width) : row.preferred-width;
+        vertical-stretch: 0;
+        horizontal-stretch: 0;
+        height: root.bar-h + 10px;
+        preferred-width: row.preferred-width;
+        min-width: min(160px, row.preferred-width);
+        clip: false;
+
+        accent-flick := Flickable {
+            x: -4px;
+            y: 0px;
+            width: accent-slot.vis-w + 8px;
+            height: parent.height;
+            content-width: row.preferred-width + 8px;
+            content-height: parent.height;
+            interactive: accent-slot.has-overflow;
+
+            track := Rectangle {
+                x: 4px;
+                y: 5px;
+                width: row.preferred-width;
+                height: root.bar-h;
+                border-radius: self.height / 2;
+                background: Theme.input-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: false;
+
+                if root.display-idx >= 0 && root.ind-w > 0px : indicator := Rectangle {
+                    property <length> flex-pad: root.is-glass-active ? 2px : 0px;
+                    property <length> over-l: min(0px, root.drag-ptr-x - 2px);
+                    property <length> over-r: max(0px, root.drag-ptr-x - max(2px, track.width - 2px));
+                    property <length> raw-pull-x: root.dragging
+                        ? (root.drag-ptr-x < 2px ? over-l : (root.drag-ptr-x > track.width - 2px ? over-r : 0px))
+                        : (root.drag-ptr-x - root.drag-anchor-x);
+                    property <length> pull-x: (Theme.glass-accents && root.seg-pressed)
+                        ? clamp(raw-pull-x * 0.22, -4px, 4px)
+                        : 0px;
+                    property <length> pull-y: (Theme.glass-accents && root.seg-pressed)
+                        ? clamp((root.drag-ptr-y - track.height / 2) * 0.18, -3.5px, 3.5px)
+                        : 0px;
+                    property <length> stretch-x: (Theme.glass-accents && root.seg-pressed)
+                        ? min(4px, Math.abs(pull-x) * 0.7 + (root.dragging ? 1.5px : 0px))
+                        : 0px;
+                    property <length> stretch-y: (Theme.glass-accents && root.seg-pressed)
+                        ? min(3px, Math.abs(pull-y) * 0.6)
+                        : 0px;
+
+                    width: min(max(0px, track.width + 4px), max(0px, root.ind-w + flex-pad * 2 + stretch-x - stretch-y * 0.35));
+                    height: max(0px, (parent.height - 4px) + (root.is-glass-active ? 3px : 0px) + stretch-y - stretch-x * 0.25);
+                    x: max(-4px, min(max(-4px, track.width - self.width + 4px), root.ind-x - flex-pad - stretch-x * 0.5 + pull-x));
+                    y: (parent.height - self.height) / 2 + pull-y;
+                    border-radius: self.height / 2;
+                    background: Theme.is-dark
+                        ? (root.is-glass-active ? #353A46 : #2C303A)
+                        : Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.glass-accents
+                        ? (root.is-glass-active
+                            ? (Theme.is-dark ? #FFFFFF52 : #FFFFFFFF)
+                            : (Theme.is-dark ? #FFFFFF30 : #FFFFFFEA))
+                        : Theme.border-strong;
+                    drop-shadow-blur: Theme.glass-accents ? (root.is-glass-active ? 9px : 5px) : 1px;
+                    drop-shadow-offset-y: 1px;
+                    drop-shadow-color: Theme.shadow-color;
+
+                    animate x, y, width, height { duration: 240ms; easing: spring(0.32); }
+                    animate background, border-color, drop-shadow-blur { duration: 160ms; easing: ease-out; }
+
+                    if Theme.glass-accents : Rectangle {
+                        property <length> spec-x: root.seg-pressed
+                            ? clamp((root.drag-ptr-x - (indicator.x + indicator.width / 2)) * 0.14, -4px, 4px)
+                            : 0px;
+                        property <length> spec-y: root.seg-pressed
+                            ? clamp((root.drag-ptr-y - track.height / 2) * 0.12, -1px, 2px)
+                            : 0px;
+
+                        width: 100%;
+                        height: 100%;
+                        border-radius: parent.border-radius;
+                        clip: true;
+                        background: Theme.is-dark
+                            ? @linear-gradient(180deg, #FFFFFF28 0%, #FFFFFF06 55%, #FFFFFF14 100%)
+                            : @linear-gradient(180deg, #FFFFFFF8 0%, #FFFFFF70 60%, #FFFFFFB0 100%);
+
+                        Rectangle {
+                            x: parent.border-radius * 0.6 + parent.spec-x;
+                            y: 1px + max(0px, parent.spec-y);
+                            width: max(0px, parent.width - parent.border-radius * 1.2);
+                            height: 1px;
+                            background: Theme.is-dark ? #FFFFFF3C : #FFFFFFFF;
+                        }
+                    }
+                }
+
+                row := HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding: 2px;
+                    spacing: 2px;
+
+                    for item[idx] in [
+                        { key: "blue", label: "Blue", swatch: #0A84FF },
+                        { key: "indigo", label: "Indigo", swatch: #5E5CE6 },
+                        { key: "emerald", label: "Emerald", swatch: #30D158 },
+                        { key: "amber", label: "Amber", swatch: #FF9F0A },
+                        { key: "graphite", label: "Graphite", swatch: #8E8E93 },
+                    ] : seg := Rectangle {
+                        property <bool> is-preview: root.dragging && (
+                            (idx == 0 && root.drag-ptr-x < self.x + self.width + 1px)
+                            || (idx == 4 && root.drag-ptr-x >= self.x - 1px)
+                            || (idx > 0 && idx < 4 && root.drag-ptr-x >= self.x - 1px && root.drag-ptr-x < self.x + self.width + 1px)
+                        );
+                        property <bool> is-displayed: root.dragging ? self.is-preview : (idx == root.active-idx);
+                        horizontal-stretch: 0;
+                        preferred-width: accent-sizer.preferred-width + 32px;
+                        min-width: self.preferred-width;
+                        border-radius: (track.height - 4px) / 2;
+                        background: !self.is-displayed
+                            ? (ta.pressed
+                                ? Theme.card-hover-bg.with-alpha(0.65)
+                                : (ta.has-hover ? Theme.card-hover-bg.with-alpha(0.45) : transparent))
+                            : transparent;
+
+                        animate background { duration: 140ms; easing: ease-out; }
+
+                        accent-sizer := Text {
+                            visible: false;
+                            x: 0px;
+                            y: 0px;
+                            width: 0px;
+                            height: 0px;
+                            text: item.label;
+                            font-size: Theme.base-font-size - 1.5px;
+                            font-weight: 600;
+                        }
+
+                        changed is-displayed => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                                root.ind-w = self.width;
+                                root.preview-idx = idx;
+                                root.drag-commit-key = item.key;
+                            }
+                        }
+                        changed x => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                            }
+                        }
+                        changed width => {
+                            if (self.is-displayed) {
+                                root.ind-w = self.width;
+                            }
+                        }
+                        init => {
+                            if (self.is-displayed) {
+                                root.ind-x = self.x;
+                                root.ind-w = self.width;
+                                root.preview-idx = idx;
+                                root.drag-commit-key = item.key;
+                            }
+                        }
+
+                        ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed pressed => {
+                                root.seg-pressed = self.pressed;
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) {
+                                    root.dragging = false;
+                                    root.suppress-next-click = false;
+                                    root.preview-idx = idx;
+                                    root.drag-commit-key = item.key;
+                                    root.drag-anchor-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-y = seg.y + self.mouse-y;
+                                } else if (ev.kind == PointerEventKind.up) {
+                                    if (root.dragging && root.preview-idx >= 0) {
+                                        root.suppress-next-click = true;
+                                        if (Theme.glass-accents) {
+                                            root.morphing = true;
+                                            morph-timer.restart();
+                                        }
+                                        root.selected(root.drag-commit-key);
+                                    }
+                                    root.dragging = false;
+                                } else if (ev.kind == PointerEventKind.cancel) {
+                                    root.dragging = false;
+                                    root.suppress-next-click = false;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    root.drag-ptr-x = seg.x + self.mouse-x;
+                                    root.drag-ptr-y = seg.y + self.mouse-y;
+                                    if (!accent-slot.has-overflow && Math.abs(root.drag-ptr-x - root.drag-anchor-x) > 5px) {
+                                        root.dragging = true;
+                                    }
+                                }
+                            }
+                            clicked => {
+                                if (root.suppress-next-click) {
+                                    root.suppress-next-click = false;
+                                } else {
+                                    if (Theme.glass-accents) {
+                                        root.morphing = true;
+                                        morph-timer.restart();
+                                    }
+                                    root.selected(item.key);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Rectangle {
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: item.swatch;
+                                    border-width: 1px;
+                                    border-color: Theme.is-dark ? #FFFFFF55 : #00000024;
+                                }
+                            }
+
+                            lbl := Text {
+                                preferred-width: accent-sizer.preferred-width;
+                                min-width: self.preferred-width;
+                                text: item.label;
+                                color: seg.is-displayed
+                                    ? Theme.text-primary
+                                    : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                                font-size: Theme.base-font-size - 1.5px;
+                                font-weight: seg.is-displayed ? 600 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                animate color { duration: 160ms; easing: ease-out; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

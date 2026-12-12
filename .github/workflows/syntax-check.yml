@@ -80,10 +80,10 @@ jobs:
         run: cargo fmt --manifest-path ui/Cargo.toml --all -- --check
 
       - name: Run Clippy across workspace
-        run: cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets --release --locked -- -D warnings
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path ui/Cargo.toml --workspace --locked
+        run: cargo test --manifest-path ui/Cargo.toml --workspace --release --locked
 
       - name: Build stripped release binaries
         run: |

@@ -7,6 +7,7 @@ import {
     MacButton,
     MacSwitch,
     SectionHeader,
+    SlidingGlassBar,
     StatusPill,
 } from "../components.slint";
 
@@ -25,6 +26,7 @@ export component AppsView inherits VerticalLayout {
 
     in property <[DesktopAppItem]> apps: [];
     in property <[RouteOptionItem]> route-options: []; // global, direct, offline, <profiles>
+    in property <[RouteOptionItem]> default-route-options: []; // "", global, direct, offline, <profiles>
     in property <int> total-apps-count: 0;
 
     callback set-follow-global(bool);
@@ -34,7 +36,7 @@ export component AppsView inherits VerticalLayout {
     callback search-changed(string);
     callback filter-changed(int);
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.follow-global : AlertBanner {
         severity: "info";
@@ -45,37 +47,40 @@ export component AppsView inherits VerticalLayout {
     // Policy & Resync Controls
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "Desktop Launch & Wrapper Control";
-                        color: Theme.text-primary;
-                        font-size: Theme.base-font-size + 0.5px;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Desktop apps, Flatpaks, AppImages, and terminals route via vpn-run wrappers. Already-running apps must be closed and reopened to change routes.";
-                        color: Theme.text-secondary;
-                        font-size: Theme.base-font-size - 1px;
-                        wrap: word-wrap;
-                    }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Desktop Launch & Wrapper Control";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                MacButton {
-                    label: root.resync-busy ? "Resyncing…" : "Resync Wrappers";
-                    primary: true;
-                    enabled: !root.resync-busy;
-                    clicked => { root.resync-wrappers(); }
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    MacButton {
+                        label: root.resync-busy ? "Resyncing…" : "Resync Wrappers";
+                        primary: true;
+                        enabled: !root.resync-busy;
+                        clicked => { root.resync-wrappers(); }
+                    }
                 }
+            }
+
+            Text {
+                text: "Desktop apps, Flatpaks, AppImages, and terminals route via vpn-run wrappers. Already-running apps must be closed and reopened to change routes.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
             }
 
             FlexboxLayout {
@@ -86,10 +91,14 @@ export component AppsView inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked: root.follow-global;
-                        enabled: root.daemon-online;
-                        toggled(val) => { root.set-follow-global(val); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.follow-global;
+                            enabled: root.daemon-online;
+                            toggled(val) => { root.set-follow-global(val); }
+                        }
                     }
                     Text {
                         text: "Follow Global VPN";
@@ -101,10 +110,14 @@ export component AppsView inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked: root.always-open-picker;
-                        enabled: root.daemon-online && !root.follow-global;
-                        toggled(val) => { root.set-always-open-picker(val); }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.always-open-picker;
+                            enabled: root.daemon-online && !root.follow-global;
+                            toggled(val) => { root.set-always-open-picker(val); }
+                        }
                     }
                     Text {
                         text: "Always Open Route Picker";
@@ -127,7 +140,7 @@ export component AppsView inherits VerticalLayout {
     // Custom / CLI App Default Card
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 8px;
 
             SectionHeader { text: "ADD CUSTOM APP ID / CLI BINARY"; }
@@ -161,7 +174,7 @@ export component AppsView inherits VerticalLayout {
     // Search & Filter Card
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
             Text {
@@ -172,34 +185,18 @@ export component AppsView inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                spacing: 6px;
-
-                MacButton {
-                    label: "All";
-                    compact: true;
-                    active-pill: root.filter-mode == 0;
-                    clicked => { root.filter-changed(0); }
-                }
-                MacButton {
-                    label: "Saved Defaults";
-                    compact: true;
-                    active-pill: root.filter-mode == 1;
-                    clicked => { root.filter-changed(1); }
-                }
-                MacButton {
-                    label: "Running Now";
-                    compact: true;
-                    active-pill: root.filter-mode == 2;
-                    clicked => { root.filter-changed(2); }
-                }
-                MacButton {
-                    label: "Unwrapped";
-                    compact: true;
-                    active-pill: root.filter-mode == 3;
-                    clicked => { root.filter-changed(3); }
+            SlidingGlassBar {
+                options: [
+                    { key: "0", label: "All" },
+                    { key: "1", label: "Saved Defaults" },
+                    { key: "2", label: "Running Now" },
+                    { key: "3", label: "Unwrapped" },
+                ];
+                selected-index: root.filter-mode;
+                compact: true;
+                selected-idx(m) => {
+                    root.filter-mode = m;
+                    root.filter-changed(m);
                 }
             }
 
@@ -216,8 +213,9 @@ export component AppsView inherits VerticalLayout {
             }
 
             for app in root.apps : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: app.active-mismatch ? Theme.status-warn.with-alpha(0.55) : Theme.border-subtle;
 
@@ -225,54 +223,50 @@ export component AppsView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 8px;
 
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: app.name + "  [" + app.app-id + "]";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        if app.comment != "" : Text {
+                            text: app.comment;
+                            color: Theme.text-muted;
+                            font-size: Theme.base-font-size - 1.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
+                        alignment: start;
+                        spacing: 6px;
 
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: app.name + "  [" + app.app-id + "]";
-                                color: Theme.text-primary;
-                                font-size: Theme.base-font-size;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                            }
-                            if app.comment != "" : Text {
-                                text: app.comment;
-                                color: Theme.text-muted;
-                                font-size: Theme.base-font-size - 1.5px;
-                                wrap: word-wrap;
-                            }
+                        StatusPill {
+                            text: app.is-wrapped ? "Wrapped" : (app.source == "Custom" ? "Custom / CLI" : "Unwrapped");
+                            dot-color: app.is-wrapped ? Theme.status-ok : Theme.status-warn;
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-
-                            StatusPill {
-                                text: app.is-wrapped ? "Wrapped" : (app.source == "Custom" ? "Custom / CLI" : "Unwrapped");
-                                dot-color: app.is-wrapped ? Theme.status-ok : Theme.status-warn;
-                            }
-                            if app.is-flatpak : StatusPill {
-                                text: "Flatpak";
-                                dot-color: Theme.accent;
-                            }
-                            if app.is-appimage : StatusPill {
-                                text: "AppImage";
-                                dot-color: Theme.accent;
-                            }
-                            if app.is-terminal : StatusPill {
-                                text: "Terminal";
-                                dot-color: Theme.accent;
-                            }
-                            if app.active-route != "" : StatusPill {
-                                text: "Running: " + app.active-route;
-                                dot-color: app.active-mismatch ? Theme.status-warn : Theme.status-ok;
-                            }
+                        if app.is-flatpak : StatusPill {
+                            text: "Flatpak";
+                            dot-color: Theme.accent;
+                        }
+                        if app.is-appimage : StatusPill {
+                            text: "AppImage";
+                            dot-color: Theme.accent;
+                        }
+                        if app.is-terminal : StatusPill {
+                            text: "Terminal";
+                            dot-color: Theme.accent;
+                        }
+                        if app.active-route != "" : StatusPill {
+                            text: "Running: " + app.active-route;
+                            dot-color: app.active-mismatch ? Theme.status-warn : Theme.status-ok;
                         }
                     }
 
@@ -283,27 +277,13 @@ export component AppsView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
 
-                    FlexboxLayout {
-                        flex-direction: row;
-                        flex-wrap: wrap;
-                        spacing: 6px;
-                        alignment: start;
-
-                        MacButton {
-                            label: "Ask (Unset)";
-                            compact: true;
-                            active-pill: app.saved-default == "";
-                            enabled: root.daemon-online;
-                            clicked => { root.set-app-default(app.app-id, ""); }
-                        }
-
-                        for opt in root.route-options : MacButton {
-                            label: opt.label;
-                            compact: true;
-                            active-pill: app.saved-default == opt.key;
-                            enabled: root.daemon-online;
-                            clicked => { root.set-app-default(app.app-id, opt.key); }
-                        }
+                    SlidingGlassBar {
+                        options: root.default-route-options;
+                        selected-key: app.saved-default;
+                        compact: true;
+                        prominent: true;
+                        enabled: root.daemon-online;
+                        selected(r) => { root.set-app-default(app.app-id, r); }
                     }
                 }
             }

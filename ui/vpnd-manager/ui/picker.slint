@@ -18,6 +18,14 @@ export component RoutePickerWindow inherits Window {
     in-out property <string> error-text: "";
     in-out property <bool> busy: false;
     in-out property <[PickerRouteItem]> routes: [];
+    in-out property <int> focused-idx: 0;
+    in-out property <int> hovered-idx: -1;
+    property <int> highlight-idx: root.hovered-idx >= 0 ? root.hovered-idx : root.focused-idx;
+
+    changed routes => {
+        root.focused-idx = 0;
+        root.hovered-idx = -1;
+    }
 
     callback route-selected(string);
     callback toggle-default(string, bool);
@@ -33,17 +41,33 @@ export component RoutePickerWindow inherits Window {
                 root.cancelled();
                 return accept;
             }
+            if event.text == Key.DownArrow && root.routes.length > 0 {
+                root.hovered-idx = -1;
+                root.focused-idx = Math.min(root.routes.length - 1, root.focused-idx + 1);
+                return accept;
+            }
+            if event.text == Key.UpArrow && root.routes.length > 0 {
+                root.hovered-idx = -1;
+                root.focused-idx = Math.max(0, root.focused-idx - 1);
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == "\n") && !root.busy && root.routes.length > 0 && root.highlight-idx >= 0 && root.highlight-idx < root.routes.length {
+                root.route-selected(root.routes[root.highlight-idx].key);
+                return accept;
+            }
             return reject;
         }
 
         frame := Rectangle {
-            width: 100%;
-            height: 100%;
+            width: max(root.min-width, parent.width);
+            height: max(root.min-height, parent.height);
             border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
             background: Theme.window-bg;
             border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
-            border-color: Theme.border-subtle;
-            backdrop-blur: Theme.backdrop-blur-px;
+            border-color: Theme.ssd-mode
+                ? transparent
+                : (Theme.glass-accents ? Theme.rim-highlight : Theme.border-subtle);
+            backdrop-blur: (Theme.glass-accents && Theme.window-opacity < 0.999) ? Theme.backdrop-blur-px : 0px;
             clip: true;
 
             VerticalLayout {
@@ -54,6 +78,14 @@ export component RoutePickerWindow inherits Window {
                 Rectangle {
                     height: 54px;
                     background: Theme.sidebar-bg;
+
+                    if Theme.glass-accents : Rectangle {
+                        x: Theme.window-radius-px;
+                        y: 1px;
+                        width: max(0px, parent.width - Theme.window-radius-px * 2);
+                        height: 1px;
+                        background: Theme.rim-highlight;
+                    }
 
                     HorizontalLayout {
                         width: 100%;
@@ -160,85 +192,179 @@ export component RoutePickerWindow inherits Window {
                                     wrap: word-wrap;
                                 }
 
-                                for opt in root.routes : HorizontalLayout {
-                                    spacing: 8px;
-                                    height: 36px;
+                                if root.routes.length > 0 : rows-area := Rectangle {
+                                    vertical-stretch: 0;
+                                    height: rows-col.preferred-height;
+                                    clip: false;
 
-                                    route-btn := Rectangle {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        height: 36px;
-                                        border-radius: 8px;
-                                        background: btn-ta.pressed
-                                            ? Theme.accent.with-alpha(0.28)
-                                            : (btn-ta.has-hover
-                                                ? Theme.card-hover-bg
-                                                : (opt.is-default ? Theme.accent.with-alpha(0.14) : Theme.window-bg.with-alpha(0.75)));
-                                        border-width: 1px;
-                                        border-color: opt.is-default ? Theme.accent.with-alpha(0.55) : Theme.border-subtle;
+                                    rows-col := VerticalLayout {
+                                        width: 100%;
+                                        height: 100%;
+                                        spacing: 7px;
 
-                                        btn-ta := TouchArea {
-                                            enabled: !root.busy;
-                                            mouse-cursor: pointer;
-                                            clicked => { root.route-selected(opt.key); }
-                                        }
-
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
+                                        for opt[idx] in root.routes : HorizontalLayout {
                                             spacing: 8px;
+                                            height: 36px;
 
-                                            Rectangle {
-                                                horizontal-stretch: 0;
-                                                width: 58px;
-                                                height: 20px;
-                                                y: (parent.height - self.height) / 2;
-                                                border-radius: 5px;
-                                                background: opt.badge == "VPN"
-                                                    ? Theme.status-ok.with-alpha(0.18)
-                                                    : (opt.badge == "DIRECT"
-                                                        ? Theme.accent.with-alpha(0.18)
-                                                        : (opt.badge == "OFFLINE"
-                                                            ? Theme.status-err.with-alpha(0.18)
-                                                            : Theme.text-muted.with-alpha(0.18)));
+                                            route-btn := Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                height: 36px;
+                                                border-radius: Theme.control-radius-px;
+                                                background: btn-ta.pressed
+                                                    ? Theme.card-hover-bg
+                                                    : (opt.is-default
+                                                        ? (Theme.is-dark ? #2C303A : Theme.card-bg)
+                                                        : Theme.card-elevated-bg);
+                                                border-width: 1px;
+                                                border-color: opt.is-default
+                                                    ? (Theme.glass-accents ? Theme.rim-highlight : Theme.border-strong)
+                                                    : Theme.border-subtle;
 
-                                                Text {
-                                                    text: opt.badge;
-                                                    color: opt.badge == "VPN"
-                                                        ? Theme.status-ok
-                                                        : (opt.badge == "DIRECT"
-                                                            ? Theme.accent-hover
-                                                            : (opt.badge == "OFFLINE" ? Theme.status-err : Theme.text-secondary));
-                                                    font-size: 9.5px;
-                                                    font-weight: 700;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                                if opt.is-default && Theme.glass-accents : Rectangle {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    border-radius: parent.border-radius;
+                                                    clip: true;
+                                                    background: Theme.is-dark
+                                                        ? @linear-gradient(180deg, #FFFFFF1E 0%, #FFFFFF04 60%, #FFFFFF0E 100%)
+                                                        : @linear-gradient(180deg, #FFFFFFA0 0%, #FFFFFF28 60%, #FFFFFF48 100%);
+                                                }
+
+                                                btn-ta := TouchArea {
+                                                    enabled: !root.busy;
+                                                    mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.hovered-idx = idx;
+                                                            root.focused-idx = idx;
+                                                        } else if (root.hovered-idx == idx) {
+                                                            root.hovered-idx = -1;
+                                                        }
+                                                    }
+                                                    clicked => { root.route-selected(opt.key); }
+                                                }
+
+                                                HorizontalLayout {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
+                                                    spacing: 8px;
+
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 0;
+                                                        alignment: center;
+
+                                                        Rectangle {
+                                                            width: 58px;
+                                                            height: 20px;
+                                                            border-radius: 10px;
+                                                            background: opt.badge == "VPN"
+                                                                ? Theme.status-ok.with-alpha(Theme.is-dark ? 0.18 : 0.14)
+                                                                : (opt.badge == "DIRECT"
+                                                                    ? Theme.accent.with-alpha(Theme.is-dark ? 0.18 : 0.13)
+                                                                    : (opt.badge == "OFFLINE"
+                                                                        ? Theme.status-err.with-alpha(Theme.is-dark ? 0.18 : 0.13)
+                                                                        : Theme.text-muted.with-alpha(0.16)));
+                                                            border-width: 1px;
+                                                            border-color: opt.badge == "VPN"
+                                                                ? Theme.status-ok.with-alpha(0.30)
+                                                                : (opt.badge == "DIRECT"
+                                                                    ? Theme.accent.with-alpha(0.30)
+                                                                    : (opt.badge == "OFFLINE"
+                                                                        ? Theme.status-err.with-alpha(0.30)
+                                                                        : Theme.border-subtle));
+
+                                                            Text {
+                                                                x: 0px;
+                                                                y: 0px;
+                                                                width: 100%;
+                                                                height: 100%;
+                                                                text: opt.badge;
+                                                                color: opt.badge == "VPN"
+                                                                    ? Theme.status-ok
+                                                                    : (opt.badge == "DIRECT"
+                                                                        ? Theme.accent
+                                                                        : (opt.badge == "OFFLINE" ? Theme.status-err : Theme.text-secondary));
+                                                                font-size: 9.5px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: opt.label;
+                                                        color: Theme.text-primary;
+                                                        font-size: Theme.base-font-size - 0.5px;
+                                                        font-weight: opt.is-default ? 600 : 500;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
                                                 }
                                             }
 
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                text: opt.label;
-                                                color: Theme.text-primary;
-                                                font-size: Theme.base-font-size - 0.5px;
-                                                font-weight: opt.is-default ? 600 : 500;
-                                                vertical-alignment: center;
-                                                overflow: elide;
+                                            VerticalLayout {
+                                                width: 96px;
+                                                horizontal-stretch: 0;
+                                                alignment: center;
+
+                                                MacButton {
+                                                    width: 100%;
+                                                    label: opt.is-default ? "Default ✓" : "Default";
+                                                    compact: true;
+                                                    pill: true;
+                                                    active-pill: opt.is-default;
+                                                    enabled: !root.busy;
+                                                    clicked => { root.toggle-default(opt.key, !opt.is-default); }
+                                                }
                                             }
                                         }
                                     }
 
-                                    VerticalLayout {
-                                        horizontal-stretch: 0;
-                                        alignment: center;
+                                    // Smooth gliding Liquid Glass hover/keyboard highlight capsule over active route row
+                                    if root.highlight-idx >= 0 && root.highlight-idx < root.routes.length : Rectangle {
+                                        x: 0px;
+                                        y: root.highlight-idx * 43px;
+                                        width: max(0px, parent.width - 104px);
+                                        height: 36px;
+                                        border-radius: Theme.control-radius-px;
+                                        background: Theme.glass-accents
+                                            ? (Theme.is-dark ? #FFFFFF12 : #FFFFFF38)
+                                            : (Theme.is-dark ? #FFFFFF0C : #00000008);
+                                        border-width: 1.5px;
+                                        border-color: Theme.glass-accents
+                                            ? (Theme.is-dark ? #FFFFFF66 : #FFFFFFF5)
+                                            : Theme.border-strong;
+                                        drop-shadow-blur: Theme.glass-accents ? 10px : 1px;
+                                        drop-shadow-offset-y: 2px;
+                                        drop-shadow-color: Theme.shadow-color;
 
-                                        MacButton {
-                                            label: opt.is-default ? "Default ✓" : "Default";
-                                            compact: true;
-                                            active-pill: opt.is-default;
-                                            enabled: !root.busy;
-                                            clicked => { root.toggle-default(opt.key, !opt.is-default); }
+                                        animate y { duration: 180ms; easing: cubic-bezier(0.33, 1.0, 0.68, 1.0); }
+                                        animate border-color, background { duration: 140ms; easing: ease-out; }
+
+                                        if Theme.glass-accents : Rectangle {
+                                            width: 100%;
+                                            height: 100%;
+                                            border-radius: parent.border-radius;
+                                            clip: true;
+                                            background: Theme.is-dark
+                                                ? @linear-gradient(180deg, #FFFFFF22 0%, #FFFFFF00 50%, #FFFFFF0A 100%)
+                                                : @linear-gradient(180deg, #FFFFFF85 0%, #FFFFFF10 55%, #FFFFFF30 100%);
+
+                                            Rectangle {
+                                                x: parent.border-radius * 0.6;
+                                                y: 1px;
+                                                width: max(0px, parent.width - parent.border-radius * 1.2);
+                                                height: 1px;
+                                                background: Theme.is-dark ? #FFFFFF48 : #FFFFFFEE;
+                                            }
                                         }
                                     }
                                 }
@@ -249,19 +375,28 @@ export component RoutePickerWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
 
-                        StatusPill {
-                            text: "Global: " + root.effective-global;
-                            dot-color: root.effective-global == "offline"
-                                ? Theme.status-err
-                                : (root.effective-global == "direct" ? Theme.status-warn : Theme.status-ok);
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            StatusPill {
+                                text: "Global: " + root.effective-global;
+                                dot-color: root.effective-global == "offline"
+                                    ? Theme.status-err
+                                    : (root.effective-global == "direct" ? Theme.status-warn : Theme.status-ok);
+                            }
                         }
 
                         Rectangle { horizontal-stretch: 1; }
 
-                        MacButton {
-                            label: "Cancel (Esc)";
-                            compact: true;
-                            clicked => { root.cancelled(); }
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            MacButton {
+                                label: "Cancel (Esc)";
+                                compact: true;
+                                pill: true;
+                                clicked => { root.cancelled(); }
+                            }
                         }
                     }
                 }

@@ -11,6 +11,7 @@ import {
     MacButton,
     MacSwitch,
     SectionHeader,
+    SlidingGlassBar,
     StatusPill,
 } from "../components.slint";
 
@@ -44,7 +45,7 @@ export component ServicesView inherits VerticalLayout {
     callback filter-changed(int);
     callback open-external-tab();
 
-    spacing: 14px;
+    spacing: Theme.compact-density ? 11px : 14px;
 
     if root.services-error != "" : AlertBanner {
         severity: "err";
@@ -75,39 +76,42 @@ export component ServicesView inherits VerticalLayout {
     // Header & Telemetry Summary
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "Background Services Routing";
-                        color: Theme.text-primary;
-                        font-size: Theme.base-font-size + 0.5px;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Dynamically discovers systemd services attempting outbound connections (allowed or blocked). Unconfigured services are default-deny; Global currently resolves to '" + root.effective-global + "'.";
-                        color: Theme.text-secondary;
-                        font-size: Theme.base-font-size - 1px;
-                        wrap: word-wrap;
-                    }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Background Services Routing";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                StatusPill {
-                    text: !root.daemon-online
-                        ? "Daemon Offline"
-                        : (root.ebpf-active ? "eBPF Discovery Active" : "eBPF Monitor Fallback");
-                    dot-color: !root.daemon-online
-                        ? Theme.status-err
-                        : (root.ebpf-active ? Theme.status-ok : Theme.status-warn);
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: !root.daemon-online
+                            ? "Daemon Offline"
+                            : (root.ebpf-active ? "eBPF Discovery Active" : "eBPF Monitor Fallback");
+                        dot-color: !root.daemon-online
+                            ? Theme.status-err
+                            : (root.ebpf-active ? Theme.status-ok : Theme.status-warn);
+                    }
                 }
+            }
+
+            Text {
+                text: "Dynamically discovers systemd services attempting outbound connections (allowed or blocked). Unconfigured services are default-deny; Global currently resolves to '" + root.effective-global + "'.";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
             }
 
             FlexboxLayout {
@@ -118,10 +122,14 @@ export component ServicesView inherits VerticalLayout {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    MacSwitch {
-                        checked: root.auto-restart-on-change;
-                        enabled: root.daemon-online && !root.admin-busy;
-                        toggled(val) => { root.auto-restart-on-change = val; }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacSwitch {
+                            checked: root.auto-restart-on-change;
+                            enabled: root.daemon-online && !root.admin-busy;
+                            toggled(val) => { root.auto-restart-on-change = val; }
+                        }
                     }
                     Text {
                         text: "Restart unit automatically when changing policy";
@@ -144,7 +152,7 @@ export component ServicesView inherits VerticalLayout {
     // Manual Service Enrollment
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 8px;
 
             SectionHeader { text: "ENROLL SYSTEMD SERVICE MANUALLY"; }
@@ -186,7 +194,7 @@ export component ServicesView inherits VerticalLayout {
     // Discovered & Configured Controllable Services
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
             Text {
@@ -197,40 +205,19 @@ export component ServicesView inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                spacing: 6px;
-
-                MacButton {
-                    label: "All";
-                    compact: true;
-                    active-pill: root.filter-mode == 0;
-                    clicked => { root.filter-changed(0); }
-                }
-                MacButton {
-                    label: "Configured";
-                    compact: true;
-                    active-pill: root.filter-mode == 1;
-                    clicked => { root.filter-changed(1); }
-                }
-                MacButton {
-                    label: "Observed";
-                    compact: true;
-                    active-pill: root.filter-mode == 2;
-                    clicked => { root.filter-changed(2); }
-                }
-                MacButton {
-                    label: "Blocked";
-                    compact: true;
-                    active-pill: root.filter-mode == 3;
-                    clicked => { root.filter-changed(3); }
-                }
-                MacButton {
-                    label: "Needs Restart";
-                    compact: true;
-                    active-pill: root.filter-mode == 4;
-                    clicked => { root.filter-changed(4); }
+            SlidingGlassBar {
+                options: [
+                    { key: "0", label: "All" },
+                    { key: "1", label: "Configured" },
+                    { key: "2", label: "Observed" },
+                    { key: "3", label: "Blocked" },
+                    { key: "4", label: "Needs Restart" },
+                ];
+                selected-index: root.filter-mode;
+                compact: true;
+                selected-idx(m) => {
+                    root.filter-mode = m;
+                    root.filter-changed(m);
                 }
             }
 
@@ -250,8 +237,9 @@ export component ServicesView inherits VerticalLayout {
             }
 
             for svc in root.services : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: (svc.needs-restart || svc.profile-missing)
                     ? Theme.status-warn.with-alpha(0.6)
@@ -261,61 +249,57 @@ export component ServicesView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 8px;
 
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: svc.unit;
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size;
+                            font-weight: 600;
+                            font-family: "monospace";
+                            wrap: word-wrap;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "Unit: " + svc.active-state
+                                + "  ·  Active Route: " + svc.active-route
+                                + (svc.dropin-present ? "  ·  90-vpnd-route.conf" : "  ·  Default-Deny");
+                            color: Theme.text-muted;
+                            font-size: Theme.base-font-size - 1.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
+                        alignment: start;
+                        spacing: 6px;
 
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: svc.unit;
-                                color: Theme.text-primary;
-                                font-size: Theme.base-font-size;
-                                font-weight: 600;
-                                font-family: "monospace";
-                                wrap: word-wrap;
-                            }
-                            Text {
-                                text: "Unit: " + svc.active-state
-                                    + "  ·  Active Route: " + svc.active-route
-                                    + (svc.dropin-present ? "  ·  90-vpnd-route.conf" : "  ·  Default-Deny");
-                                color: Theme.text-muted;
-                                font-size: Theme.base-font-size - 1.5px;
-                                wrap: word-wrap;
-                            }
+                        StatusPill {
+                            text: svc.policy == "global"
+                                ? ("Policy: global → " + svc.effective-target)
+                                : ("Policy: " + svc.policy);
+                            dot-color: svc.effective-target == "block"
+                                ? Theme.status-err
+                                : (svc.effective-target == "direct" ? Theme.accent : Theme.status-ok);
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-
-                            StatusPill {
-                                text: svc.policy == "global"
-                                    ? ("Policy: global → " + svc.effective-target)
-                                    : ("Policy: " + svc.policy);
-                                dot-color: svc.effective-target == "block"
-                                    ? Theme.status-err
-                                    : (svc.effective-target == "direct" ? Theme.accent : Theme.status-ok);
-                            }
-                            if svc.needs-restart : StatusPill {
-                                text: "Needs Restart";
-                                dot-color: Theme.status-warn;
-                            }
-                            if svc.profile-missing : StatusPill {
-                                text: "Profile Missing (Blocked)";
-                                dot-color: Theme.status-err;
-                            }
-                            if svc.allowed-attempts > 0 : StatusPill {
-                                text: "Allowed: " + svc.allowed-attempts;
-                                dot-color: Theme.status-ok;
-                            }
-                            if svc.blocked-attempts > 0 : StatusPill {
-                                text: "Blocked: " + svc.blocked-attempts;
-                                dot-color: Theme.status-err;
-                            }
+                        if svc.needs-restart : StatusPill {
+                            text: "Needs Restart";
+                            dot-color: Theme.status-warn;
+                        }
+                        if svc.profile-missing : StatusPill {
+                            text: "Profile Missing (Blocked)";
+                            dot-color: Theme.status-err;
+                        }
+                        if svc.allowed-attempts > 0 : StatusPill {
+                            text: "Allowed: " + svc.allowed-attempts;
+                            dot-color: Theme.status-ok;
+                        }
+                        if svc.blocked-attempts > 0 : StatusPill {
+                            text: "Blocked: " + svc.blocked-attempts;
+                            dot-color: Theme.status-err;
                         }
                     }
 
@@ -338,21 +322,22 @@ export component ServicesView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
 
-                    FlexboxLayout {
+                    SlidingGlassBar {
+                        options: root.service-route-options;
+                        selected-key: svc.policy;
+                        compact: true;
+                        prominent: true;
+                        enabled: root.daemon-online && !root.admin-busy;
+                        selected(pol) => {
+                            root.set-service-policy(svc.unit, pol, root.auto-restart-on-change);
+                        }
+                    }
+
+                    if (svc.active-state == "active" || svc.needs-restart || svc.policy != "block" || svc.dropin-present) : FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
                         spacing: 6px;
                         alignment: start;
-
-                        for opt in root.service-route-options : MacButton {
-                            label: opt.label;
-                            compact: true;
-                            active-pill: svc.policy == opt.key;
-                            enabled: root.daemon-online && !root.admin-busy;
-                            clicked => {
-                                root.set-service-policy(svc.unit, opt.key, root.auto-restart-on-change);
-                            }
-                        }
 
                         if svc.active-state == "active" || svc.needs-restart : MacButton {
                             label: "Restart Service";
@@ -380,25 +365,30 @@ export component ServicesView inherits VerticalLayout {
     // Read-Only System Critical Services
     GlassCard {
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.compact-density ? 13px : 16px;
             spacing: 10px;
 
-            FlexboxLayout {
-                flex-direction: row;
-                flex-wrap: wrap;
-                alignment: space-between;
+            HorizontalLayout {
                 spacing: 8px;
 
                 Text {
+                    horizontal-stretch: 1;
                     text: "Protected Host & Core Networking Services";
                     color: Theme.text-primary;
                     font-size: Theme.base-font-size + 0.5px;
                     font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
                 }
 
-                StatusPill {
-                    text: root.system-critical-label;
-                    dot-color: Theme.status-ok;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.system-critical-label;
+                        dot-color: Theme.status-ok;
+                    }
                 }
             }
 
@@ -419,8 +409,9 @@ export component ServicesView inherits VerticalLayout {
             }
 
             for crit in root.system-critical : Rectangle {
-                border-radius: 8px;
-                background: Theme.window-bg.with-alpha(0.55);
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
 
@@ -428,41 +419,38 @@ export component ServicesView inherits VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
 
+                    Text {
+                        text: crit.unit;
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 600;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
                     FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
-                        alignment: space-between;
-                        spacing: 8px;
+                        alignment: start;
+                        spacing: 6px;
 
-                        Text {
-                            text: crit.unit;
-                            color: Theme.text-primary;
-                            font-size: Theme.base-font-size;
-                            font-weight: 600;
-                            font-family: "monospace";
+                        StatusPill {
+                            text: crit.label;
+                            dot-color: Theme.status-ok;
                         }
-
-                        FlexboxLayout {
-                            flex-direction: row;
-                            flex-wrap: wrap;
-                            spacing: 6px;
-
-                            StatusPill {
-                                text: crit.label;
-                                dot-color: Theme.status-ok;
-                            }
-                            StatusPill {
-                                text: crit.active-state;
-                                dot-color: crit.active-state == "active" ? Theme.status-ok : Theme.text-muted;
-                            }
-                            if crit.allowed-attempts > 0 : StatusPill {
-                                text: "Allowed: " + crit.allowed-attempts;
-                                dot-color: Theme.status-ok;
-                            }
-                            if crit.blocked-attempts > 0 : StatusPill {
-                                text: "Blocked: " + crit.blocked-attempts;
-                                dot-color: Theme.status-err;
-                            }
+                        StatusPill {
+                            text: crit.active-state;
+                            dot-color: crit.active-state == "active" ? Theme.status-ok : Theme.text-muted;
+                        }
+                        if crit.allowed-attempts > 0 : StatusPill {
+                            text: "Allowed: " + crit.allowed-attempts;
+                            dot-color: Theme.status-ok;
+                        }
+                        if crit.blocked-attempts > 0 : StatusPill {
+                            text: "Blocked: " + crit.blocked-attempts;
+                            dot-color: Theme.status-err;
                         }
                     }
 

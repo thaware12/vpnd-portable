@@ -1,33 +1,8 @@
-schema_version = 1
-
-[meta]
-name = "macOS Sequoia Light"
-appearance = "light"
-
-[colors]
-window_bg = "#F2F4F8"
-sidebar_bg = "#E6EAF2"
-card_bg = "#FFFFFF"
-card_hover_bg = "#F4F6FA"
-border_subtle = "#0F172A1E"
-text_primary = "#111827"
-text_secondary = "#475569"
-text_muted = "#64748B"
-accent = "#007AFF"
-accent_hover = "#0062CC"
-status_ok = "#28CD41"
-status_warn = "#FF9F0A"
-status_err = "#FF3B30"
-
-[surface]
-window_opacity = 0.88
-sidebar_opacity = 0.78
-card_opacity = 0.84
-backdrop_blur_px = 22.0
-window_radius_px = 14.0
-card_radius_px = 10.0
-border_width_px = 1.0
-
-[typography]
-base_font_size_px = 13.0
-compact_density = false
+schema_version = 2
+mode = "light"
+accent = "blue"
+corner_radius = 12.0
+density = "comfortable"
+font_size = 13.0
+glass_accents = true
+window_opacity = 1.0

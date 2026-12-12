@@ -1,3 +1,13 @@
 __pycache__/
 *.pyc
 ui/target/
+out/
+dist/
+stage/
+*.tar.gz
+*.sha256
+*.log
+*.tmp
+.DS_Store
+theme-export*.toml
+wg*.conf
