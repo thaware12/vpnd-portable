@@ -35,7 +35,7 @@ options=('!strip' '!debug')
 install=vpnd-portable-bin.install
 source=("vpnd-portable-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/vpnd-portable-v${pkgver}-linux-x86_64.tar.gz")
 # Update via updpkgsums once the v${pkgver} GitHub Release tarball is published.
-sha256sums=('SKIP')
+sha256sums=('1b9f8adaea7f43416fa907ec15537def1dd4f2090f007c2759390cd2dc9ba9c4')
 
 package() {
   cd "$srcdir/vpnd-portable-v${pkgver}"
