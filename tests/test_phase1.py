@@ -262,8 +262,12 @@ class Phase1DaemonRPCTests(unittest.TestCase):
             mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
             mock.patch.object(vpnd, "CFG_FILE", self.cfg_file),
             mock.patch.object(vpnd, "AUTOSTART_FILE", self.auto_file),
+            mock.patch.object(vpnd, "SERVICES_FILE", self.cfg_dir / "services.json"),
+            mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", self.tmp / "service-history.json"),
             mock.patch.object(vpnd, "STATE_FILE", self.state_file),
             mock.patch.object(vpnd, "RUN_DIR", self.run_dir),
+            mock.patch.object(vpnd, "SOCK_PATH", self.run_dir / "vpnd.sock"),
+            mock.patch.object(vpnd, "ADMIN_LOCK_FILE", self.run_dir / "admin.lock"),
             mock.patch.object(vpnd, "DNS_BASE", self.dns_base),
             mock.patch.object(vpnd, "NETNS_META_FILE", self.run_dir / "netns-meta.json"),
             mock.patch.object(vpnd, "MASTER_STATE_FILE", self.run_dir / "master-state"),
@@ -352,11 +356,10 @@ class Phase1DaemonRPCTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.get_diagnostics_snapshot(log_lines=True)
 
-    def test_unix_socket_rpc_and_vpn_ctl_cli_roundtrip(self):
-        d = vpnd.VPNDaemon()
-        d.profiles = {"wg1": d._parse_wg_conf(self.prof_dir / "wg1.conf")}
-        d.current_profile_ns = {"wg1": "ns-wg1-g1"}
+    def _run_vpn_ctl_roundtrip(self, daemon, subcommands=("profiles", "config", "diagnostics", "external")):
         sock_path = self.run_dir / "vpnd.sock"
+        if sock_path.exists():
+            sock_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(str(sock_path))
         srv.listen(8)
@@ -372,10 +375,11 @@ class Phase1DaemonRPCTests(unittest.TestCase):
                     continue
                 except OSError:
                     break
-                d._handle_conn(conn)
+                daemon._handle_conn(conn)
 
         th = threading.Thread(target=_serve_loop, daemon=True)
         th.start()
+        results = {}
         try:
             ctl_src = (REPO_ROOT / "bin" / "vpn-ctl").read_text(encoding="utf-8")
             patched_ctl = ctl_src.replace('SOCK = "/run/vpnd/vpnd.sock"', f'SOCK = "{sock_path}"')
@@ -383,21 +387,111 @@ class Phase1DaemonRPCTests(unittest.TestCase):
             ctl_tmp.write_text(patched_ctl, encoding="utf-8")
             os.chmod(ctl_tmp, 0o755)
 
-            with (
-                mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 1, "rx_bytes": 42, "tx_bytes": 84}),
-                mock.patch.object(vpnd, "_run_probe", return_value=subprocess.CompletedProcess(["x"], 0, "[]", "")),
-            ):
-                for subcmd in ("profiles", "config", "diagnostics", "external"):
-                    res = subprocess.run([sys.executable, str(ctl_tmp), subcmd], text=True, capture_output=True, check=False)
-                    self.assertEqual(res.returncode, 0, f"{subcmd} failed: {res.stderr}")
-                    data = json.loads(res.stdout)
-                    self.assertTrue(data["ok"])
-                    self.assertNotIn(self.priv, res.stdout)
-                    self.assertNotIn(self.psk, res.stdout)
+            for subcmd in subcommands:
+                res = subprocess.run([sys.executable, str(ctl_tmp), subcmd], text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, f"{subcmd} failed: {res.stderr}")
+                data = json.loads(res.stdout)
+                self.assertTrue(data.get("ok"), f"{subcmd} RPC returned ok=False: {data}")
+                self.assertNotIn(self.priv, res.stdout)
+                self.assertNotIn(self.psk, res.stdout)
+                results[subcmd] = data
         finally:
             stop_flag["stop"] = True
             srv.close()
             th.join(timeout=2.0)
+        return results
+
+    def test_unix_socket_rpc_and_vpn_ctl_cli_roundtrip(self):
+        d = vpnd.VPNDaemon()
+        d.profiles = {"wg1": d._parse_wg_conf(self.prof_dir / "wg1.conf")}
+        d.current_profile_ns = {"wg1": "ns-wg1-g1"}
+
+        def fake_probe(cmd, timeout=2.0):
+            if cmd and cmd[0] == "ip":
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 1, "rx_bytes": 42, "tx_bytes": 84}),
+            mock.patch.object(vpnd, "run_cmd", side_effect=FileNotFoundError("host tools unavailable in unit test")),
+            mock.patch.object(vpnd.shutil, "which", return_value=None),
+            mock.patch.object(vpnd, "_run_probe", side_effect=fake_probe),
+        ):
+            results = self._run_vpn_ctl_roundtrip(d)
+
+        self.assertEqual(results["external"]["external_vpns"], [])
+        self.assertEqual(results["external"]["containers"], [])
+
+    def test_ubuntu_runner_non_wheel_docker_sock_and_missing_tools_regression(self):
+        d = vpnd.VPNDaemon()
+        d.profiles = {"wg1": d._parse_wg_conf(self.prof_dir / "wg1.conf")}
+        d.current_profile_ns = {"wg1": "ns-wg1-g1"}
+
+        seen_uids = []
+        orig_handle_request = d.handle_request
+
+        def spy_handle_request(uid, req):
+            seen_uids.append(uid)
+            return orig_handle_request(uid, req)
+
+        orig_exists = Path.exists
+
+        def fake_path_exists(path_obj):
+            if str(path_obj) == "/run/docker.sock":
+                return True
+            return orig_exists(path_obj)
+
+        # Reproduce ubuntu-latest: runner not in wheel (no wheel group), no host vpnd/systemctl/ip/nft,
+        # docker CLI + /run/docker.sock present while _run_probe returns "[]".
+        with (
+            mock.patch.object(d, "handle_request", side_effect=spy_handle_request),
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 1, "rx_bytes": 42, "tx_bytes": 84}),
+            mock.patch.object(vpnd, "run_cmd", side_effect=FileNotFoundError("missing host tool")),
+            mock.patch.object(vpnd.shutil, "which", side_effect=lambda name: "/usr/bin/docker" if name == "docker" else None),
+            mock.patch.object(Path, "exists", fake_path_exists),
+            mock.patch.object(vpnd, "_run_probe", return_value=subprocess.CompletedProcess(["x"], 0, "[]", "")),
+            mock.patch.object(vpnd.grp, "getgrnam", side_effect=KeyError("getgrnam(): name not found: 'wheel'")),
+            mock.patch.object(os, "getgroups", return_value=[os.getgid()]),
+        ):
+            results = self._run_vpn_ctl_roundtrip(d)
+
+        self.assertEqual(seen_uids, [os.geteuid()] * 4)
+        self.assertFalse(results["diagnostics"]["diagnostics"]["firewall"]["active"])
+        self.assertIsNone(results["diagnostics"]["diagnostics"]["daemon"]["systemd_version"])
+        self.assertTrue(results["external"]["runtimes"]["docker"]["installed"])
+        self.assertEqual(results["external"]["containers"], [])
+
+        # Production serve() must still require the wheel group and enforce 0660 root:wheel on SOCK_PATH
+        d_srv = vpnd.VPNDaemon()
+        with (
+            mock.patch.object(vpnd, "check_systemd_version", return_value=262),
+            mock.patch.object(d_srv, "inspect_resolv_target", return_value=None),
+            mock.patch.object(d_srv, "verify_firewall_integrity", return_value=2),
+            mock.patch.object(d_srv, "reload_profiles", return_value={}),
+            mock.patch.object(vpnd.grp, "getgrnam", side_effect=KeyError("wheel")),
+        ):
+            with self.assertRaises(KeyError):
+                d_srv.serve()
+
+        d_srv2 = vpnd.VPNDaemon()
+        with (
+            mock.patch.object(vpnd, "check_systemd_version", return_value=262),
+            mock.patch.object(d_srv2, "inspect_resolv_target", return_value=None),
+            mock.patch.object(d_srv2, "verify_firewall_integrity", return_value=2),
+            mock.patch.object(d_srv2, "reload_profiles", return_value={}),
+            mock.patch.object(d_srv2, "_start_service_ebpf_monitor", return_value=None),
+            mock.patch.object(d_srv2, "netlink_watcher", return_value=None),
+            mock.patch.object(d_srv2, "watchdog_loop", return_value=None),
+            mock.patch.object(d_srv2, "service_cgroup_inotify_watcher", return_value=None),
+            mock.patch.object(vpnd, "sd_notify", side_effect=lambda msg: d_srv2.request_shutdown() if msg == "READY=1" else None),
+            mock.patch.object(vpnd.grp, "getgrnam", return_value=mock.Mock(gr_gid=998)) as m_grp,
+            mock.patch.object(vpnd.os, "chown") as m_chown,
+        ):
+            d_srv2.serve()
+
+        m_grp.assert_called_once_with("wheel")
+        m_chown.assert_called_once_with(vpnd.SOCK_PATH, 0, 998)
+        self.assertEqual(stat.S_IMODE(os.stat(vpnd.SOCK_PATH).st_mode), 0o660)
 
     def test_get_external_detects_containers_and_default_route_vpn_warning(self):
         d = vpnd.VPNDaemon()

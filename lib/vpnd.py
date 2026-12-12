@@ -2998,7 +2998,10 @@ class VPNDaemon:
         clamped_lines = max(0, min(200, log_lines))
 
         with self.lock:
-            self.reconstruct_active_units()
+            try:
+                self.reconstruct_active_units()
+            except Exception:
+                pass
             try:
                 lvl = self.verify_firewall_integrity()
                 fw_ok, fw_err = True, None
@@ -3025,7 +3028,10 @@ class VPNDaemon:
             ebpf_err = self._ebpf_error
             svc_policies_cnt = len(self.service_policies)
             svc_hist_cnt = len(self.service_history)
-            all_netns = self._list_netns()
+            try:
+                all_netns = self._list_netns()
+            except Exception:
+                all_netns = set()
             cur_ns = dict(self.current_profile_ns)
             profs = dict(self.profiles)
             active_units = json.loads(json.dumps(self.active_units))
@@ -3063,9 +3069,13 @@ class VPNDaemon:
         orphan_netns = []
         for ns in sorted(all_netns):
             if ns.startswith("ns-") and ns not in expected_ns:
+                try:
+                    has_pids = self._netns_has_pids(ns)
+                except Exception:
+                    has_pids = False
                 orphan_netns.append({
                     "namespace": ns,
-                    "has_pids": self._netns_has_pids(ns),
+                    "has_pids": has_pids,
                 })
 
         active_dns_gens = (
@@ -3173,7 +3183,9 @@ class VPNDaemon:
         links = []
         if links_res is not None and links_res.returncode == 0:
             try:
-                links = json.loads(links_res.stdout)
+                parsed_links = json.loads(links_res.stdout)
+                if isinstance(parsed_links, list):
+                    links = parsed_links
             except Exception:
                 links = []
 
@@ -3184,6 +3196,8 @@ class VPNDaemon:
         veth_count = 0
 
         for item in links:
+            if not isinstance(item, dict):
+                continue
             ifname = item.get("ifname")
             if not ifname:
                 continue
@@ -3224,7 +3238,11 @@ class VPNDaemon:
                 routes = json.loads(r_res.stdout)
             except Exception:
                 continue
+            if not isinstance(routes, list):
+                continue
             for rt in routes:
+                if not isinstance(rt, dict):
+                    continue
                 dst = rt.get("dst")
                 dev = rt.get("dev")
                 if dst in ("default", "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1") and dev:
@@ -3251,7 +3269,11 @@ class VPNDaemon:
                 rules = json.loads(rule_res.stdout)
             except Exception:
                 continue
+            if not isinstance(rules, list):
+                continue
             for rl in rules:
+                if not isinstance(rl, dict):
+                    continue
                 tbl = rl.get("table")
                 if not tbl or tbl in ("local", "main", "default", "unspec"):
                     continue
@@ -3265,7 +3287,11 @@ class VPNDaemon:
                     t_routes = json.loads(t_res.stdout)
                 except Exception:
                     continue
+                if not isinstance(t_routes, list):
+                    continue
                 for tr in t_routes:
+                    if not isinstance(tr, dict):
+                        continue
                     dev = tr.get("dev")
                     if tr.get("dst") == "default" and dev and dev in vpn_iface_names:
                         vpn_default_routes.append({
@@ -3307,8 +3333,9 @@ class VPNDaemon:
                 if res is not None and res.returncode == 0:
                     try:
                         j = json.loads(res.stdout)
-                        backend_state = j.get("BackendState")
-                        exit_node_active = bool(j.get("ExitNodeStatus"))
+                        if isinstance(j, dict):
+                            backend_state = j.get("BackendState")
+                            exit_node_active = bool(j.get("ExitNodeStatus"))
                     except Exception:
                         pass
             items.append({
@@ -3334,7 +3361,9 @@ class VPNDaemon:
                 if res is not None and res.returncode == 0:
                     try:
                         j = json.loads(res.stdout)
-                        nb_status = (j.get("management") or {}).get("connected")
+                        if isinstance(j, dict):
+                            mgmt = j.get("management")
+                            nb_status = mgmt.get("connected") if isinstance(mgmt, dict) else None
                     except Exception:
                         pass
             items.append({
@@ -3421,6 +3450,8 @@ class VPNDaemon:
                         c = json.loads(ln)
                     except Exception:
                         continue
+                    if not isinstance(c, dict):
+                        continue
                     name = str(c.get("Names") or "")
                     image = str(c.get("Image") or "")
                     is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
@@ -3461,6 +3492,8 @@ class VPNDaemon:
                 except Exception:
                     plist = []
                 for c in plist if isinstance(plist, list) else []:
+                    if not isinstance(c, dict):
+                        continue
                     names = c.get("Names") or []
                     name = str(names[0] if isinstance(names, list) and names else names)
                     image = str(c.get("Image") or "")
@@ -4204,15 +4237,19 @@ class VPNDaemon:
                     flush=True,
                 )
 
+        gid = grp.getgrnam("wheel").gr_gid
         if SOCK_PATH.exists():
             SOCK_PATH.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(SOCK_PATH))
-        gid = grp.getgrnam("wheel").gr_gid
-        os.chown(SOCK_PATH, 0, gid)
-        os.chmod(SOCK_PATH, 0o660)
-        srv.listen(32)
-        srv.setblocking(False)
+        try:
+            srv.bind(str(SOCK_PATH))
+            os.chown(SOCK_PATH, 0, gid)
+            os.chmod(SOCK_PATH, 0o660)
+            srv.listen(32)
+            srv.setblocking(False)
+        except Exception:
+            srv.close()
+            raise
 
         self._stop_r, self._stop_w = os.pipe()
         for pfd in (self._stop_r, self._stop_w):
