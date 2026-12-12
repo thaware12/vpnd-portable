@@ -9,6 +9,7 @@ import {
     ExternalVpnItem,
     FallbackEntry,
     LogLineItem,
+    PickerRouteItem,
     ProfileItem,
     RouteOptionItem,
     RuntimeStatusItem,
@@ -29,6 +30,8 @@ import { SettingsView } from "views/settings.slint";
 import { ExternalView } from "views/external.slint";
 import { DiagnosticsView } from "views/diagnostics.slint";
 import { ServicesView } from "views/services.slint";
+import { RoutePickerWindow } from "picker.slint";
+import { PanelWindow } from "panel.slint";
 
 export {
     Theme,
@@ -40,10 +43,13 @@ export {
     ExternalVpnItem,
     FallbackEntry,
     LogLineItem,
+    PickerRouteItem,
     ProfileItem,
     RouteOptionItem,
     RuntimeStatusItem,
     TunnelItem,
+    RoutePickerWindow,
+    PanelWindow,
 }
 
 export component AppWindow inherits Window {

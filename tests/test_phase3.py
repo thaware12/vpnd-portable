@@ -78,22 +78,171 @@ class Phase3IntegrationUnitTests(unittest.TestCase):
                 res_bad = d.handle_request(1000, {"action": "set_app_default", "app_id": bad_id, "route": "direct"})
                 self.assertFalse(res_bad["ok"], f"expected rejection for {bad_id!r}")
 
-    def test_vpn_tray_manager_discovery_and_launch(self):
-        tray_mod = _load_bin_module("vpn-tray")
+    def test_vpn_run_and_vpn_ctl_use_rust_picker_and_panel(self):
+        run_mod = _load_bin_module("vpn-run")
+        fake_picker = self.tmp / "vpnd-picker"
+        fake_picker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_picker.chmod(0o755)
+        with mock.patch.dict("os.environ", {"VPND_PICKER_BIN": str(fake_picker)}):
+            self.assertEqual(
+                run_mod.resolve_picker_command("kitty", "Kitty"),
+                [str(fake_picker), "--app-id", "kitty", "--app-name", "Kitty"],
+            )
+
         fake_mgr = self.tmp / "vpnd-manager"
         fake_mgr.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_mgr.chmod(0o755)
+        with mock.patch.dict("os.environ", {"VPND_PICKER_BIN": str(fake_mgr)}):
+            self.assertEqual(
+                run_mod.resolve_picker_command("kitty", "Kitty"),
+                [str(fake_mgr), "--pick", "--app-id", "kitty", "--app-name", "Kitty"],
+            )
 
-        with mock.patch.dict("os.environ", {"VPND_MANAGER_BIN": str(fake_mgr)}):
-            self.assertEqual(tray_mod.find_manager_binary(), str(fake_mgr))
-            with (
-                mock.patch.object(tray_mod.shutil, "which", return_value="/usr/bin/systemd-run"),
-                mock.patch.object(tray_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as m_run,
-            ):
-                self.assertTrue(tray_mod.launch_manager())
-            cmd = m_run.call_args.args[0]
-            self.assertEqual(cmd[:4], ["systemd-run", "--user", "--collect", "--quiet"])
-            self.assertEqual(cmd[-2:], ["--", str(fake_mgr)])
+        sync_mod = _load_bin_module("vpn-sync-desktop")
+        self.assertTrue({"vpnd-tray", "vpnd-picker", "vpnd-manager"}.issubset(sync_mod.SKIP_IDS))
+
+        import subprocess
+        res = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import os, subprocess, sys; from unittest import mock; "
+                "sys.argv = ['vpn-ctl', 'panel']; "
+                "os.path.isfile = lambda p: p == '/usr/local/bin/vpnd-manager'; "
+                "os.access = lambda p, m: p == '/usr/local/bin/vpnd-manager'; "
+                "p = mock.Mock(); "
+                "subprocess.Popen = lambda *a, **kw: (print('POP:', a[0]), p)[1]; "
+                "exec(open('bin/vpn-ctl').read())",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("['/usr/local/bin/vpnd-manager', '--panel']", res.stdout)
+
+    def test_vpn_master_reexecs_outside_vpnd_isolation(self):
+        master_mod = _load_bin_module("vpn-master")
+
+        with (
+            mock.patch.object(master_mod.Path, "read_text", return_value="0::/vpndvpn.slice/vpnd-vpn-m0-kitty-1.service\n"),
+            mock.patch.object(master_mod, "_matching_vpnd_netns", return_value=None),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=True),
+        ):
+            self.assertEqual(master_mod._detect_vpnd_runtime_isolation(), "vpndvpn.slice")
+
+        with (
+            mock.patch.object(master_mod.Path, "read_text", return_value="0::/vpnddirect.slice/vpnd-direct-kitty-1.service\n"),
+            mock.patch.object(master_mod, "_matching_vpnd_netns", return_value=None),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=True),
+        ):
+            self.assertEqual(master_mod._detect_vpnd_runtime_isolation(), "vpnddirect.slice")
+
+        # Escaped cgroup (user.slice) inside a vpnd-managed /run/netns/ns-* namespace
+        netns_dir = self.tmp / "netns"
+        netns_dir.mkdir()
+        vpnd_ns_file = netns_dir / "ns-warp1-g1"
+        vpnd_ns_file.write_text("", encoding="utf-8")
+        other_ns_file = netns_dir / "vpnd-uninst-1234"
+        other_ns_file.write_text("", encoding="utf-8")
+        host_ns_file = self.tmp / "host-ns"
+        host_ns_file.write_text("", encoding="utf-8")
+        unrelated_ns_file = self.tmp / "unrelated-ns"
+        unrelated_ns_file.write_text("", encoding="utf-8")
+
+        real_stat = os.stat
+        vpnd_stat = real_stat(vpnd_ns_file)
+        host_stat = real_stat(host_ns_file)
+        unrelated_stat = real_stat(unrelated_ns_file)
+
+        def fake_stat_vpnd(p, *args, **kwargs):
+            sp = str(p)
+            if sp == "/proc/self/ns/net":
+                return vpnd_stat
+            if sp == "/proc/1/ns/net":
+                return host_stat
+            if sp == "/run/netns/ns-warp1-g1":
+                return vpnd_stat
+            return real_stat(p, *args, **kwargs)
+
+        def fake_stat_unrelated(p, *args, **kwargs):
+            sp = str(p)
+            if sp == "/proc/self/ns/net":
+                return unrelated_stat
+            if sp == "/proc/1/ns/net":
+                return host_stat
+            if sp == "/run/netns/ns-warp1-g1":
+                return vpnd_stat
+            return real_stat(p, *args, **kwargs)
+
+        orig_path_cls = master_mod.Path
+
+        def fake_path_factory(arg):
+            if str(arg) == "/run/netns":
+                return netns_dir
+            return orig_path_cls(arg)
+
+        with (
+            mock.patch.object(master_mod, "Path", side_effect=fake_path_factory),
+            mock.patch.object(master_mod.os, "stat", side_effect=fake_stat_vpnd),
+            mock.patch.object(orig_path_cls, "read_text", return_value="0::/user.slice/user-1000.slice/kitty-1.scope\n"),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=True),
+        ):
+            iso = master_mod._detect_vpnd_runtime_isolation()
+            self.assertEqual(iso, "vpnd-netns(ns-warp1-g1)")
+
+        # Unrelated unshare -n netns outside vpnd*.slice MUST NOT trigger re-exec
+        with (
+            mock.patch.object(master_mod, "Path", side_effect=fake_path_factory),
+            mock.patch.object(master_mod.os, "stat", side_effect=fake_stat_unrelated),
+            mock.patch.object(orig_path_cls, "read_text", return_value="0::/user.slice/user-1000.slice/session-1.scope\n"),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=True),
+        ):
+            self.assertIsNone(master_mod._detect_vpnd_runtime_isolation())
+
+        with (
+            mock.patch.object(master_mod.os, "geteuid", return_value=0),
+            mock.patch.object(master_mod.sys, "argv", ["/usr/local/bin/vpn-master", "off"]),
+            mock.patch.dict("os.environ", {}, clear=True),
+            mock.patch.object(master_mod, "Path", side_effect=fake_path_factory),
+            mock.patch.object(master_mod.os, "stat", side_effect=fake_stat_unrelated),
+            mock.patch.object(orig_path_cls, "read_text", return_value="0::/system.slice/selftest.service\n"),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=True),
+            mock.patch.object(master_mod.subprocess, "run") as m_no_run,
+            mock.patch.object(master_mod, "turn_off", return_value=0) as m_turn_off,
+            self.assertRaises(SystemExit) as cm_unrel,
+        ):
+            master_mod.main()
+        self.assertEqual(cm_unrel.exception.code, 0)
+        m_no_run.assert_not_called()
+        m_turn_off.assert_called_once_with(wait_lock=False)
+
+        # Unreachable systemd private/dbus socket MUST suppress re-exec even in vpnd*.slice
+        with (
+            mock.patch.object(master_mod.Path, "read_text", return_value="0::/vpnddirect.slice/vpnd-direct-kitty-1.service\n"),
+            mock.patch.object(master_mod, "_matching_vpnd_netns", return_value=None),
+            mock.patch.object(master_mod, "_systemd_system_reachable", return_value=False),
+        ):
+            self.assertIsNone(master_mod._detect_vpnd_runtime_isolation())
+
+        with (
+            mock.patch.object(master_mod.os, "geteuid", return_value=0),
+            mock.patch.object(master_mod.sys, "argv", ["/usr/local/bin/vpn-master", "off", "--wait"]),
+            mock.patch.dict("os.environ", {"SUDO_USER": "alice"}, clear=True),
+            mock.patch.object(master_mod, "_detect_vpnd_runtime_isolation", return_value="vpnddirect.slice"),
+            mock.patch.object(master_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as m_run,
+            mock.patch.object(master_mod, "_set_master_state") as m_state,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            master_mod.main()
+
+        self.assertEqual(cm.exception.code, 0)
+        m_state.assert_not_called()
+        cmd = m_run.call_args.args[0]
+        self.assertEqual(cmd[:6], ["systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet"])
+        self.assertIn("--slice=system.slice", cmd)
+        self.assertIn("--setenv=VPND_MASTER_REEXEC=1", cmd)
+        self.assertEqual(cmd[-2:], ["off", "--wait"])
 
     def test_authorized_and_purge_direct_cgroups_handles_deactivating_and_races(self):
         d = object.__new__(vpnd.VPNDaemon)

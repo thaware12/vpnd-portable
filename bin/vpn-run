@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -108,6 +109,22 @@ def rpc(payload):
     return json.loads(buf.decode())
 
 
+def resolve_picker_command(app_id: str, app_name: str):
+    env_bin = os.environ.get("VPND_PICKER_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        name = os.path.basename(env_bin)
+        if name in ("vpnd-picker", "vpn-picker"):
+            return [env_bin, "--app-id", app_id, "--app-name", app_name]
+        return [env_bin, "--pick", "--app-id", app_id, "--app-name", app_name]
+    for cand in ("/usr/local/bin/vpnd-picker", shutil.which("vpnd-picker")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return [cand, "--app-id", app_id, "--app-name", app_name]
+    for cand in ("/usr/local/bin/vpnd-manager", shutil.which("vpnd-manager")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return [cand, "--pick", "--app-id", app_id, "--app-name", app_name]
+    return None
+
+
 def main():
     raw = sys.argv[1:]
     p = argparse.ArgumentParser(add_help=False)
@@ -198,8 +215,15 @@ def main():
                 if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
                     notify("VPN Route Required", f"Headless launch blocked for {app_name} (no display)")
                     sys.exit(1)
+                picker_cmd = resolve_picker_command(app_id, app_name)
+                if picker_cmd is None:
+                    notify(
+                        "VPN Route Picker Missing",
+                        f"Refused to launch {app_name}: install vpnd-manager/vpnd-picker or pass --route.",
+                    )
+                    sys.exit(1)
                 pick = subprocess.run(
-                    ["/usr/local/bin/vpn-tray", "--pick", "--app-id", app_id, "--app-name", app_name],
+                    picker_cmd,
                     text=True,
                     capture_output=True,
                 )

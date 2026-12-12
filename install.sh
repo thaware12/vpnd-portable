@@ -6,7 +6,9 @@ ALLOW_NO_PROFILES=0
 KEEP_NM_CONNECTIVITY=0
 BUILD_MANAGER=0
 SKIP_MANAGER=0
+SKIP_TRAY=0
 MANAGER_BIN=""
+TRAY_BIN=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --activate) ACTIVATE=1 ;;
@@ -14,6 +16,7 @@ while [ "$#" -gt 0 ]; do
     --keep-nm-connectivity) KEEP_NM_CONNECTIVITY=1 ;;
     --build-manager) BUILD_MANAGER=1 ;;
     --skip-manager) SKIP_MANAGER=1 ;;
+    --skip-tray) SKIP_TRAY=1 ;;
     --manager-bin)
       shift
       if [ "$#" -eq 0 ] || [ -z "$1" ]; then
@@ -25,15 +28,28 @@ while [ "$#" -gt 0 ]; do
     --manager-bin=*)
       MANAGER_BIN="${1#--manager-bin=}"
       ;;
+    --tray-bin)
+      shift
+      if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+        echo "Error: --tray-bin requires a file path" >&2
+        exit 2
+      fi
+      TRAY_BIN="$1"
+      ;;
+    --tray-bin=*)
+      TRAY_BIN="${1#--tray-bin=}"
+      ;;
     -h|--help)
-      echo "Usage: sudo bash install.sh [--activate] [--allow-no-profiles] [--keep-nm-connectivity] [--build-manager|--skip-manager|--manager-bin PATH]"
+      echo "Usage: sudo bash install.sh [--activate] [--allow-no-profiles] [--keep-nm-connectivity] [--build-manager|--skip-manager|--skip-tray|--manager-bin PATH|--tray-bin PATH]"
       echo "  (default)               Install packages, scripts, and staged templates without touching /etc/nftables.conf, drop-ins, tray units, NetworkManager, or enabling services."
       echo "  --activate              Enforce wheel access, back up existing nftables/tray/NM files, wrap wheel-user apps, enable services, and switch Master ON."
       echo "  --allow-no-profiles     Allow --activate even if /etc/vpnd/profiles/ has no .conf files yet."
       echo "  --keep-nm-connectivity  During --activate, leave NetworkManager connectivity checks completely untouched."
-      echo "  --build-manager         Build ui/vpnd-manager from source with Cargo (installs rust if missing)."
-      echo "  --skip-manager          Skip installing the Rust/Slint vpnd-manager GUI binary."
+      echo "  --build-manager         Build Rust vpnd-manager and vpnd-tray from source with Cargo (installs rust if missing)."
+      echo "  --skip-manager          Skip installing the Rust/Slint vpnd-manager and vpnd-picker GUI binaries."
+      echo "  --skip-tray             Skip installing the Rust vpnd-tray applet."
       echo "  --manager-bin PATH      Install a prebuilt stripped vpnd-manager binary from PATH."
+      echo "  --tray-bin PATH         Install a prebuilt stripped vpnd-tray binary from PATH."
       exit 0
       ;;
     *)
@@ -119,83 +135,104 @@ pacman -S --needed --noconfirm \
   curl \
   freetype2 \
   fontconfig \
-  gtk4 \
-  gtk4-layer-shell \
   python \
-  python-pyroute2 \
-  python-dbus \
-  python-gobject
+  python-pyroute2
 
 echo "[2/5] Installing vpnd daemon and CLI/GUI tools..."
 install -Dm755 "$SCRIPT_DIR/lib/vpnd.py" /usr/local/lib/vpnd/vpnd.py
 install -Dm755 "$SCRIPT_DIR/lib/vpnd_dbus_proxy.py" /usr/local/lib/vpnd/vpnd_dbus_proxy.py
-for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-tray vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
+for b in vpn-run vpn-ctl vpn-master vpn-admin vpn-sync-desktop vpn-sync-all-users vpn-selftest vpn-make-bundle; do
   install -Dm755 "$SCRIPT_DIR/bin/$b" "/usr/local/bin/$b"
 done
+# Clean legacy Python tray / prototype binary when upgrading to Rust vpnd-tray
+rm -f /usr/local/bin/vpn-tray /usr/local/bin/vpnd-tray-proto
 
-install_vpnd_manager() {
-  if [ "$SKIP_MANAGER" -eq 1 ]; then
-    echo "Skipping vpnd-manager installation (--skip-manager)."
-    return 0
-  fi
+install_rust_bin() {
+  local pkg="$1"
+  local dest="$2"
+  local explicit_bin="$3"
+  local label="$4"
+  local fail_on_missing="$5"
 
   local resolved_bin=""
-  if [ -n "$MANAGER_BIN" ]; then
-    if [ ! -f "$MANAGER_BIN" ]; then
-      echo "Error: --manager-bin path not found: $MANAGER_BIN" >&2
+  if [ -n "$explicit_bin" ]; then
+    if [ ! -f "$explicit_bin" ]; then
+      echo "Error: prebuilt $label path not found: $explicit_bin" >&2
       exit 1
     fi
-    resolved_bin="$MANAGER_BIN"
-  elif [ "$BUILD_MANAGER" -eq 0 ] && [ -f "$SCRIPT_DIR/dist/vpnd-manager" ]; then
-    resolved_bin="$SCRIPT_DIR/dist/vpnd-manager"
-  elif [ "$BUILD_MANAGER" -eq 0 ] && [ -f "$SCRIPT_DIR/ui/target/release/vpnd-manager" ]; then
-    resolved_bin="$SCRIPT_DIR/ui/target/release/vpnd-manager"
+    resolved_bin="$explicit_bin"
+  elif [ "$BUILD_MANAGER" -eq 0 ] && [ -f "$SCRIPT_DIR/dist/$pkg" ]; then
+    resolved_bin="$SCRIPT_DIR/dist/$pkg"
+  elif [ "$BUILD_MANAGER" -eq 0 ] && [ -f "$SCRIPT_DIR/ui/target/release/$pkg" ]; then
+    resolved_bin="$SCRIPT_DIR/ui/target/release/$pkg"
   elif [ -f "$SCRIPT_DIR/ui/Cargo.toml" ]; then
     if [ "$BUILD_MANAGER" -eq 1 ] && ! command -v cargo >/dev/null 2>&1; then
       pacman -S --needed --noconfirm rust
     fi
     if command -v cargo >/dev/null 2>&1; then
-      echo "Building stripped release binary for vpnd-manager..."
+      echo "Building stripped release binary for $pkg..."
       local build_ok=0
       if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        if sudo -u "$SUDO_USER" cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p vpnd-manager; then
+        if sudo -u "$SUDO_USER" cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
           build_ok=1
         fi
       else
-        if cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p vpnd-manager; then
+        if cargo build --release --locked --manifest-path "$SCRIPT_DIR/ui/Cargo.toml" -p "$pkg"; then
           build_ok=1
         fi
       fi
-      if [ "$build_ok" -eq 1 ] && [ -f "$SCRIPT_DIR/ui/target/release/vpnd-manager" ]; then
-        resolved_bin="$SCRIPT_DIR/ui/target/release/vpnd-manager"
-      elif [ "$BUILD_MANAGER" -eq 1 ]; then
-        echo "Error: cargo build for vpnd-manager failed." >&2
+      if [ "$build_ok" -eq 1 ] && [ -f "$SCRIPT_DIR/ui/target/release/$pkg" ]; then
+        resolved_bin="$SCRIPT_DIR/ui/target/release/$pkg"
+      elif [ "$BUILD_MANAGER" -eq 1 ] || [ "$fail_on_missing" -eq 1 ]; then
+        echo "Error: cargo build for $pkg failed." >&2
         exit 1
       else
-        echo "WARNING: Could not build vpnd-manager from source; skipping GUI Manager (CLI and tray remain installed)." >&2
-        return 0
+        echo "WARNING: Could not build $pkg from source; skipping $label." >&2
+        return 1
       fi
-    elif [ "$BUILD_MANAGER" -eq 1 ]; then
-      echo "Error: cargo not found even after installing rust." >&2
+    elif [ "$BUILD_MANAGER" -eq 1 ] || [ "$fail_on_missing" -eq 1 ]; then
+      echo "Error: cargo not found to build $pkg (pass a prebuilt release binary or install rust)." >&2
       exit 1
     else
-      echo "NOTE: No prebuilt vpnd-manager binary or cargo found; skipping GUI Manager (download a GitHub Release archive or pass --build-manager)."
-      return 0
+      echo "NOTE: No prebuilt $pkg binary or cargo found; skipping $label (download a GitHub Release archive or pass --build-manager)."
+      return 1
     fi
   fi
 
   if [ -n "$resolved_bin" ]; then
-    install -Dm755 "$resolved_bin" /usr/local/bin/vpnd-manager
+    install -Dm755 "$resolved_bin" "$dest"
     if command -v strip >/dev/null 2>&1; then
-      strip --strip-all /usr/local/bin/vpnd-manager 2>/dev/null || true
+      strip --strip-all "$dest" 2>/dev/null || true
     fi
+    echo "Installed $dest."
+    return 0
+  fi
+  return 1
+}
+
+install_vpnd_tray() {
+  if [ "$SKIP_TRAY" -eq 1 ]; then
+    echo "Skipping vpnd-tray installation (--skip-tray)."
+    return 0
+  fi
+  install_rust_bin "vpnd-tray" "/usr/local/bin/vpnd-tray" "$TRAY_BIN" "vpnd-tray" 0 || true
+}
+
+install_vpnd_manager() {
+  if [ "$SKIP_MANAGER" -eq 1 ]; then
+    echo "Skipping vpnd-manager and vpnd-picker installation (--skip-manager)."
+    return 0
+  fi
+  if install_rust_bin "vpnd-manager" "/usr/local/bin/vpnd-manager" "$MANAGER_BIN" "vpnd-manager" 0; then
+    ln -sfn /usr/local/bin/vpnd-manager /usr/local/bin/vpnd-picker
     if [ -f "$SCRIPT_DIR/etc/applications/vpnd-manager.desktop" ]; then
       install -Dm644 "$SCRIPT_DIR/etc/applications/vpnd-manager.desktop" /usr/local/share/applications/vpnd-manager.desktop
     fi
-    echo "Installed /usr/local/bin/vpnd-manager."
+    echo "Installed /usr/local/bin/vpnd-picker -> /usr/local/bin/vpnd-manager."
   fi
 }
 
+install_vpnd_tray
 install_vpnd_manager
 
 echo "[3/5] Installing base configs, vpnd unit, and staged templates..."

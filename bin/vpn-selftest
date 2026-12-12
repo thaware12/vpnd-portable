@@ -764,7 +764,7 @@ def main():
         policy = json.loads(Path("/etc/vpnd/autostart.json").read_text()) if Path("/etc/vpnd/autostart.json").exists() else {}
         sys_auto = sorted(
             f for f in Path("/etc/xdg/autostart").glob("*.desktop")
-            if f.stem not in policy and f.stem not in ("vpn-picker", "vpn-tray")
+            if f.stem not in policy and f.stem not in ("vpn-picker", "vpnd-picker", "vpn-tray", "vpnd-tray", "vpnd-manager")
         )
         orig_auto_override_txt = "[Desktop Entry]\nType=Application\nName=SelftestUserAutostartOverride\nExec=/usr/bin/true\n"
         auto_override_dst = (user_auto_dir / sys_auto[0].name) if sys_auto else None
@@ -835,7 +835,15 @@ def main():
                         break
         concurrent_pick_ok = False
         pick_detail = "no wayland or X11 display found"
-        if wl_socks or x11_disp:
+        picker_cmd_prefix = None
+        if os.access("/usr/local/bin/vpnd-picker", os.X_OK):
+            picker_cmd_prefix = ["/usr/local/bin/vpnd-picker"]
+        elif os.access("/usr/local/bin/vpnd-manager", os.X_OK):
+            picker_cmd_prefix = ["/usr/local/bin/vpnd-manager", "--pick"]
+
+        if picker_cmd_prefix is None:
+            pick_detail = "neither /usr/local/bin/vpnd-picker nor /usr/local/bin/vpnd-manager installed"
+        elif wl_socks or x11_disp:
             p_env = {
                 "HOME": str(user_home),
                 "USER": target_user,
@@ -848,7 +856,6 @@ def main():
                 disp_tag = f"wl={wl_socks[0]}"
             else:
                 p_env["DISPLAY"] = x11_disp
-                p_env["GDK_BACKEND"] = "x11"
                 xauth = os.environ.get("XAUTHORITY", "").strip()
                 if not xauth:
                     for cx in [user_home / ".Xauthority", *sorted(Path(xdg_rt).glob("*auth*"))]:
@@ -860,21 +867,26 @@ def main():
                 disp_tag = f"x11={x11_disp}"
             u_groups = os.getgrouplist(target_user, pw.pw_gid)
             p1 = subprocess.Popen(
-                ["/usr/local/bin/vpn-tray", "--pick", "--app-id", "selftest-p1", "--app-name", "Selftest 1"],
+                [*picker_cmd_prefix, "--app-id", "selftest-p1", "--app-name", "Selftest 1"],
                 user=pw.pw_uid, group=pw.pw_gid, extra_groups=u_groups, env=p_env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
             p2 = subprocess.Popen(
-                ["/usr/local/bin/vpn-tray", "--pick", "--app-id", "selftest-p2", "--app-name", "Selftest 2"],
+                [*picker_cmd_prefix, "--app-id", "selftest-p2", "--app-name", "Selftest 2"],
                 user=pw.pw_uid, group=pw.pw_gid, extra_groups=u_groups, env=p_env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
             try:
-                time.sleep(1.2)
+                time.sleep(1.5)
                 alive1 = p1.poll() is None
                 alive2 = p2.poll() is None
                 concurrent_pick_ok = alive1 and alive2
-                pick_detail = f"{disp_tag}, pid1_alive={alive1}({p1.pid}), pid2_alive={alive2}({p2.pid})"
+                pick_detail = f"{disp_tag}, picker={picker_cmd_prefix[0]}, pid1_alive={alive1}({p1.pid}), pid2_alive={alive2}({p2.pid})"
+                if not alive1 or not alive2:
+                    e1 = (p1.stderr.read().decode(errors="ignore").strip() if not alive1 and p1.stderr else "")
+                    e2 = (p2.stderr.read().decode(errors="ignore").strip() if not alive2 and p2.stderr else "")
+                    if e1 or e2:
+                        pick_detail += f", err1={e1!r}, err2={e2!r}"
             finally:
                 for pr in (p1, p2):
                     if pr.poll() is None:

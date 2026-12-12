@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/vpnd")
@@ -568,6 +569,87 @@ def turn_on(status_timeout=15.0, wait_lock: bool = False, transition_lock_timeou
         return EXIT_LOCKED
 
 
+def _systemd_system_reachable() -> bool:
+    for sock_path in ("/run/systemd/private", "/run/dbus/system_bus_socket"):
+        if not os.path.exists(sock_path):
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                s.connect(sock_path)
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _matching_vpnd_netns():
+    netns_dir = Path("/run/netns")
+    if not netns_dir.is_dir():
+        return None
+    try:
+        self_st = os.stat("/proc/self/ns/net")
+    except OSError:
+        return None
+    try:
+        host_st = os.stat("/proc/1/ns/net")
+        if (self_st.st_dev, self_st.st_ino) == (host_st.st_dev, host_st.st_ino):
+            return None
+    except OSError:
+        pass
+    try:
+        candidates = sorted(netns_dir.glob("ns-*"))
+    except OSError:
+        return None
+    for cand in candidates:
+        try:
+            st = os.stat(cand)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (self_st.st_dev, self_st.st_ino):
+            return cand.name
+    return None
+
+
+def _detect_vpnd_runtime_isolation():
+    reasons = []
+    try:
+        cg = Path("/proc/self/cgroup").read_text(errors="ignore")
+    except OSError:
+        cg = ""
+    for marker in ("/vpnddirect.slice/", "/vpndvpn.slice/", "/vpndoffline.slice/"):
+        if marker in cg:
+            reasons.append(marker.strip("/"))
+            break
+    matched_ns = _matching_vpnd_netns()
+    if matched_ns:
+        reasons.append(f"vpnd-netns({matched_ns})")
+    if not reasons:
+        return None
+    if not _systemd_system_reachable():
+        return None
+    return ", ".join(reasons)
+
+
+def _reexec_in_host_system_slice(reason: str):
+    unit = f"vpnd-master-{uuid.uuid4().hex[:8]}.service"
+    cmd = [
+        "systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet",
+        "--slice=system.slice",
+        f"--unit={unit}",
+        "-p", "Type=exec",
+        f"-p", f"WorkingDirectory={os.getcwd()}",
+        "--setenv=VPND_MASTER_REEXEC=1",
+    ]
+    for k in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "PATH", "LANG", "LC_ALL", "TERM", "HOME", "USER"):
+        v = os.environ.get(k)
+        if v:
+            cmd.append(f"--setenv={k}={v}")
+    cmd += ["--", sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    res = subprocess.run(cmd, check=False)
+    sys.exit(res.returncode)
+
+
 def main():
     args = sys.argv[1:]
     wait_lock = "--wait" in args
@@ -588,6 +670,11 @@ def main():
     if os.geteuid() != 0:
         print("Must run as root (use pkexec /usr/local/bin/vpn-master ...)", file=sys.stderr)
         sys.exit(EXIT_FAIL)
+
+    if act in ("on", "off", "toggle") and os.environ.get("VPND_MASTER_REEXEC") != "1":
+        iso_reason = _detect_vpnd_runtime_isolation()
+        if iso_reason:
+            _reexec_in_host_system_slice(iso_reason)
 
     if act == "off":
         sys.exit(turn_off(wait_lock=wait_lock))

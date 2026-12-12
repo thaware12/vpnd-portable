@@ -1,0 +1,340 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { RouteOptionItem } from "types.slint";
+import { AlertBanner, GlassCard, MacButton, MacSwitch, StatusPill } from "components.slint";
+
+export component PanelWindow inherits Window {
+    title: "VPN Controller";
+    no-frame: !Theme.ssd-mode;
+    background: transparent;
+    preferred-width: 420px;
+    preferred-height: 540px;
+    min-width: 340px;
+    min-height: 400px;
+
+    in-out property <string> master-state-raw: "on";
+    in-out property <string> master-state-label: "ON";
+    in-out property <bool> master-busy: false;
+    in-out property <bool> daemon-online: false;
+    in-out property <bool> firewall-ok: false;
+    in-out property <string> status-summary: "Connecting…";
+    in-out property <string> notice-text: "";
+    in-out property <bool> notice-ok: true;
+
+    in-out property <bool> global-enabled: false;
+    in-out property <string> global-route: "offline";
+    in-out property <bool> follow-global: true;
+    in-out property <bool> always-open-picker: false;
+    in-out property <[RouteOptionItem]> route-options: [];
+    in-out property <string> details-summary: "Loading…";
+
+    callback toggle-master(bool);
+    callback set-global-enabled(bool);
+    callback select-global-route(string);
+    callback set-follow-global(bool);
+    callback set-always-open-picker(bool);
+    callback refresh-now();
+    callback reload-configs();
+    callback open-full-manager();
+    callback close-panel();
+
+    init => {
+        key-scope.focus();
+    }
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-panel();
+                return accept;
+            }
+            return reject;
+        }
+
+        frame := Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
+            background: Theme.window-bg;
+            border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
+            border-color: Theme.border-subtle;
+            backdrop-blur: Theme.backdrop-blur-px;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+
+                // Draggable quick-panel title bar
+                Rectangle {
+                    height: 48px;
+                    background: Theme.sidebar-bg;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            horizontal-stretch: 0;
+                            text: "VPN Controller";
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size + 1.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 12px;
+
+                            WindowMoveArea {
+                                width: 100%;
+                                height: 100%;
+                                enabled: !Theme.ssd-mode;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+
+                            StatusPill {
+                                text: "Master: " + root.master-state-label;
+                                dot-color: root.master-state-raw == "on"
+                                    ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                                    : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                            }
+                        }
+
+                        if !Theme.ssd-mode : VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+
+                            close-hit := TouchArea {
+                                width: 22px;
+                                height: 22px;
+                                mouse-cursor: pointer;
+                                clicked => { root.close-panel(); }
+
+                                Rectangle {
+                                    width: 14px;
+                                    height: 14px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 7px;
+                                    background: close-hit.has-hover ? #FF6B63 : #FF5F57;
+                                    border-width: 0.5px;
+                                    border-color: #00000033;
+
+                                    Text {
+                                        text: close-hit.has-hover ? "×" : "";
+                                        color: #4D0000;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                panel-scroll := ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                    VerticalLayout {
+                        width: panel-scroll.visible-width;
+                        padding: 14px;
+                        padding-right: 18px;
+                        spacing: 12px;
+
+                        Text {
+                            text: root.status-summary;
+                            color: root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn;
+                            font-size: Theme.base-font-size - 0.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.notice-text != "" : AlertBanner {
+                            severity: root.notice-ok ? "info" : "err";
+                            title: root.notice-ok ? "Notice" : "Action Failed";
+                            body: root.notice-text;
+                        }
+
+                        GlassCard {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: "VPN System (Master)";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.base-font-size;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.master-busy
+                                                ? "Transitioning firewall state…"
+                                                : "OFF disables app_gate for new launches";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.base-font-size - 2px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    MacSwitch {
+                                        checked: root.master-state-raw == "on";
+                                        enabled: !root.master-busy;
+                                        toggled(en) => { root.toggle-master(en); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Global VPN";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    MacSwitch {
+                                        checked: root.global-enabled;
+                                        enabled: root.daemon-online;
+                                        toggled(en) => { root.set-global-enabled(en); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "GLOBAL ROUTE";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                }
+
+                                FlexboxLayout {
+                                    flex-direction: row;
+                                    flex-wrap: wrap;
+                                    spacing: 6px;
+
+                                    for opt in root.route-options : MacButton {
+                                        label: opt.label;
+                                        compact: true;
+                                        active-pill: root.global-route == opt.key;
+                                        enabled: root.daemon-online;
+                                        clicked => { root.select-global-route(opt.key); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Follow Global VPN";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    MacSwitch {
+                                        checked: root.follow-global;
+                                        enabled: root.daemon-online;
+                                        toggled(en) => { root.set-follow-global(en); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Always Open Route List";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.base-font-size - 0.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    MacSwitch {
+                                        checked: root.always-open-picker;
+                                        enabled: root.daemon-online && !root.follow-global;
+                                        toggled(en) => { root.set-always-open-picker(en); }
+                                    }
+                                }
+                            }
+                        }
+
+                        GlassCard {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "TUNNELS & ACTIVE APPS";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                }
+
+                                Text {
+                                    text: root.details-summary;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.base-font-size - 1.5px;
+                                    font-family: "monospace";
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        FlexboxLayout {
+                            flex-direction: row;
+                            flex-wrap: wrap;
+                            spacing: 8px;
+
+                            MacButton {
+                                label: "Refresh";
+                                compact: true;
+                                clicked => { root.refresh-now(); }
+                            }
+                            MacButton {
+                                label: "Reload Configs";
+                                compact: true;
+                                enabled: root.daemon-online;
+                                clicked => { root.reload-configs(); }
+                            }
+                            MacButton {
+                                label: "Open Manager";
+                                compact: true;
+                                primary: true;
+                                clicked => { root.open-full-manager(); }
+                            }
+                            MacButton {
+                                label: "Close";
+                                compact: true;
+                                clicked => { root.close-panel(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -29,7 +29,6 @@ for f in \
   /usr/local/bin/vpn-ctl \
   /usr/local/bin/vpn-master \
   /usr/local/bin/vpn-admin \
-  /usr/local/bin/vpn-tray \
   /usr/local/bin/vpn-sync-desktop \
   /usr/local/bin/vpn-sync-all-users \
   /usr/local/bin/vpn-selftest \
@@ -63,6 +62,10 @@ printf "\n==================== FRESH POST-BOOT SNAPSHOT & 20-point SELFTEST ====
   readlink -f /etc/resolv.conf
   systemctl is-active nftables.service vpnd.service
   systemctl --user is-active vpn-tray.service
+  echo "--- rust gui & tray binaries ---"
+  ls -la /usr/local/bin/vpnd-manager /usr/local/bin/vpnd-picker /usr/local/bin/vpnd-tray 2>&1 || true
+  /usr/local/bin/vpnd-tray --version 2>&1 || true
+  /usr/local/bin/vpnd-manager --version 2>&1 || true
   echo "--- post-boot startup journal (nftables & vpnd) ---"
   journalctl -b 0 -u nftables.service -u vpnd.service --no-pager -n 50
   echo "--- shojiwm vpn-run keybinds ---"

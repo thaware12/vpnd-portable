@@ -3,7 +3,7 @@ Description=Portable VPN System Tray Applet
 After=dbus.socket
 
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/vpn-tray
+ExecStart=/usr/local/bin/vpnd-tray
 Restart=always
 RestartSec=2
 

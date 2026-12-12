@@ -4510,7 +4510,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vpnd-tray-proto"
+name = "vpnd-tray"
 version = "0.1.0"
 dependencies = [
  "ksni",

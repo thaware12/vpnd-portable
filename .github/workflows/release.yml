@@ -44,25 +44,30 @@ jobs:
         with:
           workspaces: ui
 
-      - name: Build and strip release binary
+      - name: Build and strip release binaries
         run: |
-          cargo build --manifest-path ui/Cargo.toml --release --locked -p vpnd-manager
+          cargo build --manifest-path ui/Cargo.toml --release --locked -p vpnd-manager -p vpnd-tray
           mkdir -p out dist
-          cp ui/target/release/vpnd-manager dist/vpnd-manager
-          strip --strip-all dist/vpnd-manager
-          chmod 0755 dist/vpnd-manager
-          cp dist/vpnd-manager out/vpnd-manager-linux-x86_64
-          file out/vpnd-manager-linux-x86_64
-          file out/vpnd-manager-linux-x86_64 | grep -q "stripped"
-          ls -lh out/vpnd-manager-linux-x86_64
+          for b in vpnd-manager vpnd-tray; do
+            cp "ui/target/release/$b" "dist/$b"
+            strip --strip-all "dist/$b"
+            chmod 0755 "dist/$b"
+            cp "dist/$b" "out/${b}-linux-x86_64"
+            file "out/${b}-linux-x86_64"
+            file "out/${b}-linux-x86_64" | grep -q "stripped"
+            ls -lh "out/${b}-linux-x86_64"
+          done
 
-      - name: Smoke-test binary on fresh minimal Arch Linux container
+      - name: Smoke-test binaries on fresh minimal Arch Linux container
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" archlinux:latest bash -euo pipefail -c '
             pacman -Syu --noconfirm --needed freetype2 fontconfig
             ldd /dist/vpnd-manager
+            ldd /dist/vpnd-tray
             /dist/vpnd-manager --help
             /dist/vpnd-manager --version
+            /dist/vpnd-tray --help
+            /dist/vpnd-tray --version
           '
 
       - name: Package fresh-Arch portable release bundle & checksums
@@ -73,7 +78,7 @@ jobs:
           mkdir -p "$stage"
           cp -a bin etc lib tests install.sh uninstall.sh README.md LICENSE dist "$stage/"
           tar -C stage -czf "$bundle" "vpnd-portable-${ver}"
-          (cd out && sha256sum vpnd-manager-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          (cd out && sha256sum vpnd-manager-linux-x86_64 vpnd-tray-linux-x86_64 "vpnd-portable-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload workflow artifacts

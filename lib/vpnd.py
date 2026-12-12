@@ -49,7 +49,7 @@ WG_QUICK_STRIPPED_KEYS = frozenset({
 })
 WG_ALLOWED_INTERFACE_KEYS = frozenset({"privatekey", "address", "dns", "mtu", "listenport"})
 WG_ALLOWED_PEER_KEYS = frozenset({"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"})
-SKIP_AUTOSTART_APP_IDS = frozenset({"vpn-picker", "vpn-tray", "vpnd-manager"})
+SKIP_AUTOSTART_APP_IDS = frozenset({"vpn-picker", "vpnd-picker", "vpn-tray", "vpnd-tray", "vpnd-manager"})
 
 DEFAULT_MULTI_INSTANCE = [
     "kitty", "alacritty", "foot", "wezterm", "konsole", "gnome-terminal",

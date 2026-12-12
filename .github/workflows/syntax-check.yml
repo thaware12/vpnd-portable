@@ -87,7 +87,9 @@ jobs:
 
       - name: Build stripped release binaries
         run: |
-          cargo build --manifest-path ui/Cargo.toml --release --locked -p vpnd-manager -p vpnd-tray-proto
-          file ui/target/release/vpnd-manager
+          cargo build --manifest-path ui/Cargo.toml --release --locked -p vpnd-manager -p vpnd-tray
+          file ui/target/release/vpnd-manager ui/target/release/vpnd-tray
           file ui/target/release/vpnd-manager | grep -q "stripped"
-          ls -lh ui/target/release/vpnd-manager ui/target/release/vpnd-tray-proto
+          file ui/target/release/vpnd-tray | grep -q "stripped"
+          ! ldd ui/target/release/vpnd-tray | grep -qE "libgtk|libslint|libfontconfig|libfreetype"
+          ls -lh ui/target/release/vpnd-manager ui/target/release/vpnd-tray

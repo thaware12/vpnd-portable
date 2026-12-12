@@ -29,7 +29,13 @@ if len(sys.argv) < 2:
 
 cmd = sys.argv[1]
 if cmd == "panel":
-    subprocess.Popen(["/usr/local/bin/vpn-tray", "--panel"])
+    mgr = "/usr/local/bin/vpnd-manager"
+    if not (os.path.isfile(mgr) and os.access(mgr, os.X_OK)):
+        mgr = shutil.which("vpnd-manager")
+    if not mgr:
+        print("vpnd-manager is not installed", file=sys.stderr)
+        sys.exit(1)
+    subprocess.Popen([mgr, "--panel"], start_new_session=True)
 elif cmd == "manager":
     mgr = "/usr/local/bin/vpnd-manager"
     if not (os.path.isfile(mgr) and os.access(mgr, os.X_OK)):

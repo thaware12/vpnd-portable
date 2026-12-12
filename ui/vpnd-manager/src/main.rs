@@ -2,19 +2,25 @@ mod picker;
 mod state;
 
 use picker::{PickOutcome, PickerKind};
-use slint::{Color, ComponentHandle, SharedString};
-use state::{
-    ControllerState, apply_state_to_ui, check_profile_collision, default_theme_config_path,
-    fetch_all_bundle, merge_bundle, populate_fallback_dir, sync_apps_list_to_ui,
-    sync_autostart_draft_to_ui, sync_config_draft_to_ui, sync_logs_to_ui,
-};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vpnd_core::{
-    EmergencyNicScope, RgbaColor, SingleInstancePolicy, ThemeConfig, VpndAdmin, VpndClient,
-    validate_app_id, validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
+    EmergencyNicScope, MasterStateKind, RgbaColor, SingleInstancePolicy, StatusResponse,
+    ThemeConfig, ValidatedTheme, VpndAdmin, VpndClient, read_master_snapshot, validate_app_id,
+    validate_direct_dns_entry, validate_multi_instance_app, validate_port_str,
     validate_profile_name, validate_terminal_spec,
+};
+
+use state::{
+    ControllerState, apply_state_to_ui, check_profile_collision, default_theme_config_path,
+    fetch_all_bundle, fmt_bytes, merge_bundle, populate_fallback_dir, sync_apps_list_to_ui,
+    sync_autostart_draft_to_ui, sync_config_draft_to_ui, sync_logs_to_ui,
 };
 
 slint::include_modules!();
@@ -28,6 +34,10 @@ struct CliOpts {
     fallback_picker: bool,
     ssd_mode: bool,
     measure_startup: bool,
+    pick_mode: bool,
+    panel_mode: bool,
+    app_id: Option<String>,
+    app_name: Option<String>,
     show_help: bool,
     show_version: bool,
 }
@@ -43,6 +53,22 @@ fn parse_tab_arg(val: &str) -> Option<i32> {
         "services" => Some(6),
         _ => None,
     }
+}
+
+fn parse_cli_invocation<I>(args: I) -> CliOpts
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut it = args.into_iter();
+    let argv0 = it.next().unwrap_or_default();
+    let mut opts = parse_cli_from(it);
+    if let Some(bin_name) = Path::new(&argv0).file_name().and_then(|s| s.to_str())
+        && matches!(bin_name, "vpnd-picker" | "vpn-picker")
+        && !opts.panel_mode
+    {
+        opts.pick_mode = true;
+    }
+    opts
 }
 
 fn parse_cli_from<I>(args: I) -> CliOpts
@@ -62,6 +88,10 @@ where
             "--fallback-picker" => opts.fallback_picker = true,
             "--ssd" => opts.ssd_mode = true,
             "--measure-startup" => opts.measure_startup = true,
+            "--pick" => opts.pick_mode = true,
+            "--panel" => opts.panel_mode = true,
+            "--app-id" => opts.app_id = it.next(),
+            "--app-name" => opts.app_name = it.next(),
             _ => {}
         }
     }
@@ -71,9 +101,10 @@ where
 fn print_help() {
     println!(
         "vpnd-manager {}\n\
-         Stage-2 Desktop Manager for vpnd-portable\n\n\
+         Stage-2 Desktop Manager, Route Picker & Panel for vpnd-portable\n\n\
          USAGE:\n\
-           vpnd-manager [OPTIONS]\n\n\
+           vpnd-manager [OPTIONS]\n\
+           vpnd-picker --app-id <ID> [--app-name <NAME>] [OPTIONS]\n\n\
          OPTIONS:\n\
            --tab <TAB>          Initial tab (overview|apps|profiles|settings|external|diagnostics|services)\n\
            --import <PATH>      Open Profiles tab and preview a WireGuard .conf file\n\
@@ -81,6 +112,10 @@ fn print_help() {
            --renderer <NAME>    Override Slint renderer (skia|femtovg; default: winit-skia)\n\
            --fallback-picker    Force zenity / built-in Slint file picker instead of XDG portal\n\
            --ssd                Use server-side WM decorations instead of frameless macOS CSD\n\
+           --pick               Launch lightweight per-app Route Picker (also via vpnd-picker symlink)\n\
+           --panel              Launch compact floating VPN Controller quick panel\n\
+           --app-id <ID>        Target application ID for --pick mode\n\
+           --app-name <NAME>    Display name for --pick mode\n\
            --measure-startup    Measure startup latency and exit\n\
            -h, --help           Print help\n\
            -V, --version        Print version",
@@ -145,8 +180,7 @@ fn select_renderer(cli_renderer: Option<&str>) -> String {
     detect_backend_label(None)
 }
 
-fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], backend_label: &str) {
-    let g = ui.global::<Theme>();
+fn apply_theme_globals(g: Theme<'_>, cfg: &ThemeConfig, backend_label: &str, ssd_mode: bool) {
     let parse_or = |hex: &str, fb: RgbaColor| RgbaColor::parse_hex(hex).unwrap_or(fb);
     let fb_dark = RgbaColor {
         r: 30,
@@ -155,6 +189,7 @@ fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], bac
         a: 255,
     };
 
+    g.set_ssd_mode(ssd_mode);
     g.set_window_bg(to_slint_color(cfg.parsed_window_bg().unwrap_or(fb_dark)));
     g.set_sidebar_bg(to_slint_color(cfg.parsed_sidebar_bg().unwrap_or(fb_dark)));
     g.set_card_bg(to_slint_color(cfg.parsed_card_bg().unwrap_or(fb_dark)));
@@ -183,6 +218,48 @@ fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], bac
     g.set_theme_name(SharedString::from(cfg.meta.name.as_str()));
     g.set_appearance_mode(SharedString::from(cfg.meta.appearance.as_str()));
     g.set_active_backend(SharedString::from(backend_label));
+}
+
+fn load_startup_theme(
+    explicit_path: Option<&Path>,
+) -> Result<(ValidatedTheme, bool, String), Box<dyn std::error::Error>> {
+    if let Some(tpath) = explicit_path {
+        match ThemeConfig::load_from_file(tpath) {
+            Ok(validated) => Ok((
+                validated,
+                true,
+                format!("Loaded theme from {}", tpath.display()),
+            )),
+            Err(err) => Ok((
+                ThemeConfig::macos_dark_default().validate_and_clamp()?,
+                false,
+                err.to_string(),
+            )),
+        }
+    } else if let Some(persisted) = default_theme_config_path().filter(|p| p.is_file()) {
+        match ThemeConfig::load_from_file(&persisted) {
+            Ok(validated) => {
+                let msg = format!("Loaded persisted theme '{}'", validated.config.meta.name);
+                Ok((validated, true, msg))
+            }
+            Err(err) => Ok((
+                ThemeConfig::macos_dark_default().validate_and_clamp()?,
+                false,
+                format!("Ignored invalid persisted theme ({err}); using default"),
+            )),
+        }
+    } else {
+        Ok((
+            ThemeConfig::macos_dark_default().validate_and_clamp()?,
+            true,
+            "Using built-in macOS Sequoia Dark preset.".to_owned(),
+        ))
+    }
+}
+
+fn apply_theme_to_ui(ui: &AppWindow, cfg: &ThemeConfig, warnings: &[String], backend_label: &str) {
+    let ssd_mode = ui.global::<Theme>().get_ssd_mode();
+    apply_theme_globals(ui.global::<Theme>(), cfg, backend_label, ssd_mode);
 
     let metrics = format!(
         "win_alpha={:.2} sidebar_alpha={:.2} card_alpha={:.2} blur={:.0}px radius={:.0}px font={:.0}px",
@@ -342,9 +419,500 @@ fn spawn_refresh(
     });
 }
 
+fn build_picker_routes(status: &StatusResponse, app_id: &str) -> Vec<PickerRouteItem> {
+    let cur_default = status.state.app_defaults.get(app_id).map(String::as_str);
+    let mut rows = Vec::with_capacity(status.profiles.len() + 3);
+    rows.push(PickerRouteItem {
+        key: SharedString::from("global"),
+        label: SharedString::from(format!(
+            "Use Global VPN Settings ({})",
+            status.effective_global
+        )),
+        badge: SharedString::from("GLOBAL"),
+        is_default: cur_default == Some("global"),
+    });
+    rows.push(PickerRouteItem {
+        key: SharedString::from("direct"),
+        label: SharedString::from("Direct Internet"),
+        badge: SharedString::from("DIRECT"),
+        is_default: cur_default == Some("direct"),
+    });
+    rows.push(PickerRouteItem {
+        key: SharedString::from("offline"),
+        label: SharedString::from("No Internet"),
+        badge: SharedString::from("OFFLINE"),
+        is_default: cur_default == Some("offline"),
+    });
+    for prof in &status.profiles {
+        rows.push(PickerRouteItem {
+            key: SharedString::from(prof.as_str()),
+            label: SharedString::from(format!("WireGuard — {prof}.conf")),
+            badge: SharedString::from("VPN"),
+            is_default: cur_default == Some(prof.as_str()),
+        });
+    }
+    rows
+}
+
+fn run_route_picker(
+    opts: &CliOpts,
+    backend_label: &str,
+    initial_theme: &ValidatedTheme,
+    start: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app_id = opts
+        .app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !opts.measure_startup && app_id.is_none() {
+        eprintln!("Error: --pick / vpnd-picker requires --app-id <ID>");
+        std::process::exit(2);
+    }
+    let app_id = app_id.unwrap_or_else(|| "app".to_owned());
+    let app_name = opts
+        .app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&app_id)
+        .to_owned();
+
+    let picker = RoutePickerWindow::new()?;
+    apply_theme_globals(
+        picker.global::<Theme>(),
+        &initial_theme.config,
+        backend_label,
+        opts.ssd_mode,
+    );
+    picker.set_app_id(SharedString::from(app_id.as_str()));
+    picker.set_app_name(SharedString::from(app_name.as_str()));
+
+    let client = VpndClient::system();
+    if !opts.measure_startup {
+        match client.status() {
+            Ok(st) => {
+                picker.set_effective_global(SharedString::from(st.effective_global.as_str()));
+                let rows = build_picker_routes(&st, &app_id);
+                picker.set_routes(ModelRc::new(VecModel::from(rows)));
+            }
+            Err(err) => {
+                picker.set_error_text(SharedString::from(err.to_string()));
+                picker.set_routes(ModelRc::new(VecModel::from(vec![
+                    PickerRouteItem {
+                        key: SharedString::from("global"),
+                        label: SharedString::from("Use Global VPN Settings"),
+                        badge: SharedString::from("GLOBAL"),
+                        is_default: false,
+                    },
+                    PickerRouteItem {
+                        key: SharedString::from("direct"),
+                        label: SharedString::from("Direct Internet"),
+                        badge: SharedString::from("DIRECT"),
+                        is_default: false,
+                    },
+                    PickerRouteItem {
+                        key: SharedString::from("offline"),
+                        label: SharedString::from("No Internet"),
+                        badge: SharedString::from("OFFLINE"),
+                        is_default: false,
+                    },
+                ])));
+            }
+        }
+    }
+
+    let chosen_route: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    {
+        let weak = picker.as_weak();
+        let chosen = Rc::clone(&chosen_route);
+        picker.on_route_selected(move |route| {
+            let r = route.to_string();
+            *chosen.borrow_mut() = Some(r);
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        });
+    }
+    {
+        let weak = picker.as_weak();
+        let chosen = Rc::clone(&chosen_route);
+        picker.on_cancelled(move || {
+            *chosen.borrow_mut() = None;
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        });
+    }
+    {
+        let weak = picker.as_weak();
+        let client_c = client.clone();
+        let aid = app_id.clone();
+        picker.on_toggle_default(move |route_key, enable| {
+            let rk = route_key.to_string();
+            let target = if enable { Some(rk.as_str()) } else { None };
+            if let Some(win) = weak.upgrade() {
+                win.set_busy(true);
+                match client_c.set_app_default(&aid, target) {
+                    Ok(next_state) => {
+                        win.set_error_text(SharedString::from(""));
+                        let saved = next_state.app_defaults.get(&aid).map(String::as_str);
+                        let cur_model = win.get_routes();
+                        let updated: Vec<PickerRouteItem> = cur_model
+                            .iter()
+                            .map(|mut item| {
+                                item.is_default = saved == Some(item.key.as_str());
+                                item
+                            })
+                            .collect();
+                        win.set_routes(ModelRc::new(VecModel::from(updated)));
+                    }
+                    Err(err) => {
+                        win.set_error_text(SharedString::from(err.to_string()));
+                    }
+                }
+                win.set_busy(false);
+            }
+        });
+    }
+
+    if opts.measure_startup {
+        let weak = picker.as_weak();
+        let backend_owned = backend_label.to_owned();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(16),
+            move || {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                println!("vpnd-picker ({backend_owned}) startup_ms={ms:.2}");
+                if let Some(win) = weak.upgrade() {
+                    let _ = win.hide();
+                }
+            },
+        );
+        picker.run()?;
+        return Ok(());
+    }
+
+    picker.run()?;
+    if let Some(route) = chosen_route.borrow().as_ref() {
+        println!("{route}");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+    std::process::exit(1);
+}
+
+fn sync_panel_state(panel: &PanelWindow, client: &VpndClient) {
+    let master = read_master_snapshot();
+    panel.set_master_state_raw(SharedString::from(master.raw_state.as_str()));
+    panel.set_master_state_label(SharedString::from(master.kind.label()));
+
+    match client.status() {
+        Ok(st) => {
+            panel.set_daemon_online(true);
+            panel.set_firewall_ok(st.firewall_ok);
+            panel.set_global_enabled(st.state.global_enabled);
+            panel.set_global_route(SharedString::from(st.state.global_route.as_str()));
+            panel.set_follow_global(st.state.follow_global);
+            panel.set_always_open_picker(st.state.always_open_picker);
+
+            let fw_tag = if st.firewall_ok { "FW OK" } else { "FW ERROR" };
+            let dcg_tag = if st.direct_cgroups_ok {
+                "Direct OK".to_owned()
+            } else {
+                format!("Direct DEGRADED ({})", st.missing_direct_cgroups.len())
+            };
+            panel.set_status_summary(SharedString::from(if !st.firewall_ok {
+                format!(
+                    "Firewall Error: {}",
+                    st.firewall_error.as_deref().unwrap_or("Integrity failed")
+                )
+            } else {
+                format!(
+                    "● Active · Global: {} ({fw_tag} · {dcg_tag})",
+                    st.effective_global
+                )
+            }));
+
+            let mut route_opts = Vec::with_capacity(st.profiles.len() + 2);
+            for p in &st.profiles {
+                route_opts.push(RouteOptionItem {
+                    key: SharedString::from(p.as_str()),
+                    label: SharedString::from(format!("{p}.conf")),
+                });
+            }
+            route_opts.push(RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            });
+            route_opts.push(RouteOptionItem {
+                key: SharedString::from("offline"),
+                label: SharedString::from("No Internet"),
+            });
+            panel.set_route_options(ModelRc::new(VecModel::from(route_opts)));
+
+            let mut lines = Vec::new();
+            if let Ok(det) = client.details()
+                && let Some(body) = det.details
+            {
+                for (name, stats) in body.tunnels {
+                    let age = stats
+                        .handshake_age_s
+                        .map(|s| format!("{s}s ago"))
+                        .unwrap_or_else(|| "no handshake".to_owned());
+                    lines.push(format!(
+                        "{name}: {age} | ↓{} ↑{}",
+                        fmt_bytes(stats.rx_bytes),
+                        fmt_bytes(stats.tx_bytes)
+                    ));
+                }
+            }
+            if st.active_units.is_empty() {
+                lines.push("Apps: none active".to_owned());
+            } else {
+                let mut apps: Vec<String> = st
+                    .active_units
+                    .values()
+                    .take(6)
+                    .map(|m| format!("{}→{}", m.app_id, m.route))
+                    .collect();
+                apps.sort();
+                lines.push(format!(
+                    "Apps ({}): {}",
+                    st.active_units.len(),
+                    apps.join(", ")
+                ));
+            }
+            panel.set_details_summary(SharedString::from(lines.join("\n")));
+        }
+        Err(err) => {
+            panel.set_daemon_online(false);
+            panel.set_firewall_ok(false);
+            if master.kind == MasterStateKind::OffBypass {
+                panel.set_status_summary(SharedString::from(
+                    "○ Master OFF — Bypass for New Launches (No Firewall)",
+                ));
+                panel.set_details_summary(SharedString::from(
+                    "Firewall stopped. New launches use the host network; already-running routed apps keep their namespace until restarted.",
+                ));
+            } else {
+                panel.set_status_summary(SharedString::from(format!(
+                    "⚠ Daemon Offline (Fail-Closed): {err}"
+                )));
+                panel.set_details_summary(SharedString::from(
+                    "Toggle Master ON to restore, or check vpnd.service.",
+                ));
+            }
+        }
+    }
+}
+
+fn run_compact_panel(
+    opts: &CliOpts,
+    backend_label: &str,
+    initial_theme: &ValidatedTheme,
+    start: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let panel = PanelWindow::new()?;
+    apply_theme_globals(
+        panel.global::<Theme>(),
+        &initial_theme.config,
+        backend_label,
+        opts.ssd_mode,
+    );
+
+    let client = VpndClient::system();
+    let admin = VpndAdmin::default();
+    if !opts.measure_startup {
+        sync_panel_state(&panel, &client);
+    }
+
+    {
+        let weak = panel.as_weak();
+        panel.on_close_panel(move || {
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_refresh_now(move || {
+            if let Some(win) = weak.upgrade() {
+                sync_panel_state(&win, &client_c);
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        let admin_c = admin.clone();
+        panel.on_toggle_master(move |enable| {
+            if let Some(win) = weak.upgrade() {
+                win.set_master_busy(true);
+                win.set_notice_ok(true);
+                win.set_notice_text(SharedString::from(if enable {
+                    "Starting VPN System & verifying firewall…"
+                } else {
+                    "Stopping VPN System (entering bypass)…"
+                }));
+            }
+            let weak_c = weak.clone();
+            let client_in = client_c.clone();
+            let admin_in = admin_c.clone();
+            std::thread::spawn(move || {
+                let res = admin_in.set_master(enable);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_c.upgrade() {
+                        win.set_master_busy(false);
+                        match res {
+                            Ok(m) => {
+                                win.set_notice_ok(!m.partial_nic_restore);
+                                win.set_notice_text(SharedString::from(m.message));
+                            }
+                            Err(err) => {
+                                win.set_notice_ok(false);
+                                win.set_notice_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        sync_panel_state(&win, &client_in);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_set_global_enabled(move |en| {
+            let _ = client_c.set_global_enabled(en);
+            if let Some(win) = weak.upgrade() {
+                sync_panel_state(&win, &client_c);
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_select_global_route(move |r| {
+            let _ = client_c.set_global_route(r.as_str());
+            if let Some(win) = weak.upgrade() {
+                sync_panel_state(&win, &client_c);
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_set_follow_global(move |en| {
+            let _ = client_c.set_follow_global(en);
+            if let Some(win) = weak.upgrade() {
+                sync_panel_state(&win, &client_c);
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_set_always_open_picker(move |en| {
+            let _ = client_c.set_always_open_picker(en);
+            if let Some(win) = weak.upgrade() {
+                sync_panel_state(&win, &client_c);
+            }
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        panel.on_reload_configs(move || {
+            let weak_c = weak.clone();
+            let client_in = client_c.clone();
+            std::thread::spawn(move || {
+                let res = client_in.reload();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_c.upgrade() {
+                        match res {
+                            Ok(r) => {
+                                win.set_notice_ok(r.errors.is_empty());
+                                win.set_notice_text(SharedString::from(format!(
+                                    "Reloaded {} profile(s).",
+                                    r.profiles.len()
+                                )));
+                            }
+                            Err(err) => {
+                                win.set_notice_ok(false);
+                                win.set_notice_text(SharedString::from(err.to_string()));
+                            }
+                        }
+                        sync_panel_state(&win, &client_in);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let weak = panel.as_weak();
+        panel.on_open_full_manager(move || {
+            let exe = std::env::current_exe()
+                .ok()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("vpnd-manager"))
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/vpnd-manager"));
+            let _ = Command::new(exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        });
+    }
+
+    if opts.measure_startup {
+        let weak = panel.as_weak();
+        let backend_owned = backend_label.to_owned();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(16),
+            move || {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                println!("vpnd-panel ({backend_owned}) startup_ms={ms:.2}");
+                if let Some(win) = weak.upgrade() {
+                    let _ = win.hide();
+                }
+            },
+        );
+        panel.run()?;
+        return Ok(());
+    }
+
+    let refresh_timer = slint::Timer::default();
+    {
+        let weak = panel.as_weak();
+        let client_c = client.clone();
+        refresh_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(4),
+            move || {
+                if let Some(win) = weak.upgrade() {
+                    sync_panel_state(&win, &client_c);
+                }
+            },
+        );
+    }
+
+    panel.run()?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let opts = parse_cli_from(std::env::args().skip(1));
+    let opts = parse_cli_invocation(std::env::args());
     if opts.show_help {
         print_help();
         return Ok(());
@@ -355,54 +923,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let backend_label = select_renderer(opts.renderer.as_deref());
+    let (initial_theme, theme_ok, theme_msg) = load_startup_theme(opts.theme_path.as_deref())?;
+
+    if opts.pick_mode {
+        return run_route_picker(&opts, &backend_label, &initial_theme, start);
+    }
+    if opts.panel_mode {
+        return run_compact_panel(&opts, &backend_label, &initial_theme, start);
+    }
+
     let ui = AppWindow::new()?;
     ui.global::<Theme>().set_ssd_mode(opts.ssd_mode);
     if let Some(tab_idx) = opts.initial_tab {
         ui.set_active_tab(tab_idx);
     }
-
-    // Load initial theme: explicit --theme -> persisted ~/.config/vpnd-manager/theme.toml -> built-in dark
-    let initial_theme = if let Some(ref tpath) = opts.theme_path {
-        match ThemeConfig::load_from_file(tpath) {
-            Ok(validated) => {
-                ui.set_theme_status_ok(true);
-                ui.set_theme_status_text(SharedString::from(format!(
-                    "Loaded theme from {}",
-                    tpath.display()
-                )));
-                validated
-            }
-            Err(err) => {
-                ui.set_theme_status_ok(false);
-                ui.set_theme_status_text(SharedString::from(err.to_string()));
-                ThemeConfig::macos_dark_default().validate_and_clamp()?
-            }
-        }
-    } else if let Some(persisted) = default_theme_config_path().filter(|p| p.is_file()) {
-        match ThemeConfig::load_from_file(&persisted) {
-            Ok(validated) => {
-                ui.set_theme_status_ok(true);
-                ui.set_theme_status_text(SharedString::from(format!(
-                    "Loaded persisted theme '{}'",
-                    validated.config.meta.name
-                )));
-                validated
-            }
-            Err(err) => {
-                ui.set_theme_status_ok(false);
-                ui.set_theme_status_text(SharedString::from(format!(
-                    "Ignored invalid persisted theme ({err}); using default"
-                )));
-                ThemeConfig::macos_dark_default().validate_and_clamp()?
-            }
-        }
-    } else {
-        ui.set_theme_status_ok(true);
-        ui.set_theme_status_text(SharedString::from(
-            "Using built-in macOS Sequoia Dark preset.",
-        ));
-        ThemeConfig::macos_dark_default().validate_and_clamp()?
-    };
+    ui.set_theme_status_ok(theme_ok);
+    ui.set_theme_status_text(SharedString::from(theme_msg));
 
     let current_theme = Arc::new(Mutex::new(initial_theme.config.clone()));
     apply_theme_to_ui(
@@ -1652,5 +2188,64 @@ mod tests {
         assert_eq!(state::fmt_bytes(2048), "2.0 KiB");
         assert_eq!(state::fmt_uptime(65), "1m 5s");
         assert_eq!(state::fmt_uptime(3661), "1h 1m 1s");
+    }
+
+    #[test]
+    fn dispatches_picker_and_panel_flags_and_routes() {
+        let pick_via_symlink = parse_cli_invocation(
+            [
+                "/usr/local/bin/vpnd-picker",
+                "--app-id",
+                "kitty",
+                "--app-name",
+                "Kitty",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        assert!(pick_via_symlink.pick_mode);
+        assert!(!pick_via_symlink.panel_mode);
+        assert_eq!(pick_via_symlink.app_id.as_deref(), Some("kitty"));
+        assert_eq!(pick_via_symlink.app_name.as_deref(), Some("Kitty"));
+
+        let panel_opts = parse_cli_invocation(
+            ["/usr/local/bin/vpnd-manager", "--panel"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert!(!panel_opts.pick_mode);
+        assert!(panel_opts.panel_mode);
+
+        let mut app_defaults = std::collections::BTreeMap::new();
+        app_defaults.insert("kitty".to_owned(), "m0".to_owned());
+        let st = StatusResponse {
+            ok: true,
+            firewall_ok: true,
+            firewall_error: None,
+            direct_cgroups_ok: true,
+            missing_direct_cgroups: Vec::new(),
+            direct_cgroup_level: Some(2),
+            state: vpnd_core::DaemonState {
+                global_enabled: true,
+                global_route: "m0".to_owned(),
+                follow_global: false,
+                always_open_picker: false,
+                app_defaults,
+            },
+            profiles: vec!["m0".to_owned(), "warp1".to_owned()],
+            current_namespaces: std::collections::BTreeMap::new(),
+            effective_global: "m0".to_owned(),
+            active_units: std::collections::BTreeMap::new(),
+            last_tamper_event: None,
+            error: None,
+        };
+        let rows = build_picker_routes(&st, "kitty");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].key.as_str(), "global");
+        assert_eq!(rows[1].key.as_str(), "direct");
+        assert_eq!(rows[2].key.as_str(), "offline");
+        assert_eq!(rows[3].key.as_str(), "m0");
+        assert!(rows[3].is_default);
+        assert!(!rows[4].is_default);
     }
 }

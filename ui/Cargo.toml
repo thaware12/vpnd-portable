@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "vpnd-core",
     "vpnd-manager",
-    "vpnd-tray-proto",
+    "vpnd-tray",
 ]
 
 [workspace.package]

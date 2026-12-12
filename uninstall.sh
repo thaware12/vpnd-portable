@@ -350,7 +350,7 @@ if [ "$HAS_PRE_STATE" -eq 0 ]; then
   if [ -e "$HOOK_PATH" ] || [ -L "$HOOK_PATH" ]; then
     LEGACY_REASONS+=("$HOOK_PATH exists")
   fi
-  if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -q "/usr/local/bin/vpn-tray" "$TRAY_UNIT_PATH"; then
+  if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -Eq "/usr/local/bin/vpnd?-tray" "$TRAY_UNIT_PATH"; then
     LEGACY_REASONS+=("$TRAY_UNIT_PATH is a vpnd-managed global tray unit")
   fi
   if [ ! -L "$NM_CONF_PATH" ] && [ -f "$NM_CONF_PATH" ] && grep -q "Managed by vpnd-portable" "$NM_CONF_PATH"; then
@@ -512,7 +512,7 @@ if [ "$HAS_PRE_STATE" -eq 1 ]; then
     fi
   fi
 
-  if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -q "/usr/local/bin/vpn-tray" "$TRAY_UNIT_PATH"; then
+  if [ ! -L "$TRAY_UNIT_PATH" ] && [ -f "$TRAY_UNIT_PATH" ] && grep -Eq "/usr/local/bin/vpnd?-tray" "$TRAY_UNIT_PATH"; then
     if ! systemctl --global disable vpn-tray.service; then
       echo "ABORTED: Failed to disable global vpn-tray.service during restoration. Preserving controller and recovery metadata." >&2
       exit 1
@@ -721,10 +721,12 @@ rm -f \
   /usr/local/bin/vpn-master \
   /usr/local/bin/vpn-admin \
   /usr/local/bin/vpn-tray \
+  /usr/local/bin/vpnd-tray \
   /usr/local/bin/vpn-sync-desktop \
   /usr/local/bin/vpn-sync-all-users \
   /usr/local/bin/vpn-selftest \
   /usr/local/bin/vpn-make-bundle \
+  /usr/local/bin/vpnd-picker \
   /usr/local/bin/vpnd-manager \
   /usr/local/bin/vpnd-tray-proto \
   /usr/local/share/applications/vpnd-manager.desktop \

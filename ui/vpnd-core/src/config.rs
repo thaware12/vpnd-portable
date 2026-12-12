@@ -3,7 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 pub const RESERVED_ROUTE_NAMES: &[&str] = &["global", "direct", "offline"];
-pub const SKIP_SYSTEM_APP_IDS: &[&str] = &["vpn-picker", "vpn-tray", "vpnd-manager"];
+pub const SKIP_SYSTEM_APP_IDS: &[&str] = &[
+    "vpn-picker",
+    "vpnd-picker",
+    "vpn-tray",
+    "vpnd-tray",
+    "vpnd-manager",
+];
 
 pub const DEFAULT_MULTI_INSTANCE_APPS: &[&str] = &[
     "kitty",

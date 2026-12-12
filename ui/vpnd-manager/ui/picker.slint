@@ -1,0 +1,271 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { PickerRouteItem } from "types.slint";
+import { AlertBanner, GlassCard, MacButton, StatusPill } from "components.slint";
+
+export component RoutePickerWindow inherits Window {
+    title: root.app-name != "" ? "Route — " + root.app-name : "vpnd Route Picker";
+    no-frame: !Theme.ssd-mode;
+    background: transparent;
+    preferred-width: 440px;
+    preferred-height: Math.min(540px, Math.max(250px, 196px + root.routes.length * 46px));
+    min-width: 340px;
+    min-height: 220px;
+
+    in-out property <string> app-id: "";
+    in-out property <string> app-name: "";
+    in-out property <string> effective-global: "direct";
+    in-out property <string> error-text: "";
+    in-out property <bool> busy: false;
+    in-out property <[PickerRouteItem]> routes: [];
+
+    callback route-selected(string);
+    callback toggle-default(string, bool);
+    callback cancelled();
+
+    init => {
+        key-scope.focus();
+    }
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+
+        frame := Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Theme.ssd-mode ? 0px : Theme.window-radius-px;
+            background: Theme.window-bg;
+            border-width: Theme.ssd-mode ? 0px : Theme.border-width-px;
+            border-color: Theme.border-subtle;
+            backdrop-blur: Theme.backdrop-blur-px;
+            clip: true;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+
+                // Draggable header bar with right close control
+                Rectangle {
+                    height: 54px;
+                    background: Theme.sidebar-bg;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: root.app-name != "" ? root.app-name : root.app-id;
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size + 1.5px;
+                                font-weight: 700;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: "Click a route to launch once · Toggle Default to save";
+                                color: Theme.text-muted;
+                                font-size: Theme.base-font-size - 2px;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                        }
+
+                        if !Theme.ssd-mode : VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+
+                            close-hit := TouchArea {
+                                width: 22px;
+                                height: 22px;
+                                mouse-cursor: pointer;
+                                clicked => { root.cancelled(); }
+
+                                Rectangle {
+                                    width: 14px;
+                                    height: 14px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 7px;
+                                    background: close-hit.has-hover ? #FF6B63 : #FF5F57;
+                                    border-width: 0.5px;
+                                    border-color: #00000033;
+
+                                    Text {
+                                        text: close-hit.has-hover ? "×" : "";
+                                        color: #4D0000;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    WindowMoveArea {
+                        enabled: !Theme.ssd-mode;
+                        width: parent.width - (Theme.ssd-mode ? 0px : 44px);
+                        height: 100%;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 14px;
+                    spacing: 10px;
+
+                    if root.error-text != "" : AlertBanner {
+                        severity: "err";
+                        title: "Route Picker Error";
+                        body: root.error-text;
+                    }
+
+                    GlassCard {
+                        vertical-stretch: 1;
+
+                        picker-scroll := ScrollView {
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                            VerticalLayout {
+                                width: picker-scroll.visible-width;
+                                padding: 10px;
+                                padding-right: 16px;
+                                spacing: 7px;
+
+                                if root.routes.length == 0 : Text {
+                                    text: "No routes available.";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.base-font-size - 0.5px;
+                                    wrap: word-wrap;
+                                }
+
+                                for opt in root.routes : HorizontalLayout {
+                                    spacing: 8px;
+                                    height: 36px;
+
+                                    route-btn := Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        height: 36px;
+                                        border-radius: 8px;
+                                        background: btn-ta.pressed
+                                            ? Theme.accent.with-alpha(0.28)
+                                            : (btn-ta.has-hover
+                                                ? Theme.card-hover-bg
+                                                : (opt.is-default ? Theme.accent.with-alpha(0.14) : Theme.window-bg.with-alpha(0.75)));
+                                        border-width: 1px;
+                                        border-color: opt.is-default ? Theme.accent.with-alpha(0.55) : Theme.border-subtle;
+
+                                        btn-ta := TouchArea {
+                                            enabled: !root.busy;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.route-selected(opt.key); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+
+                                            Rectangle {
+                                                horizontal-stretch: 0;
+                                                width: 58px;
+                                                height: 20px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 5px;
+                                                background: opt.badge == "VPN"
+                                                    ? Theme.status-ok.with-alpha(0.18)
+                                                    : (opt.badge == "DIRECT"
+                                                        ? Theme.accent.with-alpha(0.18)
+                                                        : (opt.badge == "OFFLINE"
+                                                            ? Theme.status-err.with-alpha(0.18)
+                                                            : Theme.text-muted.with-alpha(0.18)));
+
+                                                Text {
+                                                    text: opt.badge;
+                                                    color: opt.badge == "VPN"
+                                                        ? Theme.status-ok
+                                                        : (opt.badge == "DIRECT"
+                                                            ? Theme.accent-hover
+                                                            : (opt.badge == "OFFLINE" ? Theme.status-err : Theme.text-secondary));
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: opt.label;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.base-font-size - 0.5px;
+                                                font-weight: opt.is-default ? 600 : 500;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+
+                                        MacButton {
+                                            label: opt.is-default ? "Default ✓" : "Default";
+                                            compact: true;
+                                            active-pill: opt.is-default;
+                                            enabled: !root.busy;
+                                            clicked => { root.toggle-default(opt.key, !opt.is-default); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        StatusPill {
+                            text: "Global: " + root.effective-global;
+                            dot-color: root.effective-global == "offline"
+                                ? Theme.status-err
+                                : (root.effective-global == "direct" ? Theme.status-warn : Theme.status-ok);
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        MacButton {
+                            label: "Cancel (Esc)";
+                            compact: true;
+                            clicked => { root.cancelled(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
