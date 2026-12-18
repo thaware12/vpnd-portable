@@ -1,6 +1,6 @@
 # Maintainer: thaware12 <https://github.com/thaware12/vpnd-portable>
 pkgname=vpnd-portable-bin
-pkgver=3.1.0
+pkgver=3.2.0
 pkgrel=1
 pkgdesc="Fail-closed, default-deny per-app & service WireGuard VPN controller with Rust/Slint GUI and ksni tray"
 arch=('x86_64')
@@ -67,6 +67,10 @@ package() {
   install -Dm644 etc/polkit-1/rules.d/50-vpnd-master.rules "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
   sed -i 's|"/usr/local/bin/vpn-master"|"/usr/bin/vpn-master"|' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
   grep -Fq '"/usr/bin/vpn-master"' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-master.rules"
+
+  install -Dm644 etc/polkit-1/rules.d/50-vpnd-setup.rules "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-setup.rules"
+  sed -i 's|"/usr/local/bin/vpn-setup"|"/usr/bin/vpn-setup"|' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-setup.rules"
+  grep -Fq '"/usr/bin/vpn-setup"' "$pkgdir/usr/share/polkit-1/rules.d/50-vpnd-setup.rules"
 
   install -Dm644 etc/nftables.conf "$pkgdir/usr/share/vpnd/templates/nftables.conf.vpnd"
   install -Dm644 etc/NetworkManager/conf.d/99-vpnd-connectivity.conf "$pkgdir/usr/share/vpnd/templates/99-vpnd-connectivity.conf.vpnd"
