@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import {
     ActiveAppItem,
+    LiveIpItem,
     RouteOptionItem,
     TunnelItem,
 } from "../types.slint";
@@ -40,13 +41,28 @@ export component OverviewView inherits VerticalLayout {
     in property <string> overview-notice: "";
     in property <bool> overview-notice-ok: true;
 
+    in property <bool> system-activated: false;
+    in property <bool> setup-busy: false;
+    in property <string> setup-feedback: "";
+    in property <bool> setup-feedback-ok: true;
+    in property <bool> admin-busy: false;
+    in property <bool> has-unapplied-detected-presets: false;
+    in property <string> detected-presets-summary: "";
+    in property <string> copied-label: "";
+
     in property <bool> external-warning-active: false;
     in property <string> external-warning-message: "";
 
+    in property <[LiveIpItem]> live-ips: [];
     in property <[TunnelItem]> tunnels: [];
     in property <[ActiveAppItem]> active-apps: [];
 
     callback toggle-master(bool);
+    callback activate-system();
+    callback open-direct-shell();
+    callback copy-text(string);
+    callback apply-detected-presets(bool);
+    callback open-services-tab();
     callback set-global-enabled(bool);
     callback select-global-route(string);
     callback set-follow-global(bool);
@@ -55,6 +71,28 @@ export component OverviewView inherits VerticalLayout {
     callback open-external-tab();
 
     spacing: Theme.compact-density ? 11px : 14px;
+
+    if !root.system-activated : AlertBanner {
+        severity: "warn";
+        title: "System Not Activated Yet";
+        body: "Firewall rules (/etc/nftables.conf) and vpnd host integration are not installed yet. Click Activate System below (or run `sudo vpn-setup activate`) when ready.";
+        action-label: root.setup-busy ? "Activating…" : "Activate System";
+        action-clicked => { root.activate-system(); }
+    }
+
+    if root.setup-feedback != "" : AlertBanner {
+        severity: root.setup-feedback-ok ? "ok" : "err";
+        title: root.setup-feedback-ok ? "System Setup" : "System Setup Failed";
+        body: root.setup-feedback;
+    }
+
+    if root.system-activated && root.daemon-online && root.has-unapplied-detected-presets : AlertBanner {
+        severity: "info";
+        title: "Detected Ecosystem Services & LAN Tools Ready";
+        body: root.detected-presets-summary + " Apply recommended Direct Internet & LAN presets cleanly without turning Master VPN OFF.";
+        action-label: root.admin-busy ? "Applying…" : "Apply Detected Presets";
+        action-clicked => { root.apply-detected-presets(true); }
+    }
 
     if root.external-warning-active : AlertBanner {
         severity: "warn";
@@ -127,12 +165,25 @@ export component OverviewView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         alignment: center;
                         MacButton {
+                            label: "Open Direct Shell";
+                            compact: true;
+                            enabled: !root.master-busy && !root.setup-busy;
+                            clicked => { root.open-direct-shell(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
                             label: root.master-busy
                                 ? "Switching…"
-                                : (root.master-state-raw == "on" ? "Turn Master OFF" : "Turn Master ON");
-                            primary: root.master-state-raw != "on";
-                            danger: root.master-state-raw == "on";
-                            enabled: !root.master-busy;
+                                : (!root.system-activated
+                                    ? "Not Activated"
+                                    : (root.master-state-raw == "on" ? "Turn Master OFF" : "Turn Master ON"));
+                            primary: root.master-state-raw != "on" && root.system-activated;
+                            danger: root.master-state-raw == "on" && root.system-activated;
+                            enabled: root.system-activated && !root.master-busy && !root.setup-busy;
                             clicked => {
                                 root.toggle-master(root.master-state-raw != "on");
                             }
@@ -306,6 +357,108 @@ export component OverviewView inherits VerticalLayout {
                 color: root.overview-notice-ok ? Theme.status-ok : Theme.status-err;
                 font-size: Theme.base-font-size - 0.5px;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    // Live Network & Interface IPs
+    GlassCard {
+        VerticalLayout {
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Live Network & Interface IPs";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
+                }
+
+                if root.copied-label != "" : VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.copied-label;
+                        dot-color: Theme.status-ok;
+                    }
+                }
+            }
+
+            if root.live-ips.length == 0 : Text {
+                text: "No active LAN, mesh, or tunnel IP addresses detected yet.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+
+            for item in root.live-ips : Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: item.label + (item.iface != "" ? (" · " + item.iface) : "");
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size - 0.5px;
+                            font-weight: 600;
+                            min-width: 0px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        if item.ipv4 != "" : MacButton {
+                            label: "Copy IPv4";
+                            compact: true;
+                            pill: true;
+                            clicked => { root.copy-text(item.ipv4); }
+                        }
+                        if item.ipv6 != "" : MacButton {
+                            label: "Copy IPv6";
+                            compact: true;
+                            pill: true;
+                            clicked => { root.copy-text(item.ipv6); }
+                        }
+                        if item.kind == "wireguard" && item.extra != "" && item.extra != "-" : MacButton {
+                            label: "Copy Endpoint";
+                            compact: true;
+                            pill: true;
+                            clicked => { root.copy-text(item.extra); }
+                        }
+                    }
+
+                    if item.ipv4 != "" : KeyValueRow {
+                        label: "IPv4";
+                        value: item.ipv4;
+                        monospace: true;
+                    }
+                    if item.ipv6 != "" : KeyValueRow {
+                        label: "IPv6";
+                        value: item.ipv6;
+                        monospace: true;
+                    }
+                    if item.extra != "" : KeyValueRow {
+                        label: item.kind == "wireguard" ? "Endpoint / Origin" : "Details";
+                        value: item.extra;
+                        monospace: true;
+                    }
+                }
             }
         }
     }

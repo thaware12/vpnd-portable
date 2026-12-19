@@ -2,12 +2,14 @@ import { Theme } from "../theme.slint";
 import {
     ContainerItem,
     ExternalVpnItem,
+    LiveIpItem,
     RuntimeStatusItem,
 } from "../types.slint";
 import {
     AlertBanner,
     GlassCard,
     KeyValueRow,
+    MacButton,
     StatusPill,
 } from "../components.slint";
 
@@ -17,12 +19,16 @@ export component ExternalView inherits VerticalLayout {
     in property <bool> warning-active: false;
     in property <string> warning-message: "";
     in property <string> warning-interfaces: "";
+    in property <string> copied-label: "";
+    in property <[LiveIpItem]> host-lan-ips: [];
     in property <[ExternalVpnItem]> external-vpns: [];
     in property <[RuntimeStatusItem]> runtimes: [];
     in property <[ContainerItem]> containers: [];
     in property <[string]> bridges: [];
     in property <[string]> default-routes: [];
     in property <int> veth-count: 0;
+
+    callback copy-text(string);
 
     spacing: Theme.compact-density ? 11px : 14px;
 
@@ -63,6 +69,79 @@ export component ExternalView inherits VerticalLayout {
                     StatusPill {
                         text: root.separated-label;
                         dot-color: Theme.accent;
+                    }
+                }
+            }
+
+            if root.copied-label != "" : StatusPill {
+                text: root.copied-label;
+                dot-color: Theme.status-ok;
+            }
+
+            if root.host-lan-ips.length > 0 : Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "Host LAN Interfaces";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 600;
+                    }
+
+                    for lan[idx] in root.host-lan-ips : VerticalLayout {
+                        spacing: 6px;
+
+                        if idx > 0 : Rectangle {
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: lan.iface != "" ? lan.iface : lan.label;
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size - 0.5px;
+                                font-weight: 600;
+                                min-width: 0px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            if lan.ipv4 != "" : MacButton {
+                                label: "Copy IPv4";
+                                compact: true;
+                                pill: true;
+                                clicked => { root.copy-text(lan.ipv4); }
+                            }
+                            if lan.ipv6 != "" : MacButton {
+                                label: "Copy IPv6";
+                                compact: true;
+                                pill: true;
+                                clicked => { root.copy-text(lan.ipv6); }
+                            }
+                        }
+
+                        if lan.ipv4 != "" : KeyValueRow {
+                            label: "IPv4";
+                            value: lan.ipv4;
+                            monospace: true;
+                        }
+                        if lan.ipv6 != "" : KeyValueRow {
+                            label: "IPv6";
+                            value: lan.ipv6;
+                            monospace: true;
+                        }
                     }
                 }
             }
@@ -117,6 +196,36 @@ export component ExternalView inherits VerticalLayout {
                         label: "Host Interfaces";
                         value: vpn.interfaces;
                         monospace: true;
+                    }
+                    if vpn.ipv4 != "" : HorizontalLayout {
+                        spacing: 8px;
+                        KeyValueRow {
+                            horizontal-stretch: 1;
+                            label: "IPv4";
+                            value: vpn.ipv4;
+                            monospace: true;
+                        }
+                        MacButton {
+                            label: "Copy IPv4";
+                            compact: true;
+                            pill: true;
+                            clicked => { root.copy-text(vpn.ipv4); }
+                        }
+                    }
+                    if vpn.ipv6 != "" : HorizontalLayout {
+                        spacing: 8px;
+                        KeyValueRow {
+                            horizontal-stretch: 1;
+                            label: "IPv6";
+                            value: vpn.ipv6;
+                            monospace: true;
+                        }
+                        MacButton {
+                            label: "Copy IPv6";
+                            compact: true;
+                            pill: true;
+                            clicked => { root.copy-text(vpn.ipv6); }
+                        }
                     }
                     if vpn.detail != "" : KeyValueRow {
                         label: "Details";

@@ -1,6 +1,6 @@
 use crate::config::{
     VpndConfig, validate_app_id, validate_autostart_map, validate_profile_name,
-    validate_service_unit_name,
+    validate_service_policy, validate_service_unit_name, validate_terminal_spec,
 };
 use crate::paths::{resolve_pkexec_bin, resolve_system_bin};
 use crate::rpc::ProfileMeta;
@@ -12,7 +12,33 @@ use std::process::{Command, Output, Stdio};
 
 pub const DEFAULT_VPN_ADMIN_BIN: &str = "/usr/local/bin/vpn-admin";
 pub const DEFAULT_VPN_MASTER_BIN: &str = "/usr/local/bin/vpn-master";
+pub const DEFAULT_VPN_SETUP_BIN: &str = "/usr/local/bin/vpn-setup";
+pub const DEFAULT_VPN_RUN_BIN: &str = "/usr/local/bin/vpn-run";
 pub const DEFAULT_PKEXEC_BIN: &str = "pkexec";
+pub const DIRECT_TERMINAL_FALLBACKS: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "foot",
+    "wezterm",
+    "ghostty",
+    "konsole",
+    "gnome-terminal",
+    "xterm",
+];
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct EndpointResolution {
+    #[serde(default)]
+    pub origin_host: String,
+    #[serde(default)]
+    pub resolved_ip: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub family: u8,
+    #[serde(default)]
+    pub endpoint: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ValidateProfileResult {
@@ -23,6 +49,10 @@ pub struct ValidateProfileResult {
     pub valid: Option<bool>,
     #[serde(default)]
     pub profile: Option<ProfileMeta>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub resolutions: Vec<EndpointResolution>,
     #[serde(default)]
     pub suggested_name: Option<String>,
     #[serde(default)]
@@ -41,6 +71,10 @@ pub struct ImportProfileResult {
     #[serde(default)]
     pub profile: Option<ProfileMeta>,
     #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub resolutions: Vec<EndpointResolution>,
+    #[serde(default)]
     pub overwritten: bool,
     #[serde(default)]
     pub stripped_directives: Vec<String>,
@@ -52,6 +86,54 @@ pub struct ImportProfileResult {
     pub reloaded: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReresolveEndpointResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub profile: Option<ProfileMeta>,
+    #[serde(default)]
+    pub resolutions: Vec<EndpointResolution>,
+    #[serde(default)]
+    pub daemon_active: bool,
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApplyPresetsResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub presets_requested: Vec<String>,
+    #[serde(default)]
+    pub app_presets_applied: Vec<String>,
+    #[serde(default)]
+    pub app_defaults_desired: BTreeMap<String, String>,
+    #[serde(default)]
+    pub units_applied: Vec<String>,
+    #[serde(default)]
+    pub restarted_units: Vec<String>,
+    #[serde(default)]
+    pub desktop_synced: bool,
+    #[serde(default)]
+    pub config: VpndConfig,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
+    #[serde(default)]
+    pub daemon_active: bool,
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupCommandResult {
+    pub activated: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,6 +253,8 @@ impl std::error::Error for AdminError {}
 pub struct VpndAdmin {
     admin_bin: PathBuf,
     master_bin: PathBuf,
+    setup_bin: PathBuf,
+    run_bin: PathBuf,
     pkexec_bin: PathBuf,
 }
 
@@ -179,6 +263,8 @@ impl Default for VpndAdmin {
         Self {
             admin_bin: resolve_system_bin("vpn-admin"),
             master_bin: resolve_system_bin("vpn-master"),
+            setup_bin: resolve_system_bin("vpn-setup"),
+            run_bin: resolve_system_bin("vpn-run"),
             pkexec_bin: resolve_pkexec_bin(),
         }
     }
@@ -200,8 +286,20 @@ impl VpndAdmin {
         Self {
             admin_bin: admin_bin.into(),
             master_bin: master_bin.into(),
+            setup_bin: resolve_system_bin("vpn-setup"),
+            run_bin: resolve_system_bin("vpn-run"),
             pkexec_bin: pkexec_bin.into(),
         }
+    }
+
+    pub fn with_setup_binary(mut self, setup_bin: impl Into<PathBuf>) -> Self {
+        self.setup_bin = setup_bin.into();
+        self
+    }
+
+    pub fn with_run_binary(mut self, run_bin: impl Into<PathBuf>) -> Self {
+        self.run_bin = run_bin.into();
+        self
     }
 
     /// Invokes `/usr/local/bin/vpn-admin validate-profile --file <path>` directly
@@ -245,6 +343,94 @@ impl VpndAdmin {
         }
         let output = self.run_pkexec(&args, None)?;
         parse_admin_json(&output)
+    }
+
+    /// Invokes `pkexec <prefix>/bin/vpn-admin reresolve-endpoint --name <name>`.
+    pub fn reresolve_endpoint(&self, name: &str) -> Result<ReresolveEndpointResult, AdminError> {
+        let valid_name = validate_profile_name(name).map_err(|e| AdminError::Rejected(e.0))?;
+        let args = vec![
+            self.admin_bin.display().to_string(),
+            "reresolve-endpoint".to_owned(),
+            "--name".to_owned(),
+            valid_name,
+        ];
+        let output = self.run_pkexec(&args, None)?;
+        parse_admin_json(&output)
+    }
+
+    /// Invokes `pkexec <prefix>/bin/vpn-admin apply-presets --preset <id> ... [--restart]`.
+    pub fn apply_presets(
+        &self,
+        presets: &[&str],
+        restart: bool,
+    ) -> Result<ApplyPresetsResult, AdminError> {
+        if presets.is_empty() {
+            return Err(AdminError::Rejected(
+                "At least one preset ID is required".to_owned(),
+            ));
+        }
+        let mut args = vec![
+            self.admin_bin.display().to_string(),
+            "apply-presets".to_owned(),
+        ];
+        for preset in presets {
+            let clean = preset.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            args.push("--preset".to_owned());
+            args.push(clean.to_owned());
+        }
+        if restart {
+            args.push("--restart".to_owned());
+        }
+        let output = self.run_pkexec(&args, None)?;
+        parse_admin_json(&output)
+    }
+
+    /// Invokes `pkexec <prefix>/bin/vpn-setup activate [--allow-no-profiles]`.
+    pub fn activate_system(
+        &self,
+        allow_no_profiles: bool,
+    ) -> Result<SetupCommandResult, AdminError> {
+        let mut args = vec![self.setup_bin.display().to_string(), "activate".to_owned()];
+        if allow_no_profiles {
+            args.push("--allow-no-profiles".to_owned());
+        }
+        let output = self.run_pkexec(&args, None)?;
+        parse_setup_output(&output, true)
+    }
+
+    /// Invokes `pkexec <prefix>/bin/vpn-setup deactivate [--stop-apps]`.
+    pub fn deactivate_system(&self, stop_apps: bool) -> Result<SetupCommandResult, AdminError> {
+        let mut args = vec![
+            self.setup_bin.display().to_string(),
+            "deactivate".to_owned(),
+        ];
+        if stop_apps {
+            args.push("--stop-apps".to_owned());
+        }
+        let output = self.run_pkexec(&args, None)?;
+        parse_setup_output(&output, false)
+    }
+
+    /// Launches the resolved terminal inside Direct Internet via `vpn-run --route direct -- <term>`.
+    pub fn launch_direct_shell(&self, config_terminal: &str) -> Result<String, AdminError> {
+        let term_argv = resolve_direct_terminal(config_terminal)?;
+        let label = term_argv.join(" ");
+        let mut cmd = Command::new(&self.run_bin);
+        cmd.arg("--route")
+            .arg("direct")
+            .arg("--")
+            .args(&term_argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map_err(|source| AdminError::SpawnFailed {
+            binary: self.run_bin.clone(),
+            source,
+        })?;
+        Ok(label)
     }
 
     /// Invokes `pkexec /usr/local/bin/vpn-admin remove-profile --name <name>`.
@@ -312,20 +498,15 @@ impl VpndAdmin {
         policy: &str,
         restart: bool,
     ) -> Result<ServicePolicyResult, AdminError> {
-        let valid_unit = validate_service_unit_name(unit).map_err(|e| AdminError::Rejected(e.0))?;
-        let pol = policy.trim();
-        if pol.is_empty() {
-            return Err(AdminError::Rejected(
-                "Service policy cannot be empty".to_owned(),
-            ));
-        }
+        let (valid_unit, pol) =
+            validate_service_policy(unit, policy).map_err(|e| AdminError::Rejected(e.0))?;
         let mut args = vec![
             self.admin_bin.display().to_string(),
             "set-service-policy".to_owned(),
             "--unit".to_owned(),
             valid_unit,
             "--policy".to_owned(),
-            pol.to_owned(),
+            pol,
         ];
         if restart {
             args.push("--restart".to_owned());
@@ -545,6 +726,174 @@ impl HasAdminOkError for RestartServiceResult {
     }
 }
 
+impl HasAdminOkError for ReresolveEndpointResult {
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+impl HasAdminOkError for ApplyPresetsResult {
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+fn parse_setup_output(output: &Output, activating: bool) -> Result<SetupCommandResult, AdminError> {
+    let code = output.status.code();
+    let stdout = redact_key_lines(String::from_utf8_lossy(&output.stdout).trim());
+    let stderr = redact_key_lines(String::from_utf8_lossy(&output.stderr).trim());
+    let combined = if !stderr.is_empty() && !stdout.is_empty() {
+        format!("{stdout}\n{stderr}")
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+
+    if code == Some(126) {
+        return Err(AdminError::Rejected(
+            "Polkit authentication was cancelled by user.".to_owned(),
+        ));
+    }
+    if code == Some(127) && combined.is_empty() {
+        return Err(AdminError::Rejected(
+            "Polkit authentication failed or no authentication agent is running.".to_owned(),
+        ));
+    }
+    if output.status.success() {
+        return Ok(SetupCommandResult {
+            activated: activating,
+            message: if combined.is_empty() {
+                if activating {
+                    "System activated cleanly".to_owned()
+                } else {
+                    "System deactivated cleanly".to_owned()
+                }
+            } else {
+                combined
+            },
+        });
+    }
+    Err(AdminError::Rejected(if combined.is_empty() {
+        format!("vpn-setup exited with status {}", output.status)
+    } else {
+        combined
+    }))
+}
+
+fn binary_exists_on_path(bin_name: &str) -> bool {
+    let p = Path::new(bin_name);
+    if p.is_absolute() {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the terminal command for Open Direct Shell: `$TERMINAL` first, then the documented fallback order.
+pub fn resolve_direct_terminal_with<F>(
+    env_terminal: Option<&str>,
+    config_terminal: &str,
+    mut bin_exists: F,
+) -> Result<Vec<String>, AdminError>
+where
+    F: FnMut(&str) -> bool,
+{
+    if let Some(raw_env) = env_terminal
+        && let Ok(spec) = validate_terminal_spec(raw_env)
+        && !spec.is_empty()
+    {
+        let tokens: Vec<String> = spec.split_whitespace().map(str::to_owned).collect();
+        if let Some(bin) = tokens.first()
+            && bin_exists(bin)
+        {
+            return Ok(tokens);
+        }
+    }
+
+    for cand in DIRECT_TERMINAL_FALLBACKS {
+        if bin_exists(cand) {
+            return Ok(vec![(*cand).to_owned()]);
+        }
+    }
+
+    if let Ok(spec) = validate_terminal_spec(config_terminal)
+        && !spec.is_empty()
+    {
+        let tokens: Vec<String> = spec.split_whitespace().map(str::to_owned).collect();
+        if let Some(bin) = tokens.first()
+            && bin_exists(bin)
+        {
+            return Ok(tokens);
+        }
+    }
+
+    Err(AdminError::Rejected(format!(
+        "No supported terminal emulator found (checked $TERMINAL and {})",
+        DIRECT_TERMINAL_FALLBACKS.join(", ")
+    )))
+}
+
+pub fn resolve_direct_terminal(config_terminal: &str) -> Result<Vec<String>, AdminError> {
+    let env_term = std::env::var("TERMINAL").ok();
+    resolve_direct_terminal_with(env_term.as_deref(), config_terminal, binary_exists_on_path)
+}
+
+/// Best-effort CLI clipboard fallback (`wl-copy` / `xclip` / `xsel`) paired with Slint clipboard.
+pub fn copy_text_cli_fallback(text: &str) -> bool {
+    let candidates: Vec<(&str, Vec<&str>)> = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        vec![
+            ("wl-copy", Vec::new()),
+            ("xclip", vec!["-selection", "clipboard"]),
+            ("xsel", vec!["--clipboard", "--input"]),
+        ]
+    } else {
+        vec![
+            ("xclip", vec!["-selection", "clipboard"]),
+            ("xsel", vec!["--clipboard", "--input"]),
+            ("wl-copy", Vec::new()),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        if !binary_exists_on_path(bin) {
+            continue;
+        }
+        let Ok(mut child) = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if let Ok(status) = child.wait()
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_admin_json<T>(output: &Output) -> Result<T, AdminError>
 where
     T: serde::de::DeserializeOwned + HasAdminOkError,
@@ -698,6 +1047,29 @@ exit 3
                 .set_service_policy("NetworkManager.service", "direct", false)
                 .is_err()
         );
+        // Option A: external units accept direct/block but reject global/VPN routes
+        assert!(
+            admin
+                .set_service_policy("docker.service", "direct", false)
+                .is_ok()
+        );
+        assert!(
+            admin
+                .set_service_policy("docker.service", "global", false)
+                .is_err()
+        );
+
+        let term_env = resolve_direct_terminal_with(Some("wezterm start"), "", |b| {
+            matches!(b, "wezterm" | "kitty")
+        })
+        .unwrap();
+        assert_eq!(term_env, vec!["wezterm", "start"]);
+
+        let term_fb = resolve_direct_terminal_with(Some("missing-term"), "", |b| {
+            matches!(b, "foot" | "xterm")
+        })
+        .unwrap();
+        assert_eq!(term_fb, vec!["foot"]);
 
         let m_on = admin.set_master(true).unwrap();
         assert!(m_on.enabled);

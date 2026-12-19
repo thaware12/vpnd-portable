@@ -8,7 +8,7 @@ export component RoutePickerWindow inherits Window {
     no-frame: !Theme.ssd-mode;
     background: transparent;
     preferred-width: 440px;
-    preferred-height: Math.min(540px, Math.max(250px, 196px + root.routes.length * 46px));
+    preferred-height: Math.min(580px, Math.max(260px, 196px + root.routes.length * 53px));
     min-width: 340px;
     min-height: 220px;
 
@@ -204,12 +204,12 @@ export component RoutePickerWindow inherits Window {
 
                                         for opt[idx] in root.routes : HorizontalLayout {
                                             spacing: 8px;
-                                            height: 36px;
+                                            height: 44px;
 
                                             route-btn := Rectangle {
                                                 horizontal-stretch: 1;
                                                 min-width: 0px;
-                                                height: 36px;
+                                                height: 44px;
                                                 border-radius: Theme.control-radius-px;
                                                 background: btn-ta.pressed
                                                     ? Theme.card-hover-bg
@@ -297,15 +297,26 @@ export component RoutePickerWindow inherits Window {
                                                         }
                                                     }
 
-                                                    Text {
+                                                    VerticalLayout {
                                                         horizontal-stretch: 1;
                                                         min-width: 0px;
-                                                        text: opt.label;
-                                                        color: Theme.text-primary;
-                                                        font-size: Theme.base-font-size - 0.5px;
-                                                        font-weight: opt.is-default ? 600 : 500;
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
+                                                        alignment: center;
+                                                        spacing: 1px;
+
+                                                        Text {
+                                                            text: opt.label;
+                                                            color: Theme.text-primary;
+                                                            font-size: Theme.base-font-size - 0.5px;
+                                                            font-weight: opt.is-default ? 600 : 500;
+                                                            overflow: elide;
+                                                        }
+
+                                                        if opt.subtitle != "" : Text {
+                                                            text: opt.subtitle;
+                                                            color: Theme.text-muted;
+                                                            font-size: Theme.base-font-size - 2.5px;
+                                                            overflow: elide;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -331,9 +342,9 @@ export component RoutePickerWindow inherits Window {
                                     // Smooth gliding Liquid Glass hover/keyboard highlight capsule over active route row
                                     if root.highlight-idx >= 0 && root.highlight-idx < root.routes.length : Rectangle {
                                         x: 0px;
-                                        y: root.highlight-idx * 43px;
+                                        y: root.highlight-idx * 51px;
                                         width: max(0px, parent.width - 104px);
-                                        height: 36px;
+                                        height: 44px;
                                         border-radius: Theme.control-radius-px;
                                         background: Theme.glass-accents
                                             ? (Theme.is-dark ? #FFFFFF12 : #FFFFFF38)

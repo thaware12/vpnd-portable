@@ -20,12 +20,15 @@ export component ServicesView inherits VerticalLayout {
     in property <bool> ebpf-active: false;
     in property <string> ebpf-error: "";
     in property <string> system-critical-label: "System Critical · Uses network outside vpnd";
+    in property <string> external-direct-only-label: "External · Direct / Blocked only (not VPN-routed)";
     in property <string> effective-global: "direct";
     in property <int> external-observed-count: 0;
     in property <string> services-error: "";
     in property <bool> admin-busy: false;
     in property <string> services-status-text: "";
     in property <bool> services-status-ok: true;
+    in property <bool> has-unapplied-detected-presets: false;
+    in property <string> detected-presets-summary: "";
 
     in-out property <string> search-query: "";
     in-out property <int> filter-mode: 0; // 0=All, 1=Configured, 2=Observed, 3=Blocked, 4=Needs Restart
@@ -35,12 +38,16 @@ export component ServicesView inherits VerticalLayout {
     in property <[ServiceEntryItem]> services: [];
     in property <[SystemCriticalServiceItem]> system-critical: [];
     in property <[RouteOptionItem]> service-route-options: []; // block, direct, global, <profiles>
+    in property <[RouteOptionItem]> service-direct-route-options: []; // block, direct only
     in property <int> total-services-count: 0;
     in property <int> needs-restart-count: 0;
 
     callback set-service-policy(string, string, bool); // (unit, policy, restart)
     callback remove-service-policy(string, bool);       // (unit, restart)
     callback restart-service(string);
+    callback apply-preset(string, bool);                // (preset_id, restart)
+    callback apply-detected-presets(bool);              // (restart)
+    callback open-direct-shell();
     callback search-changed(string);
     callback filter-changed(int);
     callback open-external-tab();
@@ -108,7 +115,7 @@ export component ServicesView inherits VerticalLayout {
             }
 
             Text {
-                text: "Dynamically discovers systemd services attempting outbound connections (allowed or blocked). Unconfigured services are default-deny; Global currently resolves to '" + root.effective-global + "'.";
+                text: "Dynamically discovers systemd services (including installed Docker, Podman, Tailscale, NetBird, ZeroTier, Nebula, Syncthing & SSH units). Unconfigured services are default-deny; Global currently resolves to '" + root.effective-global + "'.";
                 color: Theme.text-secondary;
                 font-size: Theme.base-font-size - 1px;
                 wrap: word-wrap;
@@ -117,8 +124,21 @@ export component ServicesView inherits VerticalLayout {
             FlexboxLayout {
                 flex-direction: row;
                 flex-wrap: wrap;
-                spacing: 16px;
+                spacing: 12px;
                 alignment: start;
+
+                MacButton {
+                    label: root.admin-busy ? "Applying…" : "Apply Detected Presets";
+                    primary: true;
+                    enabled: !root.admin-busy && root.has-unapplied-detected-presets;
+                    clicked => { root.apply-detected-presets(root.auto-restart-on-change); }
+                }
+
+                MacButton {
+                    label: "Open Direct Shell";
+                    enabled: !root.admin-busy;
+                    clicked => { root.open-direct-shell(); }
+                }
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -158,7 +178,7 @@ export component ServicesView inherits VerticalLayout {
             SectionHeader { text: "ENROLL SYSTEMD SERVICE MANUALLY"; }
 
             Text {
-                text: "Pre-configure a controllable systemd unit (e.g. reflector.service or syncthing@user.service). System-critical and external/container units are rejected.";
+                text: "Pre-configure a controllable systemd unit (e.g. reflector.service, syncthing@user.service, or docker.service for Direct pull). System-critical units remain locked.";
                 color: Theme.text-muted;
                 font-size: Theme.base-font-size - 1.5px;
                 wrap: word-wrap;
@@ -285,6 +305,14 @@ export component ServicesView inherits VerticalLayout {
                                 ? Theme.status-err
                                 : (svc.effective-target == "direct" ? Theme.accent : Theme.status-ok);
                         }
+                        if svc.external-direct-only : StatusPill {
+                            text: "External · Direct / Block only";
+                            dot-color: Theme.accent;
+                        }
+                        if svc.installed && svc.source == "installed-preset" : StatusPill {
+                            text: "Pre-discovered Preset";
+                            dot-color: Theme.status-ok;
+                        }
                         if svc.needs-restart : StatusPill {
                             text: "Needs Restart";
                             dot-color: Theme.status-warn;
@@ -323,21 +351,31 @@ export component ServicesView inherits VerticalLayout {
                     }
 
                     SlidingGlassBar {
-                        options: root.service-route-options;
+                        options: svc.external-direct-only
+                            ? root.service-direct-route-options
+                            : root.service-route-options;
                         selected-key: svc.policy;
                         compact: true;
                         prominent: true;
-                        enabled: root.daemon-online && !root.admin-busy;
+                        enabled: !root.admin-busy;
                         selected(pol) => {
                             root.set-service-policy(svc.unit, pol, root.auto-restart-on-change);
                         }
                     }
 
-                    if (svc.active-state == "active" || svc.needs-restart || svc.policy != "block" || svc.dropin-present) : FlexboxLayout {
+                    if (svc.active-state == "active" || svc.needs-restart || svc.policy != "block" || svc.dropin-present || (svc.preset-id != "" && svc.policy != svc.recommended-policy)) : FlexboxLayout {
                         flex-direction: row;
                         flex-wrap: wrap;
                         spacing: 6px;
                         alignment: start;
+
+                        if svc.preset-id != "" && svc.policy != svc.recommended-policy : MacButton {
+                            label: "Apply Preset (" + svc.recommended-policy + ")";
+                            compact: true;
+                            primary: true;
+                            enabled: !root.admin-busy;
+                            clicked => { root.apply-preset(svc.preset-id, root.auto-restart-on-change); }
+                        }
 
                         if svc.active-state == "active" || svc.needs-restart : MacButton {
                             label: "Restart Service";

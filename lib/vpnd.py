@@ -2,6 +2,7 @@
 import base64
 import grp
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -30,6 +31,9 @@ AUTOSTART_FILE = CFG_DIR / "autostart.json"
 SERVICES_FILE = CFG_DIR / "services.json"
 STATE_FILE = Path("/var/lib/vpnd/state.json")
 SERVICE_HISTORY_FILE = Path("/var/lib/vpnd/service-history.json")
+PROFILES_META_FILE = Path("/var/lib/vpnd/profiles-meta.json")
+PRE_INSTALL_STATE_FILE = Path("/var/lib/vpnd/pre-install-state")
+NFTABLES_CONF_PATH = Path("/etc/nftables.conf")
 RUN_DIR = Path("/run/vpnd")
 SOCK_PATH = RUN_DIR / "vpnd.sock"
 ADMIN_LOCK_FILE = RUN_DIR / "admin.lock"
@@ -215,20 +219,24 @@ def detect_other_prefix_artifacts(own_prefix: str) -> list[str]:
             "/usr/local/bin/vpn-admin",
             "/usr/local/bin/vpn-master",
             "/usr/local/bin/vpn-run",
+            "/usr/local/bin/vpn-setup",
             "/usr/local/lib/vpnd/vpnd.py",
             "/etc/systemd/system/vpnd.service",
             "/etc/polkit-1/rules.d/50-vpnd-admin.rules",
             "/etc/polkit-1/rules.d/50-vpnd-master.rules",
+            "/etc/polkit-1/rules.d/50-vpnd-setup.rules",
         )
     elif own_prefix == "/usr/local":
         other_paths = (
             "/usr/bin/vpn-admin",
             "/usr/bin/vpn-master",
             "/usr/bin/vpn-run",
+            "/usr/bin/vpn-setup",
             "/usr/lib/vpnd/vpnd.py",
             "/usr/lib/systemd/system/vpnd.service",
             "/usr/share/polkit-1/rules.d/50-vpnd-admin.rules",
             "/usr/share/polkit-1/rules.d/50-vpnd-master.rules",
+            "/usr/share/polkit-1/rules.d/50-vpnd-setup.rules",
         )
     else:
         return []
@@ -237,6 +245,7 @@ def detect_other_prefix_artifacts(own_prefix: str) -> list[str]:
 MAX_WG_CONF_BYTES = 65536
 MAX_SERVICE_HISTORY_ENTRIES = 512
 SEPARATED_LABEL = "Separated · Not routed by vpnd"
+SEPARATED_DIRECT_ONLY_LABEL = "External · Direct / Blocked only (not VPN-routed)"
 SYSTEM_CRITICAL_LABEL = "System Critical · Uses network outside vpnd"
 VPND_INTERNAL_PREFIXES = (
     "vpnd-direct-",
@@ -308,15 +317,106 @@ EXTERNAL_SERVICE_EXACT = frozenset({
     "waydroid-container.service",
     "tailscaled.service",
     "netbird.service",
+    "zerotier-one.service",
+    "nebula.service",
     "mullvad-daemon.service",
     "nordvpnd.service",
     "cloudflare-warp.service",
 })
 EXTERNAL_SERVICE_PREFIXES = (
     "wg-quick@",
+    "nebula@",
     "openvpn",
     "protonvpn",
 )
+
+DOCKER_SOCK_PATH = Path("/run/docker.sock")
+PODMAN_SOCK_PATH = Path("/run/podman/podman.sock")
+
+# Known host ecosystem network units eligible for pre-discovery only when actually installed on the host.
+ECOSYSTEM_SERVICE_SPECS = (
+    {
+        "match_exact": "docker.service",
+        "match_prefix": None,
+        "preset_id": "docker",
+        "preset_label": "Docker Engine",
+        "preset_summary": "Allow docker pull & registry auth via Direct Internet while Master stays ON",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "podman.service",
+        "match_prefix": None,
+        "preset_id": "podman",
+        "preset_label": "Podman Service",
+        "preset_summary": "Allow podman pull & remote socket via Direct Internet while Master stays ON",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "netbird.service",
+        "match_prefix": "netbird@",
+        "preset_id": "netbird",
+        "preset_label": "NetBird Mesh",
+        "preset_summary": "Keep NetBird signaling & WireGuard mesh relays online alongside vpnd",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "tailscaled.service",
+        "match_prefix": None,
+        "preset_id": "tailscale",
+        "preset_label": "Tailscale Daemon",
+        "preset_summary": "Keep Tailscale control & DERP relays online alongside vpnd",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "zerotier-one.service",
+        "match_prefix": None,
+        "preset_id": "zerotier-one",
+        "preset_label": "ZeroTier One",
+        "preset_summary": "Keep ZeroTier virtual network daemon online alongside vpnd",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "nebula.service",
+        "match_prefix": "nebula@",
+        "preset_id": "nebula",
+        "preset_label": "Nebula Mesh",
+        "preset_summary": "Keep Nebula overlay mesh daemon online alongside vpnd",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "syncthing.service",
+        "match_prefix": "syncthing@",
+        "preset_id": "syncthing",
+        "preset_label": "Syncthing",
+        "preset_summary": "Allow Syncthing daemon outbound via Direct Internet (open LAN ports via Detected Ports or Settings)",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+    {
+        "match_exact": "sshd.service",
+        "match_prefix": None,
+        "preset_id": "sshd",
+        "preset_label": "OpenSSH Server",
+        "preset_summary": "Allow sshd outbound PAM/checks via Direct Internet (open inbound SSH via Detected Ports or Settings)",
+        "recommended_policy": "direct",
+        "lan_tcp": [],
+        "lan_udp": [],
+    },
+)
+
 RESERVED_ROUTE_NAMES = frozenset({"global", "direct", "offline"})
 WG_QUICK_STRIPPED_KEYS = frozenset({
     "fwmark", "table", "preup", "postup", "predown", "postdown", "saveconfig",
@@ -336,6 +436,9 @@ CONFIG_DEFAULTS = {
     "multi_instance_apps": list(DEFAULT_MULTI_INSTANCE),
     "allowed_loopback_tcp_ports": [],
     "allowed_loopback_udp_ports": [],
+    "lan_inbound_tcp_ports": [],
+    "lan_inbound_udp_ports": [],
+    "auto_allow_container_lan_ports": False,
     "terminal": "",
     "emergency_nic_scope": "all_non_loopback",
 }
@@ -362,6 +465,14 @@ ALLOWED_IN_ICMPV6 = {
 ALLOWED_OUT_ICMPV6 = {
     "nd-router-solicit", "nd-neighbor-solicit", "nd-neighbor-advert", "mld2-listener-report",
 }
+ALLOWED_IN_BRIDGE_MESH_IFACES = frozenset({
+    "docker0", "br-*", "podman*", "cni-*", "wt*", "tailscale*", "zt*", "nebula*",
+})
+ALLOWED_FWD_BRIDGE_IFACES = frozenset({
+    "docker0", "br-*", "podman*", "cni-*",
+})
+ALLOWED_IN_LAN_V4 = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
+ALLOWED_IN_LAN_V6 = frozenset({"fe80::/10", "fc00::/7"})
 
 EMERGENCY_LOCKDOWN_NFT = """
 table inet app_gate {
@@ -372,6 +483,8 @@ table inet app_gate {
     set wg_endpoints_v6 { type ipv6_addr . inet_service; }
     set lo_tcp_ports { type inet_service; }
     set lo_udp_ports { type inet_service; }
+    set lan_inbound_tcp_ports { type inet_service; flags interval; }
+    set lan_inbound_udp_ports { type inet_service; flags interval; }
     chain input { type filter hook input priority 0; policy drop; }
     chain forward { type filter hook forward priority 0; policy drop; }
     chain output { type filter hook output priority 0; policy drop; }
@@ -386,6 +499,8 @@ flush set inet app_gate wg_endpoints_v4
 flush set inet app_gate wg_endpoints_v6
 flush set inet app_gate lo_tcp_ports
 flush set inet app_gate lo_udp_ports
+flush set inet app_gate lan_inbound_tcp_ports
+flush set inet app_gate lan_inbound_udp_ports
 table inet app_gate {
     chain input {
         type filter hook input priority 0; policy drop;
@@ -523,30 +638,212 @@ def _derive_wg_pubkey(private_key: str) -> str | None:
     return pub if _is_valid_wg_key(pub) else None
 
 
-def _parse_wg_endpoint(raw: str) -> tuple[str, int, int, str]:
+def is_system_activated() -> bool:
+    """Return True if vpnd firewall / host state has been activated via vpn-setup."""
+    if PRE_INSTALL_STATE_FILE.exists() or NIC_STATE_FILE.exists():
+        return True
+    if NFTABLES_CONF_PATH.is_file():
+        try:
+            if "table inet app_gate" in NFTABLES_CONF_PATH.read_text(encoding="utf-8", errors="ignore"):
+                return True
+        except OSError:
+            return True
+    try:
+        res = run_cmd(["nft", "list", "table", "inet", "app_gate"], check=False)
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_RESOLVE_ENDPOINT_SCRIPT = (
+    "import json, socket, sys\n"
+    "host, port = sys.argv[1], int(sys.argv[2])\n"
+    "try:\n"
+    "    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)\n"
+    "except OSError as exc:\n"
+    "    print(f'Failed to resolve endpoint host {host!r}: {exc}', file=sys.stderr)\n"
+    "    sys.exit(2)\n"
+    "v4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]\n"
+    "v6 = [i[4][0].split('%', 1)[0] for i in infos if i[0] == socket.AF_INET6]\n"
+    "if v4:\n"
+    "    print(json.dumps({'ip': v4[0], 'family': 4}), flush=True)\n"
+    "elif v6:\n"
+    "    print(json.dumps({'ip': v6[0], 'family': 6}), flush=True)\n"
+    "else:\n"
+    "    print(f'DNS returned no IPv4 or IPv6 address for {host!r}', file=sys.stderr)\n"
+    "    sys.exit(2)\n"
+)
+
+
+ORIGIN_HOST_COMMENT_RE = re.compile(r"^#\s*vpnd-origin-host:\s*(\S+)\s*$", re.IGNORECASE)
+_HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+
+
+def _validate_origin_hostname(host: str) -> str:
+    """Validate and normalize a WireGuard endpoint hostname (non-IP, <= 253 chars)."""
+    s = (host or "").strip().rstrip(".")
+    if not s or len(s) > 253 or any(c.isspace() or ord(c) < 32 for c in s):
+        raise ValueError(f"Invalid endpoint hostname '{host}'")
+    try:
+        ipaddress.ip_address(s)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"Origin host '{host}' must be a hostname, not an IP address")
+    labels = s.split(".")
+    if not all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        raise ValueError(f"Invalid endpoint hostname '{host}'")
+    return s.lower()
+
+
+def parse_wg_endpoint_raw(raw: str) -> tuple[str, int, bool, str]:
+    """Parse Endpoint into (host, port, is_numeric_ip, normalized_str)."""
     val = (raw or "").strip()
+    bracketed = False
     if val.startswith("["):
         if "]:" not in val:
-            raise ValueError(f"Invalid IPv6 Endpoint '{val}' (expected [ipv6]:port)")
+            raise ValueError(f"Invalid Endpoint '{val}' (expected [host]:port)")
         host, port = val[1:].split("]:", 1)
+        bracketed = True
     else:
         if ":" not in val:
-            raise ValueError(f"Invalid Endpoint '{val}' (expected ip:port)")
+            raise ValueError(f"Invalid Endpoint '{val}' (expected host:port)")
         host, port = val.rsplit(":", 1)
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise ValueError(
-            f"Endpoint host must be a numeric IPv4 or [IPv6]:port address, got '{host}'"
-        ) from exc
     try:
         port_i = int(port)
     except ValueError as exc:
         raise ValueError(f"Invalid Endpoint port '{port}'") from exc
     if port_i < 1 or port_i > 65535:
         raise ValueError(f"Endpoint port out of range (1-65535): {port_i}")
-    norm = f"[{ip}]:{port_i}" if ip.version == 6 else f"{ip}:{port_i}"
-    return str(ip), port_i, ip.version, norm
+    try:
+        ip = ipaddress.ip_address(host)
+        norm = f"[{ip}]:{port_i}" if ip.version == 6 else f"{ip}:{port_i}"
+        return str(ip), port_i, True, norm
+    except ValueError:
+        if bracketed:
+            host_clean = _validate_origin_hostname(host)
+            return host_clean, port_i, False, f"{host_clean}:{port_i}"
+        host_clean = _validate_origin_hostname(host)
+        return host_clean, port_i, False, f"{host_clean}:{port_i}"
+
+
+def resolve_hostname_to_ip(host: str, port: int, *, resolver=None) -> tuple[str, int, int, str]:
+    """Resolve hostname to a numeric IPv4 (preferred) or IPv6 endpoint tuple."""
+    clean_host = _validate_origin_hostname(host)
+    port_i = int(port)
+    if port_i < 1 or port_i > 65535:
+        raise ValueError(f"Endpoint port out of range (1-65535): {port_i}")
+
+    if resolver is not None:
+        resolved = resolver(clean_host, port_i)
+        if isinstance(resolved, str):
+            ip_obj = ipaddress.ip_address(resolved)
+        elif isinstance(resolved, tuple):
+            ip_obj = ipaddress.ip_address(str(resolved[0]))
+        elif isinstance(resolved, dict):
+            ip_obj = ipaddress.ip_address(str(resolved["ip"]))
+        else:
+            raise ValueError(f"Invalid resolver response for '{clean_host}'")
+    else:
+        try:
+            infos = socket.getaddrinfo(clean_host, port_i, 0, socket.SOCK_DGRAM)
+        except OSError as exc:
+            raise ValueError(f"Failed to resolve endpoint host '{clean_host}': {exc}") from exc
+        v4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]
+        v6 = [i[4][0].split("%", 1)[0] for i in infos if i[0] == socket.AF_INET6]
+        chosen = v4[0] if v4 else (v6[0] if v6 else None)
+        if not chosen:
+            raise ValueError(f"DNS returned no IPv4 or IPv6 address for '{clean_host}'")
+        ip_obj = ipaddress.ip_address(chosen)
+
+    norm = f"[{ip_obj}]:{port_i}" if ip_obj.version == 6 else f"{ip_obj}:{port_i}"
+    return str(ip_obj), port_i, ip_obj.version, norm
+
+
+def resolve_wg_conf_hostnames(
+    text: str,
+    *,
+    resolver=None,
+    reresolve_existing: bool = False,
+    path_label: str = "<input>",
+) -> tuple[str, list[dict]]:
+    """Resolve hostname Endpoints in a WireGuard config and record `# vpnd-origin-host:` comments."""
+    if not isinstance(text, str):
+        raise ValueError("WireGuard config must be text")
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    resolutions: list[dict] = []
+    section = None
+    peer_origin_host: str | None = None
+    peer_origin_line_idx: int | None = None
+
+    for lineno, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            sec_l = stripped[1:-1].strip().lower()
+            section = sec_l
+            peer_origin_host = None
+            peer_origin_line_idx = None
+            out_lines.append(raw)
+            continue
+
+        m_origin = ORIGIN_HOST_COMMENT_RE.match(stripped)
+        if m_origin and section == "peer":
+            try:
+                peer_origin_host = _validate_origin_hostname(m_origin.group(1))
+            except ValueError as exc:
+                raise ValueError(f"{path_label}:{lineno}: {exc}") from exc
+            peer_origin_line_idx = len(out_lines)
+            out_lines.append(raw)
+            continue
+
+        if section == "peer" and "=" in stripped and not stripped.startswith(("#", ";")):
+            k, v = [x.strip() for x in stripped.split("=", 1)]
+            if k.lower() == "endpoint":
+                host_or_ip, port_i, is_numeric, _norm = parse_wg_endpoint_raw(v)
+                target_host = None
+                if not is_numeric:
+                    target_host = host_or_ip
+                elif reresolve_existing and peer_origin_host:
+                    target_host = peer_origin_host
+
+                if target_host:
+                    ip_s, port_r, ver, norm_ep = resolve_hostname_to_ip(
+                        target_host, port_i, resolver=resolver
+                    )
+                    comment_line = f"# vpnd-origin-host: {target_host}"
+                    if peer_origin_line_idx is not None:
+                        out_lines[peer_origin_line_idx] = comment_line
+                    else:
+                        out_lines.append(comment_line)
+                        peer_origin_line_idx = len(out_lines) - 1
+                    peer_origin_host = target_host
+                    out_lines.append(f"Endpoint = {norm_ep}")
+                    resolutions.append({
+                        "origin_host": target_host,
+                        "resolved_ip": ip_s,
+                        "port": port_r,
+                        "family": ver,
+                        "endpoint": norm_ep,
+                    })
+                    continue
+
+        out_lines.append(raw)
+
+    trailing_nl = "\n" if text.endswith("\n") or out_lines else ""
+    return "\n".join(out_lines) + trailing_nl, resolutions
+
+
+def _parse_wg_endpoint(raw: str) -> tuple[str, int, int, str]:
+    host, port_i, is_numeric, norm = parse_wg_endpoint_raw(raw)
+    if not is_numeric:
+        raise ValueError(
+            f"Endpoint host must be a numeric IPv4 or [IPv6]:port address, got '{host}'"
+        )
+    ver = ipaddress.ip_address(host).version
+    return host, port_i, ver, norm
 
 
 def parse_wg_conf_text(
@@ -604,6 +901,7 @@ def parse_wg_conf_text(
             peers.append({
                 "pubkey": cur_peer["pubkey"],
                 "endpoint": cur_peer["endpoint"],
+                "origin_host": cur_peer.get("origin_host", ""),
                 "allowed_ips": list(cur_san_peer.get("allowed_ips", [])),
                 "persistent_keepalive": cur_san_peer.get("persistent_keepalive"),
                 "has_preshared_key": bool(cur_san_peer.get("has_preshared_key", False)),
@@ -612,7 +910,18 @@ def parse_wg_conf_text(
 
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
+        if not line:
+            continue
+        m_origin = ORIGIN_HOST_COMMENT_RE.match(line)
+        if m_origin and section == "peer":
+            try:
+                cur_san_peer["origin_host"] = _validate_origin_hostname(m_origin.group(1))
+                cur_peer["origin_host"] = cur_san_peer["origin_host"]
+            except ValueError as exc:
+                if strict:
+                    raise ValueError(f"{path_label}:{lineno}: {exc}") from exc
+            continue
+        if line.startswith("#") or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
             _finalize_peer()
@@ -800,6 +1109,8 @@ def parse_wg_conf_text(
             san_lines.append(f"PresharedKey = {sp['_psk']}")
         if sp.get("allowed_ips"):
             san_lines.append(f"AllowedIPs = {', '.join(sp['allowed_ips'])}")
+        if sp.get("origin_host"):
+            san_lines.append(f"# vpnd-origin-host: {sp['origin_host']}")
         if sp.get("endpoint"):
             san_lines.append(f"Endpoint = {sp['endpoint']}")
         if sp.get("persistent_keepalive") is not None:
@@ -861,6 +1172,7 @@ def sanitize_profile_meta(
         {
             "public_key": p.get("pubkey"),
             "endpoint": p.get("endpoint"),
+            "origin_host": p.get("origin_host", ""),
             "allowed_ips": p.get("allowed_ips", []),
             "persistent_keepalive": p.get("persistent_keepalive"),
             "has_preshared_key": bool(p.get("has_preshared_key", False)),
@@ -871,12 +1183,14 @@ def sanitize_profile_meta(
         {
             "public_key": p.get("public_key"),
             "endpoint": p.get("endpoint"),
+            "origin_host": str(p.get("origin_host") or ""),
             "allowed_ips": list(p.get("allowed_ips", [])),
             "persistent_keepalive": p.get("persistent_keepalive"),
             "has_preshared_key": bool(p.get("has_preshared_key", False)),
         }
         for p in peers_source
     ]
+    primary_origin = next((p["origin_host"] for p in safe_peers if p.get("origin_host")), "")
     return {
         "name": prof["name"],
         "hash": prof["hash"],
@@ -887,6 +1201,7 @@ def sanitize_profile_meta(
         "has_private_key": bool(prof.get("has_private_key", False)),
         "interface_public_key": prof.get("interface_public_key"),
         "has_preshared_key": bool(prof.get("has_preshared_key", False)),
+        "origin_host": primary_origin,
         "endpoints_v4": [{"ip": ip, "port": int(port)} for ip, port in prof.get("endpoints_v4", [])],
         "endpoints_v6": [{"ip": ip, "port": int(port)} for ip, port in prof.get("endpoints_v6", [])],
         "peers": safe_peers,
@@ -896,6 +1211,109 @@ def sanitize_profile_meta(
         "file_mode": file_mode,
         "file_uid_ok": file_uid_ok,
     }
+
+
+def sync_profiles_meta_cache(
+    *,
+    profiles_dir: Path | None = None,
+    meta_file: Path | None = None,
+    global_route: str | None = None,
+) -> list[dict]:
+    """Write a non-secret, world-readable metadata snapshot of /etc/vpnd/profiles/*.conf."""
+    pdir = profiles_dir or PROFILES_DIR
+    mfile = meta_file or PROFILES_META_FILE
+    items: list[dict] = []
+    errors: list[str] = []
+
+    if pdir.is_dir():
+        for conf in sorted(pdir.glob("*.conf")):
+            try:
+                text = conf.read_text(encoding="utf-8")
+                parsed = parse_wg_conf_text(conf.stem, text, strict=False, derive_pubkey=True, path_label=str(conf))
+                st = os.lstat(conf)
+                items.append(
+                    sanitize_profile_meta(
+                        parsed,
+                        active_ns=None,
+                        is_global_route=(global_route == conf.stem),
+                        tunnel=None,
+                        file_mode=f"{stat.S_IMODE(st.st_mode):04o}",
+                        file_uid_ok=(st.st_uid == 0 and stat.S_ISREG(st.st_mode)),
+                    )
+                )
+            except Exception as exc:
+                errors.append(redact_secrets(f"{conf.name}: {exc}"))
+
+    payload = {
+        "version": 1,
+        "updated_ts": int(time.time()),
+        "profiles": items,
+        "profile_errors": errors,
+    }
+    raw_bytes = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    mfile.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(mfile.parent, 0o755)
+    tmp = mfile.with_name(f".{mfile.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(raw_bytes)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    tmp.replace(mfile)
+    return items
+
+
+def _parse_port_spec(raw, field_name: str) -> tuple[int, int]:
+    """Parse an integer port or 'start-end' port range string into (lo, hi)."""
+    if isinstance(raw, bool):
+        raise ValueError(f"'{field_name}' entries must be ports (1-65535) or 'start-end' ranges")
+    if isinstance(raw, int):
+        if raw < 1 or raw > 65535:
+            raise ValueError(f"'{field_name}' port out of range (1-65535): {raw}")
+        return raw, raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if re.fullmatch(r"\d{1,5}", s):
+            p = int(s)
+            if p < 1 or p > 65535:
+                raise ValueError(f"'{field_name}' port out of range (1-65535): {p}")
+            return p, p
+        m = re.fullmatch(r"(\d{1,5})-(\d{1,5})", s)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo < 1 or hi > 65535 or lo > hi:
+                raise ValueError(f"'{field_name}' invalid port range '{s}' (must satisfy 1 <= lo <= hi <= 65535)")
+            return lo, hi
+    raise ValueError(f"'{field_name}' entry {raw!r} must be an integer (1-65535) or 'start-end' string")
+
+
+def _normalize_port_intervals(intervals: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Merge overlapping or adjacent [lo, hi] port intervals into canonical sorted form."""
+    if not intervals:
+        return ()
+    ordered = sorted(intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _validate_port_spec_list(raw, field_name: str) -> list[int | str]:
+    """Validate and canonically format a list of ports / 'start-end' ranges."""
+    if not isinstance(raw, list):
+        raise ValueError(f"'{field_name}' must be a list of port integers or 'start-end' strings")
+    if len(raw) > 256:
+        raise ValueError(f"'{field_name}' exceeds maximum of 256 entries")
+    intervals = [_parse_port_spec(item, field_name) for item in raw]
+    merged = _normalize_port_intervals(intervals)
+    out: list[int | str] = []
+    for lo, hi in merged:
+        out.append(lo if lo == hi else f"{lo}-{hi}")
+    return out
 
 
 def _validate_port_list(raw, field_name: str) -> list[int]:
@@ -969,6 +1387,11 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
 
     lo_tcp = _validate_port_list(merged["allowed_loopback_tcp_ports"], "allowed_loopback_tcp_ports")
     lo_udp = _validate_port_list(merged["allowed_loopback_udp_ports"], "allowed_loopback_udp_ports")
+    lan_tcp = _validate_port_spec_list(merged.get("lan_inbound_tcp_ports", []), "lan_inbound_tcp_ports")
+    lan_udp = _validate_port_spec_list(merged.get("lan_inbound_udp_ports", []), "lan_inbound_udp_ports")
+    auto_allow_container_lan = merged.get("auto_allow_container_lan_ports", False)
+    if not isinstance(auto_allow_container_lan, bool):
+        raise ValueError("auto_allow_container_lan_ports must be a boolean")
 
     raw_term = merged["terminal"]
     if raw_term is None:
@@ -999,6 +1422,9 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
         "multi_instance_apps": multi_out,
         "allowed_loopback_tcp_ports": lo_tcp,
         "allowed_loopback_udp_ports": lo_udp,
+        "lan_inbound_tcp_ports": lan_tcp,
+        "lan_inbound_udp_ports": lan_udp,
+        "auto_allow_container_lan_ports": auto_allow_container_lan,
         "terminal": term_out,
         "emergency_nic_scope": nic_scope,
     }
@@ -1100,6 +1526,29 @@ def extract_system_service_from_cgroup(cg_rel: str) -> tuple[str, str, int] | No
     return None
 
 
+def validate_service_policy_for_class(
+    unit: str,
+    cls: str,
+    policy: str,
+    allowed_policies,
+) -> str:
+    """Enforce allowed policy options for controllable vs external vs critical services."""
+    if cls == "system_critical":
+        raise ValueError(f"Service '{unit}' is {SYSTEM_CRITICAL_LABEL} and cannot be routed")
+    if cls == "vpnd_internal":
+        raise ValueError(f"Service '{unit}' is managed internally by vpnd")
+    if not isinstance(policy, str) or policy not in allowed_policies:
+        raise ValueError(f"Invalid service policy '{policy}' for '{unit}'")
+    if cls == "external_separated" and policy not in ("block", "direct"):
+        raise ValueError(
+            f"External service '{unit}' ({SEPARATED_LABEL}) only supports 'direct' or 'block'; "
+            "VPN namespace routing is not permitted"
+        )
+    if cls not in ("controllable", "external_separated"):
+        raise ValueError(f"Service '{unit}' has unsupported classification '{cls}'")
+    return policy
+
+
 def validate_services_payload(
     data: dict,
     available_profiles,
@@ -1116,15 +1565,7 @@ def validate_services_payload(
     for raw_unit, raw_policy in sorted(data.items(), key=lambda kv: str(kv[0])):
         unit = validate_service_unit_name(raw_unit)
         cls = classify_service_unit(unit, resolve_systemd=resolve_systemd)
-        if cls == "system_critical":
-            raise ValueError(f"Service '{unit}' is {SYSTEM_CRITICAL_LABEL} and cannot be routed")
-        if cls == "external_separated":
-            raise ValueError(f"Service '{unit}' is {SEPARATED_LABEL}; manage outside vpnd")
-        if cls != "controllable":
-            raise ValueError(f"Service '{unit}' is managed internally by vpnd")
-        if not isinstance(raw_policy, str) or raw_policy not in allowed_policies:
-            raise ValueError(f"Invalid service policy '{raw_policy}' for '{unit}'")
-        out[unit] = raw_policy
+        out[unit] = validate_service_policy_for_class(unit, cls, raw_policy, allowed_policies)
     return out
 
 
@@ -1180,7 +1621,8 @@ def read_master_state_snapshot() -> dict:
     except OSError:
         bypass_exists = False
 
-    master = {"state": "on", "reason": "boot-default"}
+    activated = is_system_activated()
+    master = {"state": "on", "reason": "boot-default"} if activated else {"state": "off", "reason": "not-activated"}
     try:
         data = _read_root_json_file(MASTER_STATE_FILE)
         if isinstance(data, dict) and data.get("state") in ("on", "off", "transitioning", "degraded"):
@@ -1205,6 +1647,7 @@ def read_master_state_snapshot() -> dict:
 
     return {
         "master_state": master,
+        "system_activated": activated,
         "bypass_exists": bypass_exists,
         "pending_disabled_nics": pending_nics,
     }
@@ -1254,6 +1697,26 @@ def _parse_nft_port_set(s_obj: dict):
     return out
 
 
+def _parse_nft_port_interval_set(s_obj: dict) -> tuple[tuple[int, int], ...]:
+    """Parse nftables interval port set JSON elements (ints or {range:[lo,hi]}) canonically."""
+    intervals: list[tuple[int, int]] = []
+    for e in s_obj.get("elem", []):
+        val = e["elem"]["val"] if isinstance(e, dict) and "elem" in e else e
+        if isinstance(val, int) and 1 <= val <= 65535:
+            intervals.append((val, val))
+        elif (
+            isinstance(val, dict)
+            and isinstance(val.get("range"), list)
+            and len(val["range"]) == 2
+            and all(isinstance(p, int) and 1 <= p <= 65535 for p in val["range"])
+            and val["range"][0] <= val["range"][1]
+        ):
+            intervals.append((val["range"][0], val["range"][1]))
+        else:
+            raise RuntimeError(f"Unauthorized interval element in '{s_obj.get('name')}': {val}")
+    return _normalize_port_intervals(intervals)
+
+
 class VPNDaemon:
     def __init__(self):
         self.lock = threading.RLock()
@@ -1288,6 +1751,7 @@ class VPNDaemon:
         self.resolv_target = None
         self.dns_probe_cache = (None, 0.0)
         self.dns_probe_order_cache = (None, [])
+        self._pinned_dns_gens = {}
         self.dbus_proxies = {}
         self.sets_initialized = False
         self.last_tamper_event = None
@@ -1332,7 +1796,10 @@ class VPNDaemon:
                     for k, v in raw.items():
                         try:
                             unit = validate_service_unit_name(str(k))
-                            if classify_service_unit(unit, resolve_systemd=False) == "controllable" and isinstance(v, str):
+                            cls = classify_service_unit(unit, resolve_systemd=False)
+                            if cls == "controllable" and isinstance(v, str):
+                                out[unit] = v
+                            elif cls == "external_separated" and isinstance(v, str) and v in ("block", "direct"):
                                 out[unit] = v
                         except Exception:
                             continue
@@ -1483,6 +1950,33 @@ class VPNDaemon:
         lo_udp = {int(x) for x in self.config.get("allowed_loopback_udp_ports", [])}
         return v4, v6, lo_tcp, lo_udp
 
+    def _compute_expected_lan_sets(self) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+        """Compute canonical merged port intervals expected in @lan_inbound_tcp/udp_ports."""
+        lan_tcp_raw = list(self.config.get("lan_inbound_tcp_ports", []))
+        lan_udp_raw = list(self.config.get("lan_inbound_udp_ports", []))
+        if self.config.get("auto_allow_container_lan_ports"):
+            ct_tcp, ct_udp = self._get_running_container_lan_ports()
+            lan_tcp_raw.extend(ct_tcp)
+            lan_udp_raw.extend(ct_udp)
+        tcp_iv = _normalize_port_intervals([_parse_port_spec(x, "lan_inbound_tcp_ports") for x in lan_tcp_raw])
+        udp_iv = _normalize_port_intervals([_parse_port_spec(x, "lan_inbound_udp_ports") for x in lan_udp_raw])
+        return tcp_iv, udp_iv
+
+    def _sync_lan_inbound_sets(self):
+        """Reconcile only @lan_inbound_tcp_ports and @lan_inbound_udp_ports in app_gate."""
+        lan_tcp, lan_udp = self._compute_expected_lan_sets()
+        script = [
+            "flush set inet app_gate lan_inbound_tcp_ports",
+            "flush set inet app_gate lan_inbound_udp_ports",
+        ]
+        if lan_tcp:
+            elems = ", ".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in lan_tcp)
+            script.append(f"add element inet app_gate lan_inbound_tcp_ports {{ {elems} }}")
+        if lan_udp:
+            elems = ", ".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in lan_udp)
+            script.append(f"add element inet app_gate lan_inbound_udp_ports {{ {elems} }}")
+        run_cmd(["nft", "-f", "-"], input_text="\n".join(script) + "\n")
+
     def verify_firewall_integrity(self, check_sets: bool = True) -> int:
         if check_sets and not self.sets_initialized:
             raise RuntimeError("Firewall sets not initialized (daemon in startup/recovery)")
@@ -1510,13 +2004,30 @@ class VPNDaemon:
         for cg_set in ("service_direct_cgroups", "service_direct_cgroups_l3"):
             if cg_set not in sets or sets[cg_set].get("type") != "cgroupsv2":
                 raise RuntimeError(f"Set '{cg_set}' (type cgroupsv2) missing")
-        for sname in ("wg_endpoints_v4", "wg_endpoints_v6", "lo_tcp_ports", "lo_udp_ports"):
+        for sname in (
+            "wg_endpoints_v4",
+            "wg_endpoints_v6",
+            "lo_tcp_ports",
+            "lo_udp_ports",
+            "lan_inbound_tcp_ports",
+            "lan_inbound_udp_ports",
+        ):
             if sname not in sets:
                 raise RuntimeError(f"Set '{sname}' missing")
 
-        fwd_rules = self._extract_chain_rules("forward")
-        if fwd_rules:
-            raise RuntimeError(f"Unauthorized rule(s) in forward chain: {fwd_rules[0]}")
+        allowed_fwd_rules = {
+            "ct state established,related accept",
+            *(f'iifname "{ifn}" accept' for ifn in ALLOWED_FWD_BRIDGE_IFACES),
+            *(f'oifname "{ifn}" accept' for ifn in ALLOWED_FWD_BRIDGE_IFACES),
+        }
+        fwd_seen = set()
+        for raw in self._extract_chain_rules("forward"):
+            norm = _norm_nft_rule(raw)
+            if norm not in allowed_fwd_rules:
+                raise RuntimeError(f"Unauthorized rule(s) in forward chain: {raw}")
+            if norm in fwd_seen:
+                raise RuntimeError(f"Duplicate rule in forward chain: {raw}")
+            fwd_seen.add(norm)
 
         in_seen = set()
         for raw in self._extract_chain_rules("input"):
@@ -1526,15 +2037,38 @@ class VPNDaemon:
                 "ct state established,related accept",
                 "udp sport 67 udp dport 68 accept",
                 "udp sport 547 udp dport 546 accept",
+                *(f'iifname "{ifn}" accept' for ifn in ALLOWED_IN_BRIDGE_MESH_IFACES),
             ):
                 key = norm
             else:
                 m_i4 = re.fullmatch(r"ip protocol icmp icmp type \{([^}]+)\} accept", norm)
                 m_i6 = re.fullmatch(r"ip6 nexthdr ipv6-icmp icmpv6 type \{([^}]+)\} accept", norm)
+                m_lan4 = re.fullmatch(
+                    r"ip saddr \{([^}]+)\} (tcp|udp) dport @lan_inbound_(tcp|udp)_ports accept",
+                    norm,
+                )
+                m_lan6 = re.fullmatch(
+                    r"ip6 saddr \{([^}]+)\} (tcp|udp) dport @lan_inbound_(tcp|udp)_ports accept",
+                    norm,
+                )
                 if m_i4 and _parse_braced_set(m_i4.group(1)).issubset(ALLOWED_IN_ICMP):
                     key = "in_icmp4"
                 elif m_i6 and _parse_braced_set(m_i6.group(1)).issubset(ALLOWED_IN_ICMPV6):
                     key = "in_icmp6"
+                elif (
+                    m_lan4
+                    and m_lan4.group(2) == m_lan4.group(3)
+                    and _parse_braced_set(m_lan4.group(1))
+                    and _parse_braced_set(m_lan4.group(1)).issubset(ALLOWED_IN_LAN_V4)
+                ):
+                    key = f"in_lan4_{m_lan4.group(2)}"
+                elif (
+                    m_lan6
+                    and m_lan6.group(2) == m_lan6.group(3)
+                    and _parse_braced_set(m_lan6.group(1))
+                    and _parse_braced_set(m_lan6.group(1)).issubset(ALLOWED_IN_LAN_V6)
+                ):
+                    key = f"in_lan6_{m_lan6.group(2)}"
                 else:
                     raise RuntimeError(f"Unauthorized rule in input chain: {raw}")
             if key in in_seen:
@@ -1610,10 +2144,13 @@ class VPNDaemon:
 
         if check_sets:
             exp_v4, exp_v6, exp_lo_tcp, exp_lo_udp = self._compute_expected_sets()
+            exp_lan_tcp, exp_lan_udp = self._compute_expected_lan_sets()
             act_v4 = _parse_nft_endpoint_set(sets["wg_endpoints_v4"], 4)
             act_v6 = _parse_nft_endpoint_set(sets["wg_endpoints_v6"], 6)
             act_lo_tcp = _parse_nft_port_set(sets["lo_tcp_ports"])
             act_lo_udp = _parse_nft_port_set(sets["lo_udp_ports"])
+            act_lan_tcp = _parse_nft_port_interval_set(sets["lan_inbound_tcp_ports"])
+            act_lan_udp = _parse_nft_port_interval_set(sets["lan_inbound_udp_ports"])
             if act_v4 != exp_v4:
                 raise RuntimeError(f"Set 'wg_endpoints_v4' mismatch: actual={sorted(act_v4)} expected={sorted(exp_v4)}")
             if act_v6 != exp_v6:
@@ -1622,6 +2159,14 @@ class VPNDaemon:
                 raise RuntimeError(f"Set 'lo_tcp_ports' mismatch: actual={sorted(act_lo_tcp)} expected={sorted(exp_lo_tcp)}")
             if act_lo_udp != exp_lo_udp:
                 raise RuntimeError(f"Set 'lo_udp_ports' mismatch: actual={sorted(act_lo_udp)} expected={sorted(exp_lo_udp)}")
+            if act_lan_tcp != exp_lan_tcp:
+                raise RuntimeError(
+                    f"Set 'lan_inbound_tcp_ports' mismatch: actual={sorted(act_lan_tcp)} expected={sorted(exp_lan_tcp)}"
+                )
+            if act_lan_udp != exp_lan_udp:
+                raise RuntimeError(
+                    f"Set 'lan_inbound_udp_ports' mismatch: actual={sorted(act_lan_udp)} expected={sorted(exp_lan_udp)}"
+                )
             auth_paths, auth_inos = self._get_authorized_direct_cgroups()
             unauth_cg = []
             for e in sets["direct_cgroups"].get("elem", []):
@@ -1735,13 +2280,13 @@ class VPNDaemon:
 
         tag = uuid.uuid4().hex[:8]
         probe = run_cmd([
-            "systemd-run", "--system", "--wait", "--collect",
+            "systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet",
             "--slice=vpnddirect.slice",
             f"--unit=vpnd-dnsprobe-{tag}.service",
             "-p", "Type=exec",
             "-p", "NFTSet=cgroup:inet:app_gate:direct_cgroups",
             "--", "/usr/bin/python3", "-c", DNS_PROBE_SCRIPT, *routable,
-        ], check=False)
+        ], check=False, input_text="", timeout=10)
         if probe.returncode != 0:
             self.dns_probe_cache = (None, 0.0)
             self.dns_probe_order_cache = (None, [])
@@ -1931,11 +2476,14 @@ class VPNDaemon:
 
     def _ensure_nft_endpoints(self):
         v4, v6, lo_tcp, lo_udp = self._compute_expected_sets()
+        lan_tcp, lan_udp = self._compute_expected_lan_sets()
         script = [
             "flush set inet app_gate wg_endpoints_v4",
             "flush set inet app_gate wg_endpoints_v6",
             "flush set inet app_gate lo_tcp_ports",
             "flush set inet app_gate lo_udp_ports",
+            "flush set inet app_gate lan_inbound_tcp_ports",
+            "flush set inet app_gate lan_inbound_udp_ports",
         ]
         if v4:
             elems = ", ".join(f"{ip} . {port}" for ip, port in sorted(v4))
@@ -1949,6 +2497,12 @@ class VPNDaemon:
         if lo_udp:
             elems = ", ".join(str(p) for p in sorted(lo_udp))
             script.append(f"add element inet app_gate lo_udp_ports {{ {elems} }}")
+        if lan_tcp:
+            elems = ", ".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in lan_tcp)
+            script.append(f"add element inet app_gate lan_inbound_tcp_ports {{ {elems} }}")
+        if lan_udp:
+            elems = ", ".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in lan_udp)
+            script.append(f"add element inet app_gate lan_inbound_udp_ports {{ {elems} }}")
         run_cmd(["nft", "-f", "-"], input_text="\n".join(script) + "\n")
 
     def _cleanup_unused_vpn_netns(self) -> bool:
@@ -2036,10 +2590,11 @@ class VPNDaemon:
         return rebuilt
 
     def _cleanup_unused_dns_gens(self):
-        in_use = set()
+        in_use = set(getattr(self, "_pinned_dns_gens", {}).keys())
         res = run_cmd([
             "systemctl", "list-units", "--type=service",
-            "--state=active,activating", "--no-legend", "--plain", "vpnd-direct-*.service",
+            "--state=active,activating", "--no-legend", "--plain",
+            "vpnd-direct-*.service", "vpnd-dnsprobe-*.service",
         ], check=False)
         for line in res.stdout.splitlines():
             parts = line.split()
@@ -2330,9 +2885,13 @@ class VPNDaemon:
         l2_paths, l2_inos = set(), set()
         l3_paths, l3_inos = set(), set()
         for unit, policy in list(self.service_policies.items()):
-            if classify_service_unit(unit, resolve_systemd=False) != "controllable":
+            cls = classify_service_unit(unit, resolve_systemd=False)
+            if cls not in ("controllable", "external_separated"):
                 continue
-            if self.resolve_effective_route(policy) != "direct":
+            eff = self.resolve_effective_route(policy)
+            if cls == "external_separated" and policy != "direct":
+                continue
+            if eff != "direct":
                 continue
             rt = self._inspect_unit_runtime(unit)
             if rt["active_state"] not in ("active", "activating", "deactivating", "reloading"):
@@ -2705,6 +3264,8 @@ class VPNDaemon:
         # Sweep any legitimate vpnd-direct/dnsprobe unit entries that exited during reconcile
         issues.extend(self._purge_stale_direct_cgroups(managed_service_only=True))
         issues.extend(self._purge_stale_service_direct_cgroups(configured_only=True))
+        if self.config.get("auto_allow_container_lan_ports"):
+            self._sync_lan_inbound_sets()
         self.verify_firewall_integrity(check_sets=True)
         return issues
 
@@ -2846,6 +3407,10 @@ class VPNDaemon:
             self._ensure_nft_endpoints()
             self.sets_initialized = True
             issues = self.reconcile_runtime(resync_direct=True)
+            try:
+                sync_profiles_meta_cache(global_route=self.state.get("global_route"))
+            except Exception as exc:
+                print(f"[vpnd] Warning: failed to refresh profiles metadata cache: {redact_secrets(str(exc))}", flush=True)
             return {
                 "profiles": list(self.profiles.keys()),
                 "current_namespaces": self.current_profile_ns,
@@ -3315,6 +3880,8 @@ class VPNDaemon:
                         "wg_endpoints_v6_count": len(exp_v6),
                         "lo_tcp_ports": sorted(exp_lo_tcp),
                         "lo_udp_ports": sorted(exp_lo_udp),
+                        "lan_inbound_tcp_ports": [lo if lo == hi else f"{lo}-{hi}" for lo, hi in self._compute_expected_lan_sets()[0]],
+                        "lan_inbound_udp_ports": [lo if lo == hi else f"{lo}-{hi}" for lo, hi in self._compute_expected_lan_sets()[1]],
                         "direct_cgroups_count": len(direct_elems),
                         "direct_cgroups": direct_elems,
                         "service_direct_cgroups_count": len(svc_direct_l2),
@@ -3352,15 +3919,56 @@ class VPNDaemon:
             return False
         if info_kind in ("wireguard", "tun", "tap"):
             return True
-        prefixes = ("wg", "tun", "tap", "tailscale", "wt", "nb-", "proton", "mullvad", "nordlynx", "ppp")
+        prefixes = (
+            "wg", "tun", "tap", "tailscale", "wt", "nb-",
+            "zt", "nebula", "proton", "mullvad", "nordlynx", "ppp",
+        )
         return ifname.startswith(prefixes)
 
     def _is_container_bridge_iface(self, ifname: str, info_kind: str | None) -> bool:
         if not ifname:
             return False
-        if ifname == "docker0" or ifname.startswith(("br-", "podman", "cni-", "virbr")):
+        if ifname == "docker0" or ifname.startswith(("br-", "podman", "cni-", "virbr", "incusbr", "lxcbr")):
             return True
-        return info_kind == "bridge" and ifname.startswith(("docker", "podman", "cni", "virbr", "br-"))
+        return info_kind == "bridge" and ifname.startswith(("docker", "podman", "cni", "virbr", "br-", "incus", "lxc"))
+
+    def _parse_host_iface_addrs(self) -> dict[str, dict[str, list[str]]]:
+        """Collect bare IPv4 and non-link-local IPv6 addresses keyed by interface name."""
+        addr_map: dict[str, dict[str, list[str]]] = {}
+        res = _run_probe(["ip", "-j", "addr", "show"], timeout=2.0)
+        if res is None or res.returncode != 0:
+            return addr_map
+        try:
+            items = json.loads(res.stdout)
+        except Exception:
+            return addr_map
+        if not isinstance(items, list):
+            return addr_map
+        for iface in items:
+            if not isinstance(iface, dict):
+                continue
+            ifname = iface.get("ifname")
+            if not ifname:
+                continue
+            v4: list[str] = []
+            v6: list[str] = []
+            for ainfo in iface.get("addr_info", []):
+                if not isinstance(ainfo, dict):
+                    continue
+                local = ainfo.get("local")
+                fam = ainfo.get("family")
+                scope = ainfo.get("scope")
+                if not local or scope == "host":
+                    continue
+                if fam == "inet" and local not in v4:
+                    v4.append(str(local))
+                elif fam == "inet6":
+                    if scope == "link" and not ifname.startswith(("wt", "tailscale")):
+                        continue
+                    if local not in v6:
+                        v6.append(str(local))
+            addr_map[ifname] = {"ipv4": v4, "ipv6": v6}
+        return addr_map
 
     def _inspect_host_routes_and_links(self) -> dict:
         links_res = _run_probe(["ip", "-d", "-j", "link", "show"], timeout=2.0)
@@ -3373,9 +3981,11 @@ class VPNDaemon:
             except Exception:
                 links = []
 
+        iface_addrs = self._parse_host_iface_addrs()
         iface_kinds = {}
         iface_states = {}
         host_vpn_ifaces = []
+        host_lan_ips = []
         bridges = []
         veth_count = 0
 
@@ -3389,6 +3999,7 @@ class VPNDaemon:
             kind = linkinfo.get("info_kind")
             oper = item.get("operstate", "UNKNOWN")
             flags = item.get("flags", [])
+            addrs = iface_addrs.get(ifname, {"ipv4": [], "ipv6": []})
             iface_kinds[ifname] = kind
             iface_states[ifname] = {"kind": kind, "operstate": oper, "up": "UP" in flags}
             if kind == "veth" or ifname.startswith("veth"):
@@ -3399,6 +4010,8 @@ class VPNDaemon:
                     "kind": kind or "tunnel",
                     "operstate": oper,
                     "up": "UP" in flags,
+                    "ipv4": list(addrs["ipv4"]),
+                    "ipv6": list(addrs["ipv6"]),
                     "label": SEPARATED_LABEL,
                 })
             elif self._is_container_bridge_iface(ifname, kind):
@@ -3407,7 +4020,18 @@ class VPNDaemon:
                     "kind": kind or "bridge",
                     "operstate": oper,
                     "up": "UP" in flags,
+                    "ipv4": list(addrs["ipv4"]),
+                    "ipv6": list(addrs["ipv6"]),
                     "label": SEPARATED_LABEL,
+                })
+            elif ifname != "lo" and "LOOPBACK" not in flags and (addrs["ipv4"] or addrs["ipv6"]):
+                host_lan_ips.append({
+                    "ifname": ifname,
+                    "kind": kind or "ether",
+                    "operstate": oper,
+                    "up": "UP" in flags,
+                    "ipv4": list(addrs["ipv4"]),
+                    "ipv6": list(addrs["ipv6"]),
                 })
 
         default_routes = []
@@ -3489,6 +4113,7 @@ class VPNDaemon:
 
         return {
             "host_vpn_ifaces": host_vpn_ifaces,
+            "host_lan_ips": host_lan_ips,
             "bridges": bridges,
             "veth_count": veth_count,
             "default_routes": default_routes,
@@ -3504,6 +4129,19 @@ class VPNDaemon:
 
     def _detect_external_vpns(self, host_vpn_ifaces: list) -> list:
         items = []
+        iface_map = {x["ifname"]: x for x in host_vpn_ifaces}
+
+        def _collect_ips(ifnames: list[str]) -> tuple[list[str], list[str]]:
+            v4, v6 = [], []
+            for n in ifnames:
+                info = iface_map.get(n, {})
+                for ip in info.get("ipv4", []):
+                    if ip not in v4:
+                        v4.append(ip)
+                for ip in info.get("ipv6", []):
+                    if ip not in v6:
+                        v6.append(ip)
+            return v4, v6
 
         # Tailscale
         ts_bin = shutil.which("tailscale") is not None
@@ -3522,6 +4160,7 @@ class VPNDaemon:
                             exit_node_active = bool(j.get("ExitNodeStatus"))
                     except Exception:
                         pass
+            ts_v4, ts_v6 = _collect_ips(ts_ifaces)
             items.append({
                 "tool": "tailscale",
                 "name": "Tailscale",
@@ -3531,6 +4170,8 @@ class VPNDaemon:
                 "backend_state": backend_state,
                 "exit_node_active": exit_node_active,
                 "interfaces": ts_ifaces,
+                "ipv4": ts_v4,
+                "ipv6": ts_v6,
                 "label": SEPARATED_LABEL,
             })
 
@@ -3550,6 +4191,7 @@ class VPNDaemon:
                             nb_status = mgmt.get("connected") if isinstance(mgmt, dict) else None
                     except Exception:
                         pass
+            nb_v4, nb_v6 = _collect_ips(nb_ifaces)
             items.append({
                 "tool": "netbird",
                 "name": "NetBird",
@@ -3558,6 +4200,52 @@ class VPNDaemon:
                 "service_state": nb_state,
                 "management_connected": nb_status,
                 "interfaces": nb_ifaces,
+                "ipv4": nb_v4,
+                "ipv6": nb_v6,
+                "label": SEPARATED_LABEL,
+            })
+
+        # ZeroTier
+        zt_bin = shutil.which("zerotier-cli") is not None
+        zt_active, zt_state = self._service_unit_active("zerotier-one.service")
+        zt_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"].startswith("zt")]
+        if zt_bin or zt_active or zt_ifaces:
+            zt_v4, zt_v6 = _collect_ips(zt_ifaces)
+            items.append({
+                "tool": "zerotier",
+                "name": "ZeroTier",
+                "installed": zt_bin,
+                "active": zt_active or bool(zt_ifaces),
+                "service_state": zt_state,
+                "interfaces": zt_ifaces,
+                "ipv4": zt_v4,
+                "ipv6": zt_v6,
+                "label": SEPARATED_LABEL,
+            })
+
+        # Nebula
+        neb_bin = shutil.which("nebula") is not None
+        neb_active, neb_state = self._service_unit_active("nebula.service")
+        neb_units = []
+        nu_res = _run_probe([
+            "systemctl", "list-units", "--type=service", "--state=active,activating",
+            "--no-legend", "--plain", "nebula*.service",
+        ], timeout=2.0)
+        if nu_res is not None and nu_res.returncode == 0:
+            neb_units = [ln.split()[0] for ln in nu_res.stdout.splitlines() if ln.strip()]
+        neb_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"].startswith("nebula")]
+        if neb_bin or neb_active or neb_units or neb_ifaces:
+            neb_v4, neb_v6 = _collect_ips(neb_ifaces)
+            items.append({
+                "tool": "nebula",
+                "name": "Nebula",
+                "installed": neb_bin,
+                "active": neb_active or bool(neb_units) or bool(neb_ifaces),
+                "service_state": neb_state,
+                "units": neb_units,
+                "interfaces": neb_ifaces,
+                "ipv4": neb_v4,
+                "ipv6": neb_v6,
                 "label": SEPARATED_LABEL,
             })
 
@@ -3571,6 +4259,7 @@ class VPNDaemon:
         if u_res is not None and u_res.returncode == 0:
             wg_units = [ln.split()[0] for ln in u_res.stdout.splitlines() if ln.strip()]
         if host_wg_ifaces or wg_units:
+            wg_v4, wg_v6 = _collect_ips(host_wg_ifaces)
             items.append({
                 "tool": "wireguard-host",
                 "name": "Host WireGuard",
@@ -3578,6 +4267,8 @@ class VPNDaemon:
                 "active": bool(host_wg_ifaces or wg_units),
                 "units": wg_units,
                 "interfaces": host_wg_ifaces,
+                "ipv4": wg_v4,
+                "ipv6": wg_v6,
                 "label": SEPARATED_LABEL,
             })
 
@@ -3598,9 +4289,10 @@ class VPNDaemon:
                 for ln in ores.stdout.splitlines():
                     if ln.strip():
                         other_units.append(ln.split()[0])
-        claimed = set(ts_ifaces + nb_ifaces + host_wg_ifaces)
+        claimed = set(ts_ifaces + nb_ifaces + zt_ifaces + neb_ifaces + host_wg_ifaces)
         other_ifaces = [x["ifname"] for x in host_vpn_ifaces if x["ifname"] not in claimed]
         if other_units or other_ifaces:
+            oth_v4, oth_v6 = _collect_ips(other_ifaces)
             items.append({
                 "tool": "external-vpn-other",
                 "name": "Other External VPN / Tunnel",
@@ -3608,10 +4300,212 @@ class VPNDaemon:
                 "active": bool(other_units or other_ifaces),
                 "units": sorted(set(other_units)),
                 "interfaces": other_ifaces,
+                "ipv4": oth_v4,
+                "ipv6": oth_v6,
                 "label": SEPARATED_LABEL,
             })
 
         return items
+
+    @staticmethod
+    def _is_loopback_bind(addr: str, zone: str = "") -> bool:
+        if zone == "lo":
+            return True
+        clean = str(addr or "").strip().strip("[]").partition("%")[0]
+        if not clean or clean in ("*", "0.0.0.0", "::"):
+            return False
+        try:
+            ip = ipaddress.ip_address(clean)
+        except ValueError:
+            return False
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped and ip.ipv4_mapped.is_loopback:
+            return True
+        return False
+
+    @classmethod
+    def _normalize_container_ports(cls, raw_ports) -> tuple[str, list[dict]]:
+        """Normalize Engine API `Ports` list into a display string and non-loopback host bindings."""
+        if not isinstance(raw_ports, list):
+            return "", []
+        display: list[str] = []
+        published: list[dict] = []
+        seen_pub: set[tuple[str, int, str]] = set()
+        for entry in raw_ports:
+            if not isinstance(entry, dict):
+                continue
+            proto = str(entry.get("Type") or entry.get("protocol") or "tcp").strip().lower()
+            if proto not in ("tcp", "udp"):
+                proto = "tcp"
+            priv = entry.get("PrivatePort") if entry.get("PrivatePort") is not None else entry.get("containerPort", entry.get("container_port"))
+            pub = entry.get("PublicPort") if entry.get("PublicPort") is not None else entry.get("hostPort", entry.get("host_port"))
+            ip_s = str(entry.get("IP") if entry.get("IP") is not None else (entry.get("hostIP") or entry.get("host_ip") or "")).strip()
+            try:
+                priv_i = int(priv) if priv is not None else 0
+            except (TypeError, ValueError):
+                priv_i = 0
+            try:
+                pub_i = int(pub) if pub is not None else 0
+            except (TypeError, ValueError):
+                pub_i = 0
+
+            if pub_i > 0:
+                bind = ip_s or "0.0.0.0"
+                if ":" in bind and not bind.startswith("["):
+                    bind_disp = f"[{bind}]"
+                else:
+                    bind_disp = bind
+                target_s = f"->{priv_i}/{proto}" if priv_i > 0 else f"/{proto}"
+                display.append(f"{bind_disp}:{pub_i}{target_s}")
+                if not cls._is_loopback_bind(bind):
+                    key = (proto, pub_i, bind)
+                    if key not in seen_pub:
+                        seen_pub.add(key)
+                        published.append({
+                            "proto": proto,
+                            "host_port": pub_i,
+                            "container_port": priv_i or pub_i,
+                            "host_ip": bind,
+                        })
+            elif priv_i > 0:
+                display.append(f"{priv_i}/{proto}")
+        return ", ".join(display), published
+
+    @classmethod
+    def _parse_cli_ports_str(cls, ports_str: str) -> list[dict]:
+        """Extract non-loopback host bindings from `docker ps`/`podman ps` Ports text."""
+        if not ports_str:
+            return []
+        published: list[dict] = []
+        seen: set[tuple[str, int, str]] = set()
+        pat = re.compile(
+            r"^\s*([\[\]0-9a-fA-F.:*%a-zA-Z0-9_-]*):(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)\s*$",
+            re.IGNORECASE,
+        )
+        for chunk in str(ports_str).split(","):
+            m = pat.match(chunk)
+            if not m:
+                continue
+            bind = (m.group(1) or "0.0.0.0").strip().strip("[]")
+            p_start = int(m.group(2))
+            p_end = int(m.group(3)) if m.group(3) else p_start
+            proto = m.group(4).lower()
+            if cls._is_loopback_bind(bind):
+                continue
+            if p_end < p_start or (p_end - p_start) > 64:
+                p_end = p_start
+            for p_num in range(p_start, p_end + 1):
+                if 1 <= p_num <= 65535 and (proto, p_num, bind) not in seen:
+                    seen.add((proto, p_num, bind))
+                    published.append({
+                        "proto": proto,
+                        "host_port": p_num,
+                        "container_port": p_num,
+                        "host_ip": bind,
+                    })
+        return published
+
+    @staticmethod
+    def _query_container_socket(sock_path: Path, timeout: float = 1.5) -> tuple[list | None, str | None]:
+        """Query Docker/Podman compatible HTTP `/containers/json?all=1` over AF_UNIX using stdlib."""
+        try:
+            if not sock_path.exists() or not sock_path.is_socket():
+                return None, "absent"
+        except OSError as exc:
+            return None, str(exc)
+
+        class _UnixHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, path: str, tout: float):
+                super().__init__("localhost", timeout=tout)
+                self._unix_path = path
+
+            def connect(self):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(self.timeout)
+                s.connect(self._unix_path)
+                self.sock = s
+
+        conn = None
+        try:
+            conn = _UnixHTTPConnection(str(sock_path), timeout)
+            conn.request("GET", "/containers/json?all=1", headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                return None, f"HTTP {resp.status} from {sock_path}"
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            if not isinstance(data, list):
+                return None, f"Unexpected JSON type from {sock_path}"
+            return data, None
+        except Exception as exc:
+            return None, str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @classmethod
+    def _parse_socket_containers(cls, raw_list: list, runtime: str) -> list[dict]:
+        containers: list[dict] = []
+        for c in raw_list:
+            if not isinstance(c, dict):
+                continue
+            raw_names = c.get("Names") or []
+            if isinstance(raw_names, list):
+                names_clean = [str(n).lstrip("/") for n in raw_names if str(n).strip()]
+                name = ", ".join(names_clean)
+            else:
+                name = str(raw_names).lstrip("/")
+            image = str(c.get("Image") or "")
+            state = str(c.get("State") or "")
+            status = str(c.get("Status") or "")
+            net_map = ((c.get("NetworkSettings") or {}).get("Networks") or {}) if isinstance(c.get("NetworkSettings"), dict) else {}
+            if isinstance(net_map, dict) and net_map:
+                networks = ", ".join(sorted(str(k) for k in net_map.keys()))
+            elif isinstance(c.get("Networks"), list):
+                networks = ", ".join(str(k) for k in c["Networks"])
+            else:
+                networks = str(c.get("Networks") or "")
+            ports_disp, pub_ports = cls._normalize_container_ports(c.get("Ports"))
+            is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
+            containers.append({
+                "runtime": runtime,
+                "id": str(c.get("Id") or c.get("ID") or "")[:12],
+                "name": name,
+                "image": image,
+                "state": state,
+                "status": status,
+                "networks": networks,
+                "ports": ports_disp,
+                "published_ports": pub_ports if state.strip().lower() == "running" else [],
+                "is_gluetun": is_gluetun,
+                "label": SEPARATED_LABEL,
+            })
+        return containers
+
+    def _get_running_container_lan_ports(self) -> tuple[list[int], list[int]]:
+        """Collect published non-loopback TCP/UDP host ports of currently running containers via sockets."""
+        tcp_ports: list[int] = []
+        udp_ports: list[int] = []
+        for sock_path, rt_name in ((DOCKER_SOCK_PATH, "docker"), (PODMAN_SOCK_PATH, "podman")):
+            raw_list, _err = self._query_container_socket(sock_path, timeout=1.0)
+            if raw_list is None:
+                continue
+            for c in self._parse_socket_containers(raw_list, rt_name):
+                if str(c.get("state", "")).strip().lower() != "running":
+                    continue
+                for pp in c.get("published_ports", []):
+                    p = int(pp.get("host_port", 0))
+                    if not (1 <= p <= 65535):
+                        continue
+                    if pp.get("proto") == "udp":
+                        udp_ports.append(p)
+                    else:
+                        tcp_ports.append(p)
+        return tcp_ports, udp_ports
 
     def _detect_containers(self) -> dict:
         runtimes = {}
@@ -3620,7 +4514,11 @@ class VPNDaemon:
         docker_bin = shutil.which("docker") is not None
         docker_active, docker_state = self._service_unit_active("docker.service")
         docker_err = None
-        if docker_bin and (docker_active or Path("/run/docker.sock").exists()):
+        docker_sock_data, docker_sock_err = self._query_container_socket(DOCKER_SOCK_PATH, timeout=1.5)
+        if docker_sock_data is not None:
+            docker_active = True
+            containers.extend(self._parse_socket_containers(docker_sock_data, "docker"))
+        elif docker_bin and (docker_active or DOCKER_SOCK_PATH.exists()):
             d_res = _run_probe(["docker", "ps", "-a", "--format", "{{json .}}"], timeout=2.0)
             if d_res is None:
                 docker_err = "docker ps timed out"
@@ -3638,21 +4536,26 @@ class VPNDaemon:
                         continue
                     name = str(c.get("Names") or "")
                     image = str(c.get("Image") or "")
+                    state = str(c.get("State") or "")
+                    ports_s = str(c.get("Ports") or "")
                     is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
                     containers.append({
                         "runtime": "docker",
                         "id": str(c.get("ID") or "")[:12],
                         "name": name,
                         "image": image,
-                        "state": str(c.get("State") or ""),
+                        "state": state,
                         "status": str(c.get("Status") or ""),
                         "networks": str(c.get("Networks") or ""),
-                        "ports": str(c.get("Ports") or ""),
+                        "ports": ports_s,
+                        "published_ports": self._parse_cli_ports_str(ports_s) if state.strip().lower() == "running" else [],
                         "is_gluetun": is_gluetun,
                         "label": SEPARATED_LABEL,
                     })
+        elif docker_sock_err not in (None, "absent"):
+            docker_err = docker_sock_err
         runtimes["docker"] = {
-            "installed": docker_bin,
+            "installed": docker_bin or DOCKER_SOCK_PATH.exists(),
             "active": docker_active,
             "service_state": docker_state,
             "error": docker_err,
@@ -3664,7 +4567,11 @@ class VPNDaemon:
             podman_sock_active, _ = self._service_unit_active("podman.socket")
             podman_active = podman_sock_active
         podman_err = None
-        if podman_bin and (podman_active or Path("/run/podman/podman.sock").exists()):
+        podman_sock_data, podman_sock_err = self._query_container_socket(PODMAN_SOCK_PATH, timeout=1.5)
+        if podman_sock_data is not None:
+            podman_active = True
+            containers.extend(self._parse_socket_containers(podman_sock_data, "podman"))
+        elif podman_bin and (podman_active or PODMAN_SOCK_PATH.exists()):
             p_res = _run_probe(["podman", "ps", "-a", "--format", "json"], timeout=2.0)
             if p_res is None:
                 podman_err = "podman ps timed out"
@@ -3681,21 +4588,31 @@ class VPNDaemon:
                     names = c.get("Names") or []
                     name = str(names[0] if isinstance(names, list) and names else names)
                     image = str(c.get("Image") or "")
+                    state = str(c.get("State") or "")
+                    raw_ports = c.get("Ports")
+                    if isinstance(raw_ports, list):
+                        ports_s, pub_ports = self._normalize_container_ports(raw_ports)
+                    else:
+                        ports_s = str(raw_ports or "")
+                        pub_ports = self._parse_cli_ports_str(ports_s)
                     is_gluetun = "gluetun" in image.lower() or "gluetun" in name.lower()
                     containers.append({
                         "runtime": "podman",
                         "id": str(c.get("Id") or c.get("ID") or "")[:12],
                         "name": name,
                         "image": image,
-                        "state": str(c.get("State") or ""),
+                        "state": state,
                         "status": str(c.get("Status") or ""),
                         "networks": ", ".join(c.get("Networks") or []) if isinstance(c.get("Networks"), list) else str(c.get("Networks") or ""),
-                        "ports": "",
+                        "ports": ports_s,
+                        "published_ports": pub_ports if state.strip().lower() == "running" else [],
                         "is_gluetun": is_gluetun,
                         "label": SEPARATED_LABEL,
                     })
+        elif podman_sock_err not in (None, "absent"):
+            podman_err = podman_sock_err
         runtimes["podman"] = {
-            "installed": podman_bin,
+            "installed": podman_bin or PODMAN_SOCK_PATH.exists(),
             "active": podman_active,
             "service_state": podman_state,
             "error": podman_err,
@@ -3703,10 +4620,195 @@ class VPNDaemon:
 
         return {"runtimes": runtimes, "containers": containers}
 
+    @staticmethod
+    def _read_pid_cgroup_and_unit(pid: int) -> tuple[str, str]:
+        """Inspect `/proc/<pid>/cgroup` to determine cgroup path and owning systemd unit."""
+        cg_path = Path(f"/proc/{pid}/cgroup")
+        try:
+            text = cg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "", ""
+        cg_rel = ""
+        for ln in text.splitlines():
+            if "::" in ln:
+                _, _, sub = ln.partition("::")
+                cg_rel = sub.strip().lstrip("/")
+                if cg_rel:
+                    break
+        if not cg_rel:
+            for ln in text.splitlines():
+                parts = ln.split(":", 2)
+                if len(parts) == 3 and parts[2].strip():
+                    cg_rel = parts[2].strip().lstrip("/")
+                    break
+        if not cg_rel:
+            return "", ""
+        extracted = extract_system_service_from_cgroup(cg_rel)
+        if extracted:
+            return cg_rel, extracted[0]
+        unit = ""
+        for seg in reversed(cg_rel.split("/")):
+            if seg.endswith(".service"):
+                unit = seg
+                break
+        return cg_rel, unit
+
+    @staticmethod
+    def _port_in_intervals(port: int, intervals: tuple[tuple[int, int], ...]) -> bool:
+        return any(lo <= port <= hi for lo, hi in intervals)
+
+    def _discover_listening_sockets(
+        self,
+        container_info: dict,
+        exp_lan_tcp: tuple[tuple[int, int], ...],
+        exp_lan_udp: tuple[tuple[int, int], ...],
+    ) -> list[dict]:
+        """Discover non-loopback listening sockets via `ss -tulnpH` and merge container port bindings."""
+        ct_port_map: dict[tuple[str, int], dict] = {}
+        for c in container_info.get("containers", []):
+            if str(c.get("state", "")).strip().lower() != "running":
+                continue
+            cname = str(c.get("name") or "").strip()
+            rt_name = str(c.get("runtime") or "").strip()
+            for pp in c.get("published_ports", []):
+                proto = str(pp.get("proto") or "tcp").lower()
+                hport = int(pp.get("host_port", 0))
+                if not (1 <= hport <= 65535):
+                    continue
+                ct_port_map[(proto, hport)] = {
+                    "container_name": cname,
+                    "container_runtime": rt_name,
+                    "bind_addr": str(pp.get("host_ip") or "0.0.0.0"),
+                }
+
+        entries: dict[tuple[str, int], dict] = {}
+        pid_cache: dict[int, tuple[str, str]] = {}
+
+        ss_res = _run_probe(["ss", "-tulnpH"], timeout=2.0)
+        if ss_res is not None and ss_res.returncode == 0:
+            for raw_ln in ss_res.stdout.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                parts = ln.split(None, 6)
+                if len(parts) < 5:
+                    continue
+                netid = parts[0].strip().lower()
+                if netid in ("tcp", "tcp4", "tcp6"):
+                    proto = "tcp"
+                elif netid in ("udp", "udp4", "udp6"):
+                    proto = "udp"
+                else:
+                    continue
+                local_tok = parts[4].strip()
+                addr_part, sep, port_str = local_tok.rpartition(":")
+                if not sep:
+                    continue
+                try:
+                    port = int(port_str)
+                except ValueError:
+                    continue
+                if port < 1 or port > 65535:
+                    continue
+                addr_clean = addr_part.strip()
+                if addr_clean.startswith("[") and addr_clean.endswith("]"):
+                    addr_clean = addr_clean[1:-1]
+                addr_no_zone, _, zone = addr_clean.partition("%")
+                if self._is_loopback_bind(addr_no_zone, zone):
+                    continue
+                bind_disp = addr_clean or "*"
+
+                proc_blob = parts[6] if len(parts) > 6 else ""
+                proc_matches = re.findall(r'\("([^"]*)",pid=(\d+)', proc_blob)
+                proc_name = ""
+                pid: int | None = None
+                if proc_matches:
+                    proc_name = proc_matches[0][0]
+                    try:
+                        pid = int(proc_matches[0][1])
+                    except ValueError:
+                        pid = None
+
+                cg_rel, sys_unit = "", ""
+                if pid is not None:
+                    if pid not in pid_cache:
+                        pid_cache[pid] = self._read_pid_cgroup_and_unit(pid)
+                    cg_rel, sys_unit = pid_cache[pid]
+
+                ct_meta = ct_port_map.get((proto, port))
+                container_name = ct_meta["container_name"] if ct_meta else ""
+                container_runtime = ct_meta["container_runtime"] if ct_meta else ""
+                source = "container" if container_name else "host"
+                allowed = self._port_in_intervals(
+                    port, exp_lan_tcp if proto == "tcp" else exp_lan_udp
+                )
+                is_kde = (
+                    "kdeconnect" in proc_name.lower()
+                    or "kdeconnect" in sys_unit.lower()
+                    or "kdeconnect" in cg_rel.lower()
+                )
+
+                key = (proto, port)
+                existing = entries.get(key)
+                if existing is None:
+                    entries[key] = {
+                        "proto": proto,
+                        "port": port,
+                        "bind_addr": bind_disp,
+                        "pid": pid,
+                        "process": proc_name,
+                        "cgroup": cg_rel,
+                        "systemd_unit": sys_unit,
+                        "container_name": container_name,
+                        "container_runtime": container_runtime,
+                        "source": source,
+                        "is_kdeconnect": is_kde,
+                        "allowed_on_lan": allowed,
+                    }
+                else:
+                    if bind_disp != existing["bind_addr"] and bind_disp in ("*", "0.0.0.0", "::"):
+                        existing["bind_addr"] = "*"
+                    if not existing["process"] and proc_name:
+                        existing["process"] = proc_name
+                    if existing["pid"] is None and pid is not None:
+                        existing["pid"] = pid
+                        existing["cgroup"] = cg_rel
+                        existing["systemd_unit"] = sys_unit
+                    if is_kde:
+                        existing["is_kdeconnect"] = True
+
+        # Ensure published ports from running containers appear even without `ss` process visibility
+        for (proto, port), ct_meta in ct_port_map.items():
+            if (proto, port) in entries:
+                continue
+            entries[(proto, port)] = {
+                "proto": proto,
+                "port": port,
+                "bind_addr": ct_meta["bind_addr"],
+                "pid": None,
+                "process": ct_meta["container_runtime"],
+                "cgroup": "",
+                "systemd_unit": f"{ct_meta['container_runtime']}.service" if ct_meta["container_runtime"] else "",
+                "container_name": ct_meta["container_name"],
+                "container_runtime": ct_meta["container_runtime"],
+                "source": "container",
+                "is_kdeconnect": False,
+                "allowed_on_lan": self._port_in_intervals(
+                    port, exp_lan_tcp if proto == "tcp" else exp_lan_udp
+                ),
+            }
+
+        return sorted(
+            entries.values(),
+            key=lambda x: (0 if x["source"] == "container" else 1, x["port"], x["proto"]),
+        )
+
     def get_external_snapshot(self) -> dict:
         net_info = self._inspect_host_routes_and_links()
         external_vpns = self._detect_external_vpns(net_info["host_vpn_ifaces"])
         container_info = self._detect_containers()
+        exp_lan_tcp, exp_lan_udp = self._compute_expected_lan_sets()
+        detected_ports = self._discover_listening_sockets(container_info, exp_lan_tcp, exp_lan_udp)
 
         vpn_routes = net_info["vpn_default_routes"]
         owns_default = len(vpn_routes) > 0
@@ -3737,10 +4839,12 @@ class VPNDaemon:
             "external_vpn_owns_default_route": owns_default,
             "warning": warning,
             "default_routes": net_info["default_routes"],
+            "host_lan_ips": net_info["host_lan_ips"],
             "host_vpn_interfaces": net_info["host_vpn_ifaces"],
             "external_vpns": external_vpns,
             "runtimes": container_info["runtimes"],
             "containers": container_info["containers"],
+            "detected_ports": detected_ports,
             "bridges": net_info["bridges"],
             "veth_count": net_info["veth_count"],
         }
@@ -4038,6 +5142,60 @@ class VPNDaemon:
             except OSError:
                 pass
 
+    @staticmethod
+    def _match_ecosystem_spec(unit: str) -> dict | None:
+        unit_l = str(unit).strip().lower()
+        for spec in ECOSYSTEM_SERVICE_SPECS:
+            if spec.get("match_exact") and unit_l == spec["match_exact"].lower():
+                return spec
+            if spec.get("match_prefix") and unit_l.startswith(spec["match_prefix"].lower()):
+                return spec
+        return None
+
+    def _discover_installed_ecosystem_units(self) -> list[tuple[str, dict]]:
+        """Discover known ecosystem systemd services that are actually installed/loaded on this host."""
+        found: dict[str, dict] = {}
+        uf_res = _run_probe(
+            ["systemctl", "list-unit-files", "--type=service", "--no-legend", "--plain"],
+            timeout=2.0,
+        )
+        if uf_res is not None and uf_res.returncode == 0:
+            for ln in uf_res.stdout.splitlines():
+                parts = ln.split()
+                if not parts:
+                    continue
+                unit = parts[0].strip()
+                if "@.service" in unit:
+                    continue
+                spec = self._match_ecosystem_spec(unit)
+                if spec is not None:
+                    found[unit] = spec
+
+        u_res = _run_probe(
+            ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
+            timeout=2.0,
+        )
+        if u_res is not None and u_res.returncode == 0:
+            for ln in u_res.stdout.splitlines():
+                parts = ln.split()
+                if not parts:
+                    continue
+                tok = parts[0].strip()
+                if not tok.endswith(".service") or tok.startswith("●"):
+                    if len(parts) > 1 and parts[1].endswith(".service"):
+                        tok = parts[1].strip()
+                    else:
+                        continue
+                spec = self._match_ecosystem_spec(tok)
+                if spec is not None and "@." not in tok:
+                    found[tok] = spec
+
+        return sorted(found.items(), key=lambda kv: kv[0])
+
+    def _build_app_presets_snapshot(self, disk_policies: dict, installed_eco: dict) -> list[dict]:
+        """App-level hardcoded presets removed in v3.2.0 in favor of dynamic port & unit discovery."""
+        return []
+
     def get_services_snapshot(self) -> dict:
         self._sync_ebpf_stats_deltas()
         with self.lock:
@@ -4066,20 +5224,26 @@ class VPNDaemon:
         else:
             disk_policies = policies
 
+        installed_eco = dict(self._discover_installed_ecosystem_units())
         all_ctrl_units = sorted(
             {
                 u for u, h in history.items()
-                if h.get("category", classify_service_unit(u, resolve_systemd=False)) == "controllable"
+                if h.get("category", classify_service_unit(u, resolve_systemd=False))
+                in ("controllable", "external_separated")
             }
             | set(disk_policies.keys())
+            | set(installed_eco.keys())
         )
 
         controllable_items = []
         for unit in all_ctrl_units:
-            if classify_service_unit(unit, resolve_systemd=False) != "controllable":
+            cls = classify_service_unit(unit, resolve_systemd=False)
+            if cls not in ("controllable", "external_separated"):
                 continue
             hist = history.get(unit, {})
             policy = disk_policies.get(unit, "block")
+            if cls == "external_separated" and policy not in ("block", "direct"):
+                policy = "block"
             eff_target = self.resolve_effective_route(policy) if policy in ("global", "direct", "offline") else policy
             profile_missing = eff_target not in ("block", "direct", "offline") and eff_target not in profs
 
@@ -4102,7 +5266,6 @@ class VPNDaemon:
                             matched_prof = m_ns.group(1) if m_ns else ns_name
                         active_route = matched_prof or ns_name
                 else:
-                    # Check whether host cgroup is in @service_direct_cgroups*
                     in_direct = False
                     if rt["cgroup"] and rt["cgroup_depth"] in (2, 3):
                         sname = "service_direct_cgroups" if rt["cgroup_depth"] == 2 else "service_direct_cgroups_l3"
@@ -4127,13 +5290,28 @@ class VPNDaemon:
                     expected_ns = "ns-offline" if profile_missing else cur_ns.get(eff_target)
                     needs_restart = (rt["live_netns"] != expected_ns) or (not rt["dropin_present"])
 
-            source = "enrolled" if (unit in disk_policies and not hist) else (
-                "both" if (unit in disk_policies and hist) else "discovered"
-            )
+            eco_spec = installed_eco.get(unit) or self._match_ecosystem_spec(unit)
+            is_installed = (unit in installed_eco) or (rt["load_state"] == "loaded")
+            if unit in disk_policies and hist:
+                source = "both"
+            elif unit in disk_policies:
+                source = "enrolled"
+            elif hist:
+                source = "discovered"
+            else:
+                source = "installed-preset"
+
             controllable_items.append({
                 "unit": unit,
                 "policy": policy,
                 "effective_target": eff_target,
+                "category": cls,
+                "external_direct_only": (cls == "external_separated"),
+                "installed": is_installed,
+                "preset_id": eco_spec["preset_id"] if eco_spec else "",
+                "preset_label": eco_spec["preset_label"] if eco_spec else "",
+                "preset_summary": eco_spec["preset_summary"] if eco_spec else "",
+                "recommended_policy": eco_spec["recommended_policy"] if eco_spec else "",
                 "active_state": rt["active_state"],
                 "sub_state": rt["sub_state"],
                 "active_route": active_route,
@@ -4183,18 +5361,91 @@ class VPNDaemon:
                 "last_verdict": str(h.get("last_verdict", "")),
             })
 
+        app_presets = self._build_app_presets_snapshot(disk_policies, installed_eco)
         return {
             "ok": True,
             "ebpf_active": ebpf_ok,
             "ebpf_error": ebpf_err,
             "system_critical_label": SYSTEM_CRITICAL_LABEL,
+            "external_direct_only_label": SEPARATED_DIRECT_ONLY_LABEL,
             "effective_global": eff_global,
             "services": controllable_items,
             "system_critical": system_critical_items,
+            "app_presets": app_presets,
             "external_observed_count": ext_count,
             "services_path": str(SERVICES_FILE),
             "history_path": str(SERVICE_HISTORY_FILE),
             "services_error": disk_err,
+        }
+
+    def resolve_endpoint_host(self, host: str, port: int = 51820) -> dict:
+        """Resolve an endpoint hostname cleanly even while app_gate blocks host systemd-resolved."""
+        clean_host = _validate_origin_hostname(str(host))
+        if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+            raise ValueError("port must be an integer between 1 and 65535")
+
+        app_gate_up = run_cmd(["nft", "list", "table", "inet", "app_gate"], check=False).returncode == 0
+        if not app_gate_up:
+            ip_s, port_r, ver, norm = resolve_hostname_to_ip(clean_host, port)
+            return {
+                "ok": True,
+                "host": clean_host,
+                "ip": ip_s,
+                "port": port_r,
+                "family": ver,
+                "endpoint": norm,
+            }
+
+        with self.lock:
+            _gen_name, _gen_dir, dns_binds, nss_bind = self.prepare_direct_dns_generation()
+            pinned = getattr(self, "_pinned_dns_gens", None)
+            if pinned is None:
+                pinned = {}
+                self._pinned_dns_gens = pinned
+            pinned[_gen_name] = pinned.get(_gen_name, 0) + 1
+
+        tag = uuid.uuid4().hex[:8]
+        cmd = [
+            "systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet",
+            "--slice=vpnddirect.slice",
+            f"--unit=vpnd-dnsprobe-{tag}.service",
+            "-p", "Type=exec",
+            "-p", "NFTSet=cgroup:inet:app_gate:direct_cgroups",
+        ]
+        for bind_spec in dns_binds:
+            cmd.extend(["-p", f"BindReadOnlyPaths={bind_spec}"])
+        cmd.extend(["-p", f"BindReadOnlyPaths={nss_bind}"])
+        cmd.extend(["--", sys.executable, "-c", _RESOLVE_ENDPOINT_SCRIPT, clean_host, str(port)])
+        try:
+            res = run_cmd(cmd, check=False, input_text="", timeout=15)
+        finally:
+            with self.lock:
+                cnt = pinned.get(_gen_name, 0)
+                if cnt <= 1:
+                    pinned.pop(_gen_name, None)
+                else:
+                    pinned[_gen_name] = cnt - 1
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"Failed to resolve '{clean_host}' via Direct DNS: {detail or f'rc={res.returncode}'}")
+        try:
+            out_lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            data = json.loads(out_lines[-1])
+            ip_obj = ipaddress.ip_address(str(data["ip"]))
+        except Exception as exc:
+            err_tail = (res.stderr or "").strip()
+            raise RuntimeError(
+                f"Invalid resolver probe response for '{clean_host}': {exc}"
+                + (f" (stderr={err_tail})" if err_tail else "")
+            ) from exc
+        norm = f"[{ip_obj}]:{port}" if ip_obj.version == 6 else f"{ip_obj}:{port}"
+        return {
+            "ok": True,
+            "host": clean_host,
+            "ip": str(ip_obj),
+            "port": port,
+            "family": ip_obj.version,
+            "endpoint": norm,
         }
 
     def handle_request(self, uid: int, req: dict):
@@ -4209,6 +5460,8 @@ class VPNDaemon:
             return self.get_external_snapshot()
         if act == "get_services":
             return self.get_services_snapshot()
+        if act == "resolve_endpoint":
+            return self.resolve_endpoint_host(req.get("host", ""), req.get("port", 51820))
 
         with self.lock:
             if act == "status":
@@ -4343,6 +5596,12 @@ class VPNDaemon:
                             if "Unauthorized @service_direct_cgroups" in err_s:
                                 self._purge_stale_service_direct_cgroups(configured_only=True)
                                 swept = True
+                            if self.config.get("auto_allow_container_lan_ports") and (
+                                "Set 'lan_inbound_tcp_ports' mismatch" in err_s
+                                or "Set 'lan_inbound_udp_ports' mismatch" in err_s
+                            ):
+                                self._sync_lan_inbound_sets()
+                                swept = True
                             if swept:
                                 self.verify_firewall_integrity()
                             else:
@@ -4401,6 +5660,12 @@ class VPNDaemon:
                 pass
 
     def serve(self):
+        if not is_system_activated():
+            print(
+                "[vpnd] System is not activated yet — run `sudo vpn-setup activate` or click Activate System in Manager; exiting without lockdown.",
+                flush=True,
+            )
+            sys.exit(78)
         self.systemd_version = check_systemd_version()
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(RUN_DIR, 0o755)

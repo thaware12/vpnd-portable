@@ -219,6 +219,41 @@ def _read_input_text(*, use_stdin: bool, file_path: str | None) -> str:
         raise ValueError("Input file must be valid UTF-8 text") from exc
 
 
+def _sync_profiles_meta_safe() -> None:
+    try:
+        vpnd.sync_profiles_meta_cache()
+    except Exception:
+        pass
+
+
+def _daemon_resolve_endpoint(host: str, port: int) -> dict:
+    if vpnd.SOCK_PATH.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(25.0)
+                s.connect(str(vpnd.SOCK_PATH))
+                payload = {"action": "resolve_endpoint", "host": host, "port": int(port)}
+                s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            if not buf.strip():
+                raise ValueError("Empty response from vpnd daemon during DNS resolution")
+            resp = json.loads(buf.decode("utf-8"))
+            if not isinstance(resp, dict) or resp.get("ok") is not True:
+                err = (resp.get("error") if isinstance(resp, dict) else None) or "Daemon DNS resolution failed"
+                raise ValueError(vpnd.redact_secrets(str(err)))
+            return resp
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+
+    ip_s, port_r, ver, norm = vpnd.resolve_hostname_to_ip(host, port)
+    return {"ok": True, "host": host, "ip": ip_s, "port": port_r, "family": ver, "endpoint": norm}
+
+
 def _try_reload_daemon() -> tuple[bool, bool, dict | None, str | None]:
     if not vpnd.SOCK_PATH.exists():
         return False, False, None, None
@@ -299,7 +334,13 @@ def cmd_validate_profile(args) -> int:
         name = "preview"
         name_validated = False
 
-    parsed = vpnd.parse_wg_conf_text(name, text, strict=True, path_label=args.file or "<stdin>")
+    resolved_text, resolutions = vpnd.resolve_wg_conf_hostnames(
+        text,
+        resolver=_daemon_resolve_endpoint,
+        reresolve_existing=False,
+        path_label=args.file or "<stdin>",
+    )
+    parsed = vpnd.parse_wg_conf_text(name, resolved_text, strict=True, path_label=args.file or "<stdin>")
     safe_meta = vpnd.sanitize_profile_meta(parsed)
     if not name_validated:
         safe_meta["name"] = None
@@ -308,14 +349,23 @@ def cmd_validate_profile(args) -> int:
     if name_validated and os.geteuid() == 0:
         already_exists = _safe_profile_target(name).exists()
 
+    warnings = list(parsed["warnings"])
+    if resolutions:
+        for res_item in resolutions:
+            warnings.append(
+                f"Resolved endpoint hostname '{res_item['origin_host']}' -> {res_item['endpoint']}"
+            )
+
     return _emit({
         "ok": True,
         "action": "validate-profile",
         "valid": True,
         "profile": safe_meta,
+        "resolved": bool(resolutions),
+        "resolutions": resolutions,
         "suggested_name": _suggest_profile_name(args.file) if not name_validated else name,
         "stripped_directives": parsed["stripped_directives"],
-        "warnings": parsed["warnings"],
+        "warnings": warnings,
         "already_exists": already_exists,
     })
 
@@ -324,7 +374,13 @@ def cmd_import_profile(args) -> int:
     _require_root("import-profile")
     name = vpnd.validate_profile_name(args.name)
     text = _read_input_text(use_stdin=args.stdin, file_path=args.file)
-    parsed = vpnd.parse_wg_conf_text(name, text, strict=True, path_label=args.file or "<stdin>")
+    resolved_text, resolutions = vpnd.resolve_wg_conf_hostnames(
+        text,
+        resolver=_daemon_resolve_endpoint,
+        reresolve_existing=False,
+        path_label=args.file or "<stdin>",
+    )
+    parsed = vpnd.parse_wg_conf_text(name, resolved_text, strict=True, path_label=args.file or "<stdin>")
     target = _safe_profile_target(name)
 
     with admin_lock():
@@ -342,6 +398,7 @@ def cmd_import_profile(args) -> int:
             0o600,
             dir_mode=0o700,
         )
+        _sync_profiles_meta_safe()
 
         daemon_active = False
         reloaded = False
@@ -354,6 +411,7 @@ def cmd_import_profile(args) -> int:
                 else:
                     target.unlink(missing_ok=True)
                     _fsync_dir(target.parent)
+                _sync_profiles_meta_safe()
                 raise RuntimeError(f"Profile imported but daemon reload failed (rolled back): {reload_err}")
             if reloaded and reload_resp and reload_resp.get("errors"):
                 errs = [e for e in reload_resp["errors"] if str(e).startswith(f"{name}.conf:")]
@@ -363,6 +421,7 @@ def cmd_import_profile(args) -> int:
                     else:
                         target.unlink(missing_ok=True)
                         _fsync_dir(target.parent)
+                    _sync_profiles_meta_safe()
                     _try_reload_daemon()
                     raise RuntimeError(f"Profile rejected during daemon reload (rolled back): {errs[0]}")
 
@@ -371,9 +430,73 @@ def cmd_import_profile(args) -> int:
         "ok": True,
         "action": "import-profile",
         "profile": safe_meta,
+        "resolved": bool(resolutions),
+        "resolutions": resolutions,
         "overwritten": existed,
         "stripped_directives": parsed["stripped_directives"],
         "warnings": parsed["warnings"],
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
+def cmd_reresolve_endpoint(args) -> int:
+    _require_root("reresolve-endpoint")
+    name = vpnd.validate_profile_name(args.name)
+    target = _safe_profile_target(name)
+
+    with admin_lock():
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Profile '{name}' does not exist") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Profile path is not a regular file: {target}")
+
+        prior_bytes = target.read_bytes()
+        prior_mode = stat.S_IMODE(st.st_mode)
+        raw_text = prior_bytes.decode("utf-8")
+
+        resolved_text, resolutions = vpnd.resolve_wg_conf_hostnames(
+            raw_text,
+            resolver=_daemon_resolve_endpoint,
+            reresolve_existing=True,
+            path_label=str(target),
+        )
+        if not resolutions:
+            raise ValueError(f"Profile '{name}' has no '# vpnd-origin-host:' hostname endpoint to re-resolve")
+
+        parsed = vpnd.parse_wg_conf_text(name, resolved_text, strict=True, path_label=str(target))
+        _atomic_write_bytes(
+            target,
+            parsed["sanitized_import_text"].encode("utf-8"),
+            0o600,
+            dir_mode=0o700,
+        )
+        _sync_profiles_meta_safe()
+
+        daemon_active = False
+        reloaded = False
+        if not args.no_reload:
+            daemon_active, reloaded, reload_resp, reload_err = _try_reload_daemon()
+            if daemon_active and not reloaded:
+                _atomic_write_bytes(target, prior_bytes, prior_mode, dir_mode=0o700)
+                _sync_profiles_meta_safe()
+                raise RuntimeError(f"Endpoint re-resolved but daemon reload failed (rolled back): {reload_err}")
+            if reloaded and reload_resp and reload_resp.get("errors"):
+                errs = [e for e in reload_resp["errors"] if str(e).startswith(f"{name}.conf:")]
+                if errs:
+                    _atomic_write_bytes(target, prior_bytes, prior_mode, dir_mode=0o700)
+                    _sync_profiles_meta_safe()
+                    _try_reload_daemon()
+                    raise RuntimeError(f"Endpoint re-resolved but profile rejected during daemon reload (rolled back): {errs[0]}")
+
+    safe_meta = vpnd.sanitize_profile_meta(parsed, file_mode="0600", file_uid_ok=True)
+    return _emit({
+        "ok": True,
+        "action": "reresolve-endpoint",
+        "profile": safe_meta,
+        "resolutions": resolutions,
         "daemon_active": daemon_active,
         "reloaded": reloaded,
     })
@@ -396,6 +519,7 @@ def cmd_remove_profile(args) -> int:
         prior_mode = stat.S_IMODE(st.st_mode)
         target.unlink()
         _fsync_dir(target.parent)
+        _sync_profiles_meta_safe()
 
         daemon_active = False
         reloaded = False
@@ -403,6 +527,7 @@ def cmd_remove_profile(args) -> int:
             daemon_active, reloaded, _resp, reload_err = _try_reload_daemon()
             if daemon_active and not reloaded:
                 _atomic_write_bytes(target, prior_bytes, prior_mode, dir_mode=0o700)
+                _sync_profiles_meta_safe()
                 raise RuntimeError(f"Profile removal reload failed (rolled back): {reload_err}")
 
     warnings = []
@@ -636,9 +761,7 @@ def _ensure_controllable_unit(unit_raw: str) -> str:
     cls = vpnd.classify_service_unit(unit, resolve_systemd=True)
     if cls == "system_critical":
         raise ValueError(f"Service '{unit}' is {vpnd.SYSTEM_CRITICAL_LABEL} and cannot be modified")
-    if cls == "external_separated":
-        raise ValueError(f"Service '{unit}' is {vpnd.SEPARATED_LABEL}; manage outside vpnd")
-    if cls != "controllable":
+    if cls not in ("controllable", "external_separated"):
         raise ValueError(f"Service '{unit}' is managed internally by vpnd")
     return unit
 
@@ -673,14 +796,16 @@ def cmd_set_service_policy(args) -> int:
     _require_root("set-service-policy")
     unit = _ensure_controllable_unit(args.unit)
     policy = str(args.policy).strip()
-    _assert_unit_installed_if_needed(unit, policy)
 
     with admin_lock():
         if vpnd.SERVICES_FILE.is_symlink():
             raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
         existing_map = _read_existing_services_map()
         prior_bytes = vpnd.SERVICES_FILE.read_bytes() if vpnd.SERVICES_FILE.exists() else None
+        # Validate policy & Option A rules before host LoadState check so forbidden policies
+        # on external services always report the Option A error even when the unit is absent.
         vpnd.validate_services_payload({unit: policy}, _existing_profile_names(), resolve_systemd=True)
+        _assert_unit_installed_if_needed(unit, policy)
         next_map = dict(existing_map)
         next_map[unit] = policy
         validated = vpnd.validate_services_payload(
@@ -897,6 +1022,129 @@ def cmd_restart_service(args) -> int:
     })
 
 
+def _discover_installed_units_for_presets(preset_ids: list[str]) -> list[tuple[str, dict]]:
+    """Find actually installed host systemd units matching requested ecosystem preset IDs."""
+    want_all = "detected" in preset_ids
+    want_set = set(preset_ids)
+    candidates: dict[str, dict] = {}
+    for cmd in (
+        ["systemctl", "list-unit-files", "--type=service", "--no-legend", "--plain"],
+        ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
+    ):
+        res = subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=3.0)
+        if res.returncode != 0:
+            continue
+        for ln in res.stdout.splitlines():
+            parts = ln.split()
+            if not parts:
+                continue
+            tok = parts[0].strip()
+            if not tok.endswith(".service") and len(parts) > 1 and parts[1].endswith(".service"):
+                tok = parts[1].strip()
+            if not tok.endswith(".service") or "@." in tok:
+                continue
+            for spec in vpnd.ECOSYSTEM_SERVICE_SPECS:
+                pid = spec["preset_id"]
+                if not (want_all or pid in want_set):
+                    continue
+                if (spec["match_exact"] and tok.lower() == spec["match_exact"].lower()) or (
+                    spec["match_prefix"] and tok.lower().startswith(spec["match_prefix"].lower())
+                ):
+                    candidates[tok] = spec
+    return sorted(candidates.items(), key=lambda kv: kv[0])
+
+
+def cmd_apply_presets(args) -> int:
+    _require_root("apply-presets")
+    raw_input = [str(p).strip().lower() for p in (args.preset or []) if str(p).strip()]
+    preset_aliases = {"tailscaled": "tailscale", "zerotier": "zerotier-one"}
+    raw_presets = [preset_aliases.get(pid, pid) for pid in raw_input]
+    valid_ids = {"detected", *(s["preset_id"] for s in vpnd.ECOSYSTEM_SERVICE_SPECS)}
+    for pid in raw_presets:
+        if pid not in valid_ids:
+            raise ValueError(f"Unknown ecosystem preset '{pid}' (valid: {', '.join(sorted(valid_ids))})")
+
+    matched_units = _discover_installed_units_for_presets(raw_presets)
+    restarted_units: list[str] = []
+    applied_units: list[str] = []
+
+    with admin_lock():
+        if vpnd.CFG_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink config path: {vpnd.CFG_FILE}")
+        cur_cfg = (
+            json.loads(vpnd.CFG_FILE.read_text(encoding="utf-8"))
+            if vpnd.CFG_FILE.is_file()
+            else dict(vpnd.CONFIG_DEFAULTS)
+        )
+        validated_cfg = vpnd.validate_config_payload(cur_cfg, allow_unknown=False)
+
+        # Update /etc/vpnd/services.json + systemd drop-ins strictly for installed host network units
+        if vpnd.SERVICES_FILE.is_symlink():
+            raise ValueError(f"Refusing symlink services path: {vpnd.SERVICES_FILE}")
+        existing_svc = _read_existing_services_map()
+        next_svc = dict(existing_svc)
+        for unit, spec in matched_units:
+            next_svc[unit] = spec["recommended_policy"]
+            applied_units.append(unit)
+        validated_svc = vpnd.validate_services_payload(
+            next_svc,
+            _allowed_profiles_for_mutation(existing_svc),
+            resolve_systemd=True,
+        )
+        prior_svc_bytes = vpnd.SERVICES_FILE.read_bytes() if vpnd.SERVICES_FILE.exists() else None
+        svc_bytes = (json.dumps(validated_svc, indent=2) + "\n").encode("utf-8")
+        changed_dropins = []
+        if applied_units or (prior_svc_bytes is not None and svc_bytes != prior_svc_bytes):
+            for unit in applied_units:
+                ch, dp, pr = _apply_service_dropin(unit, validated_svc[unit])
+                if ch:
+                    changed_dropins.append((dp, pr))
+            if svc_bytes != prior_svc_bytes:
+                _atomic_write_bytes(vpnd.SERVICES_FILE, svc_bytes, 0o644, dir_mode=0o755)
+            if changed_dropins:
+                _systemd_daemon_reload()
+
+        # Reload vpnd daemon if active & restart active preset services if requested
+        daemon_active, reloaded = False, False
+        if not args.no_reload:
+            daemon_active, reloaded, _resp, _err = _try_reload_daemon()
+
+        if args.restart:
+            for unit in applied_units:
+                if _unit_is_active(unit):
+                    r_res = subprocess.run(
+                        ["systemctl", "restart", unit],
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                        timeout=30.0,
+                    )
+                    if r_res.returncode != 0:
+                        raise RuntimeError(
+                            f"Preset applied but failed to restart {unit}: {(r_res.stderr or r_res.stdout).strip()}"
+                        )
+                    restarted_units.append(unit)
+            if restarted_units and not args.no_reload:
+                _try_reload_daemon()
+
+    return _emit({
+        "ok": True,
+        "action": "apply-presets",
+        "presets_requested": raw_presets,
+        "app_presets_applied": [],
+        "app_defaults_desired": {},
+        "units_applied": applied_units,
+        "restarted_units": restarted_units,
+        "config_changed": False,
+        "autostart_changed": False,
+        "desktop_synced": False,
+        "config": validated_cfg,
+        "services": validated_svc,
+        "daemon_active": daemon_active,
+        "reloaded": reloaded,
+    })
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vpn-admin",
@@ -918,6 +1166,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_input_flags(p_imp)
     p_imp.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing profile")
     p_imp.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+
+    p_rr = sub.add_parser("reresolve-endpoint", help="Re-resolve `# vpnd-origin-host:` endpoint(s) in an existing profile")
+    p_rr.add_argument("--name", required=True, help="Target profile name")
+    p_rr.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
 
     p_rm = sub.add_parser("remove-profile", help="Remove a WireGuard .conf profile")
     p_rm.add_argument("--name", required=True, help="Target profile name")
@@ -950,6 +1202,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_svcr = sub.add_parser("restart-service", help="Restart a controllable systemd service unit")
     p_svcr.add_argument("--unit", required=True, help="Target systemd .service unit name")
+
+    p_pre = sub.add_parser("apply-presets", help="Apply presets for installed host network services")
+    p_pre.add_argument("--preset", action="append", required=True, help="Preset ID (docker, podman, netbird, tailscale, zerotier-one, nebula, syncthing, sshd, or detected)")
+    p_pre.add_argument("--restart", action="store_true", help="Restart affected active units")
+    p_pre.add_argument("--no-reload", action="store_true", help="Do not send reload RPC to vpnd.sock")
+    p_pre.add_argument("--no-sync", action="store_true", help="Skip desktop launcher resync")
     return p
 
 
@@ -963,6 +1221,7 @@ def main(argv=None) -> int:
     dispatch = {
         "validate-profile": cmd_validate_profile,
         "import-profile": cmd_import_profile,
+        "reresolve-endpoint": cmd_reresolve_endpoint,
         "remove-profile": cmd_remove_profile,
         "write-config": cmd_write_config,
         "write-autostart": cmd_write_autostart,
@@ -971,6 +1230,7 @@ def main(argv=None) -> int:
         "remove-service-policy": cmd_remove_service_policy,
         "write-services": cmd_write_services,
         "restart-service": cmd_restart_service,
+        "apply-presets": cmd_apply_presets,
     }
     try:
         return dispatch[args.command](args)

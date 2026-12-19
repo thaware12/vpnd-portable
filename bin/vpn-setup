@@ -260,6 +260,22 @@ def _check_other_prefix_conflict() -> None:
         )
 
 
+def _invoking_wheel_user() -> str | None:
+    """Resolve non-root invoking username from SUDO_USER or PKEXEC_UID."""
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    pk_uid = os.environ.get("PKEXEC_UID", "").strip()
+    if pk_uid:
+        try:
+            uid = int(pk_uid)
+            if uid > 0:
+                return pwd.getpwuid(uid).pw_name
+        except (ValueError, KeyError):
+            return None
+    return None
+
+
 def _check_wheel_eligibility() -> None:
     try:
         wgr = grp.getgrnam("wheel")
@@ -267,17 +283,17 @@ def _check_wheel_eligibility() -> None:
         raise RuntimeError("Required 'wheel' group does not exist on this system.") from exc
 
     wmem = set(wgr.gr_mem)
-    sudo_user = os.environ.get("SUDO_USER", "").strip()
-    if sudo_user and sudo_user != "root":
+    invoker = _invoking_wheel_user()
+    if invoker:
         try:
-            pw = pwd.getpwnam(sudo_user)
+            pw = pwd.getpwnam(invoker)
         except KeyError as exc:
-            raise RuntimeError(f"Invoking SUDO_USER '{sudo_user}' not found.") from exc
-        if pw.pw_gid != wgr.gr_gid and sudo_user not in wmem:
+            raise RuntimeError(f"Invoking user '{invoker}' not found.") from exc
+        if pw.pw_gid != wgr.gr_gid and invoker not in wmem:
             raise RuntimeError(
-                f"Invoking user '{sudo_user}' is not in the 'wheel' group; refusing activation.\n"
+                f"Invoking user '{invoker}' is not in the 'wheel' group; refusing activation.\n"
                 f"vpnd.sock (0660 root:wheel) and transition.lock (0640 root:wheel) require wheel membership.\n"
-                f"Run: sudo usermod -aG wheel {sudo_user}  (then log out and back in before activating)."
+                f"Run: sudo usermod -aG wheel {invoker}  (then log out and back in before activating)."
             )
     else:
         eligible = [
@@ -337,10 +353,10 @@ def _warn_user_environment() -> None:
         print(
             "WARNING: No supported terminal emulator detected. Install one (or set \"terminal\" in /etc/vpnd/config.json) if you use Terminal=true desktop launchers."
         )
-    sudo_user = os.environ.get("SUDO_USER", "").strip()
-    if sudo_user and sudo_user != "root":
+    invoker = _invoking_wheel_user()
+    if invoker:
         try:
-            home = Path(pwd.getpwnam(sudo_user).pw_dir)
+            home = Path(pwd.getpwnam(invoker).pw_dir)
             if (home / ".config/systemd/user/vpn-tray.service").is_file():
                 print(
                     f"NOTE: {home}/.config/systemd/user/vpn-tray.service exists and takes precedence over {TRAY_UNIT_PATH}."
@@ -362,11 +378,11 @@ def _sync_all_users(*, restore: bool) -> None:
 
 def _restart_sudo_user_tray() -> None:
     tray_bin = vpnd.resolve_system_bin("vpnd-tray", own_file=__file__, require_exists=True)
-    sudo_user = os.environ.get("SUDO_USER", "").strip()
-    if not tray_bin or not sudo_user or sudo_user == "root":
+    invoker = _invoking_wheel_user()
+    if not tray_bin or not invoker:
         return
     try:
-        pw = pwd.getpwnam(sudo_user)
+        pw = pwd.getpwnam(invoker)
     except KeyError:
         return
     rt_dir = f"/run/user/{pw.pw_uid}"
@@ -375,7 +391,7 @@ def _restart_sudo_user_tray() -> None:
         return
     env = {
         "HOME": pw.pw_dir,
-        "USER": sudo_user,
+        "USER": invoker,
         "XDG_RUNTIME_DIR": rt_dir,
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_sock}",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -543,6 +559,10 @@ def cmd_activate(args) -> int:
     _copy_atomic(hook_tpl, PACMAN_HOOK_PATH, 0o644)
 
     _sync_all_users(restore=False)
+    try:
+        vpnd.sync_profiles_meta_cache()
+    except Exception:
+        pass
 
     print("[3/3] Enabling services and verifying default-deny firewall via vpn-master on...")
     if _run(["systemctl", "daemon-reload"]).returncode != 0:
@@ -1195,6 +1215,10 @@ def cmd_refresh(_args) -> int:
         _sync_all_users(restore=False)
     except Exception:
         pass
+    try:
+        vpnd.sync_profiles_meta_cache()
+    except Exception:
+        pass
     if Path("/run/systemd/system").is_dir():
         if _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0:
             _run(["systemctl", "try-restart", VPND_SERVICE])
@@ -1209,14 +1233,18 @@ def cmd_status(_args) -> int:
         if PROFILES_DIR.is_dir()
         else []
     )
+    master_snap = vpnd.read_master_state_snapshot()
     payload = {
         "prefix": own,
         "activated": STATE_FILE.is_file(),
+        "system_activated": vpnd.is_system_activated(),
         "profiles": profs,
+        "profiles_meta_present": vpnd.PROFILES_META_FILE.is_file(),
         "conflicting_other_prefix": vpnd.detect_other_prefix_artifacts(own),
         "vpnd_active": _run(["systemctl", "is-active", "--quiet", VPND_SERVICE]).returncode == 0,
         "vpnd_enabled": _run(["systemctl", "is-enabled", VPND_SERVICE]).stdout.strip(),
         "app_gate_loaded": _check_app_gate_table() == 0,
+        "master_state": master_snap.get("master_state", {}),
     }
     print(json.dumps(payload, indent=2))
     return 0

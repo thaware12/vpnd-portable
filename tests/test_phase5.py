@@ -190,7 +190,7 @@ class Phase5UnitTests(unittest.TestCase):
         with mock.patch.object(vpnd, "_query_unit_aliases", return_value=["my-ipc.service", "dbus.service"]):
             self.assertEqual(vpnd.classify_service_unit("my-ipc.service", resolve_systemd=True), "system_critical")
 
-        for ext_u in ("docker.service", "podman.service", "tailscaled.service", "netbird.service"):
+        for ext_u in ("docker.service", "podman.service", "tailscaled.service", "netbird.service", "zerotier-one.service", "nebula.service", "nebula@prod.service"):
             self.assertEqual(vpnd.classify_service_unit(ext_u, resolve_systemd=False), "external_separated")
         for int_u in ("vpnd-direct-123.service", "vpnd-vpn-123.service", "vpnd-master-123.service"):
             self.assertEqual(vpnd.classify_service_unit(int_u, resolve_systemd=False), "vpnd_internal")
@@ -244,9 +244,20 @@ class Phase5UnitTests(unittest.TestCase):
                 "reflector.service": "global",
             },
         )
-        for forbidden in ("NetworkManager.service", "systemd-resolved.service", "dbus-broker.service", "docker.service", "tailscaled.service", "vpnd.service"):
+        for forbidden in ("NetworkManager.service", "systemd-resolved.service", "dbus-broker.service", "vpnd.service"):
             with self.assertRaises(ValueError):
                 vpnd.validate_services_payload({forbidden: "direct"}, ["us_ca"], resolve_systemd=False)
+        # Option A: external infrastructure units allow ONLY direct/block and reject global or VPN profiles
+        ext_good = vpnd.validate_services_payload(
+            {"docker.service": "direct", "tailscaled.service": "block"},
+            ["us_ca"],
+            resolve_systemd=False,
+        )
+        self.assertEqual(ext_good, {"docker.service": "direct", "tailscaled.service": "block"})
+        for ext_u in ("docker.service", "podman.service", "tailscaled.service", "netbird.service", "zerotier-one.service", "nebula.service", "nebula@prod.service"):
+            for bad_pol in ("global", "us_ca"):
+                with self.assertRaises(ValueError):
+                    vpnd.validate_services_payload({ext_u: bad_pol}, ["us_ca"], resolve_systemd=False)
         with self.assertRaises(ValueError):
             vpnd.validate_services_payload({"reflector.service": "nonexistent_prof"}, ["us_ca"], resolve_systemd=False)
 
@@ -340,6 +351,7 @@ class Phase5UnitTests(unittest.TestCase):
                     "_inspect_unit_runtime",
                     side_effect=lambda u: runtime_us_ca if u == "reflector.service" else runtime_inactive,
                 ),
+                mock.patch.object(d, "_discover_installed_ecosystem_units", return_value=[]),
                 mock.patch.object(d, "_get_nft_set_elems", return_value=set()),
             ):
                 # 1) Global = us_ca -> matches live_netns ns-us_ca-g1 -> needs_restart False
@@ -456,6 +468,8 @@ class Phase5UnitTests(unittest.TestCase):
                     {"set": {"name": "wg_endpoints_v6", "type": "ipv6_addr . inet_service", "elem": []}},
                     {"set": {"name": "lo_tcp_ports", "type": "inet_service", "elem": []}},
                     {"set": {"name": "lo_udp_ports", "type": "inet_service", "elem": []}},
+                    {"set": {"name": "lan_inbound_tcp_ports", "type": "inet_service", "elem": []}},
+                    {"set": {"name": "lan_inbound_udp_ports", "type": "inet_service", "elem": []}},
                 ]
             }
             fake_out_rules = [
@@ -533,12 +547,32 @@ class Phase5UnitTests(unittest.TestCase):
                 mock.patch.object(admin, "_try_reload_daemon", return_value=(True, True, {"ok": True}, None)),
                 mock.patch.object(vpnd, "_query_unit_aliases", side_effect=lambda u: [u]),
             ):
-                # 1) Protected / external units must be rejected without writing files
-                for bad_unit in ("NetworkManager.service", "docker.service", "tailscaled.service", "vpnd.service"):
+                # 1) Protected System Critical units must be rejected for any policy; external units allow direct/block only (Option A)
+                for bad_unit in ("NetworkManager.service", "vpnd.service"):
                     with self.assertRaises(ValueError):
                         admin.cmd_set_service_policy(
                             argparse.Namespace(unit=bad_unit, policy="direct", restart=False, no_reload=False)
                         )
+                for ext_u in ("docker.service", "tailscaled.service"):
+                    for bad_pol in ("global", "us_ca"):
+                        with self.assertRaises(ValueError):
+                            admin.cmd_set_service_policy(
+                                argparse.Namespace(unit=ext_u, policy=bad_pol, restart=False, no_reload=False)
+                            )
+                self.assertEqual(
+                    admin.cmd_set_service_policy(
+                        argparse.Namespace(unit="docker.service", policy="direct", restart=False, no_reload=False)
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    admin.cmd_set_service_policy(
+                        argparse.Namespace(unit="docker.service", policy="block", restart=False, no_reload=False)
+                    ),
+                    0,
+                )
+                self.assertEqual(json.loads(svc_file.read_text(encoding="utf-8")), {"docker.service": "block"})
+                svc_file.write_text("{}\n", encoding="utf-8")
 
                 # 2) Valid write creates services.json entry & 90-vpnd-route.conf drop-in
                 rc = admin.cmd_set_service_policy(
@@ -589,6 +623,56 @@ class Phase5UnitTests(unittest.TestCase):
             vpnd.RUN_DIR = orig_run_dir
             vpnd.SOCK_PATH = orig_sock_path
             vpnd.ADMIN_LOCK_FILE = orig_lock_file
+
+    def test_vpn_admin_option_a_checked_before_host_load_state(self):
+        import os
+        import subprocess
+
+        admin = _load_bin_module("vpn-admin")
+        etc_dir = self.tmp / "etc_vpnd_opt_a"
+        sysd_dir = self.tmp / "systemd_opt_a"
+        prof_dir = etc_dir / "profiles"
+        prof_dir.mkdir(parents=True)
+        (prof_dir / "us_ca.conf").write_text("[Interface]\n", encoding="utf-8")
+        svc_file = etc_dir / "services.json"
+        svc_file.write_text("{}\n", encoding="utf-8")
+        run_dir = self.tmp / "run_opt_a"
+        run_dir.mkdir(parents=True)
+        lock_file = run_dir / "admin.lock"
+
+        def fake_subproc(cmd, **kwargs):
+            if cmd[:3] == ["systemctl", "show", "-p"] and "LoadState" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "not-found\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(vpnd, "SERVICES_FILE", svc_file),
+            mock.patch.object(vpnd, "PROFILES_DIR", prof_dir),
+            mock.patch.object(vpnd, "SYSTEMD_SYSTEM_DIR", sysd_dir),
+            mock.patch.object(vpnd, "RUN_DIR", run_dir),
+            mock.patch.object(vpnd, "ADMIN_LOCK_FILE", lock_file),
+            mock.patch.object(admin, "_require_root", return_value=None),
+            mock.patch.object(os, "chown", return_value=None),
+            mock.patch.object(os, "fchown", return_value=None),
+            mock.patch.object(admin.subprocess, "run", side_effect=fake_subproc),
+            mock.patch.object(vpnd, "_query_unit_aliases", side_effect=lambda u: [u]),
+        ):
+            # Uninstalled external unit must still fail with Option A error for global/<profile>
+            for bad_pol in ("global", "us_ca"):
+                with self.assertRaisesRegex(ValueError, "only supports 'direct' or 'block'"):
+                    admin.cmd_set_service_policy(
+                        argparse.Namespace(unit="docker.service", policy=bad_pol, restart=False, no_reload=True)
+                    )
+            # Direct on an uninstalled unit must still be rejected as not found
+            with self.assertRaisesRegex(ValueError, "was not found"):
+                admin.cmd_set_service_policy(
+                    argparse.Namespace(unit="docker.service", policy="direct", restart=False, no_reload=True)
+                )
+            # Block on an uninstalled unit remains allowed
+            rc_blk = admin.cmd_set_service_policy(
+                argparse.Namespace(unit="docker.service", policy="block", restart=False, no_reload=True)
+            )
+            self.assertEqual(rc_blk, 0)
 
     def test_save_service_history_error_preserves_dirty_flag(self):
         d = self._make_stub_daemon()
@@ -684,6 +768,7 @@ def fake_sd_notify(msg):
         Path({str(ready_flag)!r}).write_text("ready", encoding="utf-8")
 
 with (
+    mock.patch.object(vpnd, "is_system_activated", return_value=True),
     mock.patch.object(vpnd, "check_systemd_version", return_value=262),
     mock.patch.object(d, "inspect_resolv_target", return_value=None),
     mock.patch.object(d, "verify_firewall_integrity", return_value=2),

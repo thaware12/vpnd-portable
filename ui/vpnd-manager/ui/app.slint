@@ -5,9 +5,11 @@ import {
     AutostartItem,
     ContainerItem,
     DesktopAppItem,
+    DetectedPortItem,
     DiscoveredAutostartItem,
     ExternalVpnItem,
     FallbackEntry,
+    LiveIpItem,
     LogLineItem,
     PickerRouteItem,
     ProfileItem,
@@ -43,9 +45,11 @@ export {
     AutostartItem,
     ContainerItem,
     DesktopAppItem,
+    DetectedPortItem,
     DiscoveredAutostartItem,
     ExternalVpnItem,
     FallbackEntry,
+    LiveIpItem,
     LogLineItem,
     PickerRouteItem,
     ProfileItem,
@@ -117,6 +121,13 @@ export component AppWindow inherits Window {
     in-out property <[RouteOptionItem]> app-default-route-options: [];
     in-out property <string> overview-notice: "";
     in-out property <bool> overview-notice-ok: true;
+    in-out property <bool> system-activated: false;
+    in-out property <bool> setup-busy: false;
+    in-out property <string> setup-feedback: "";
+    in-out property <bool> setup-feedback-ok: true;
+    in-out property <bool> confirm-deactivate-visible: false;
+    in-out property <string> copied-label: "";
+    in-out property <[LiveIpItem]> live-ips: [];
     in-out property <[TunnelItem]> tunnels: [];
     in-out property <[ActiveAppItem]> active-apps: [];
 
@@ -148,6 +159,7 @@ export component AppWindow inherits Window {
     in-out property <string> preview-mtu: "-";
     in-out property <string> preview-listen-port: "-";
     in-out property <string> preview-endpoints: "-";
+    in-out property <string> preview-origin-host: "";
     in-out property <string> preview-peers-summary: "-";
     in-out property <string> preview-stripped: "None";
     in-out property <string> preview-warnings: "None";
@@ -170,6 +182,10 @@ export component AppWindow inherits Window {
     in-out property <[string]> multi-instance-apps: [];
     in-out property <[string]> lo-tcp-ports: [];
     in-out property <[string]> lo-udp-ports: [];
+    in-out property <[string]> lan-tcp-ports: [];
+    in-out property <[string]> lan-udp-ports: [];
+    in-out property <bool> auto-allow-container-lan-ports: false;
+    in-out property <[DetectedPortItem]> detected-ports: [];
     in-out property <string> config-status-text: "";
     in-out property <bool> config-status-ok: true;
 
@@ -188,6 +204,7 @@ export component AppWindow inherits Window {
     in-out property <bool> external-warning-active: false;
     in-out property <string> external-warning-message: "";
     in-out property <string> external-warning-interfaces: "";
+    in-out property <[LiveIpItem]> host-lan-ips: [];
     in-out property <[ExternalVpnItem]> external-vpns: [];
     in-out property <[RuntimeStatusItem]> container-runtimes: [];
     in-out property <[ContainerItem]> containers: [];
@@ -219,15 +236,19 @@ export component AppWindow inherits Window {
     in-out property <bool> ebpf-active: false;
     in-out property <string> ebpf-error: "";
     in-out property <string> system-critical-label: "System Critical · Uses network outside vpnd";
+    in-out property <string> external-direct-only-label: "External · Direct / Blocked only (not VPN-routed)";
     in-out property <int> external-observed-count: 0;
     in-out property <string> services-error: "";
     in-out property <string> services-status-text: "";
     in-out property <bool> services-status-ok: true;
+    in-out property <bool> has-unapplied-detected-presets: false;
+    in-out property <string> detected-presets-summary: "";
     in-out property <string> services-search-query: "";
     in-out property <int> services-filter-mode: 0;
     in-out property <[ServiceEntryItem]> service-entries: [];
     in-out property <[SystemCriticalServiceItem]> system-critical-services: [];
     in-out property <[RouteOptionItem]> service-route-options: [];
+    in-out property <[RouteOptionItem]> service-direct-route-options: [];
     in-out property <int> total-services-count: 0;
     in-out property <int> services-needs-restart-count: 0;
 
@@ -247,8 +268,14 @@ export component AppWindow inherits Window {
     callback refresh-all();
     callback tab-changed(int);
 
-    // Overview / Runtime RPC callbacks
+    // Overview / Runtime RPC & Setup callbacks
     callback toggle-master(bool);
+    callback activate-system();
+    callback confirm-deactivate-system();
+    callback open-direct-shell();
+    callback copy-text(string);
+    callback apply-preset(string, bool);
+    callback apply-detected-presets(bool);
     callback set-global-enabled(bool);
     callback select-global-route(string);
     callback set-follow-global(bool);
@@ -265,6 +292,7 @@ export component AppWindow inherits Window {
     callback pick-conf-portal();
     callback pick-conf-fallback();
     callback install-previewed-profile(string, bool);
+    callback reresolve-profile(string);
     callback clear-preview();
     callback import-name-edited(string);
     callback confirm-remove-profile(string);
@@ -281,6 +309,12 @@ export component AppWindow inherits Window {
     callback remove-tcp-port(string);
     callback add-udp-port(string);
     callback remove-udp-port(string);
+    callback add-lan-tcp-port(string);
+    callback remove-lan-tcp-port(string);
+    callback add-lan-udp-port(string);
+    callback remove-lan-udp-port(string);
+    callback set-auto-allow-container-lan(bool);
+    callback toggle-detected-lan-port(string, int, bool, bool);
     callback save-config();
     callback discard-config();
 
@@ -476,10 +510,16 @@ export component AppWindow inherits Window {
                                     title: "Overview";
                                     badge: root.master-state-raw == "on"
                                         ? "ON"
-                                        : (root.master-state-raw == "off" ? "OFF" : "ERR");
+                                        : (root.master-state-raw == "off"
+                                            ? "OFF"
+                                            : (!root.system-activated && root.master-state-raw == "inactive"
+                                                ? "SETUP"
+                                                : "ERR"));
                                     badge-color: root.master-state-raw == "on"
                                         ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
-                                        : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                                        : ((root.master-state-raw == "off" || (!root.system-activated && root.master-state-raw == "inactive"))
+                                            ? Theme.status-warn
+                                            : Theme.status-err);
                                     active: root.active-tab == 0;
                                     nav-pressed(p) => { root.nav-holding = p; }
                                     nav-pull(dx, dy) => { root.nav-pull-x = dx; root.nav-pull-y = dy; }
@@ -619,12 +659,16 @@ export component AppWindow inherits Window {
                                 spacing: 5px;
 
                                 StatusPill {
-                                    text: root.master-state-raw == "on"
-                                        ? (root.daemon-online ? "Master ON · Active" : "Master ON · Offline")
-                                        : (root.master-state-raw == "off" ? "Master OFF · Bypass" : "Master Degraded");
-                                    dot-color: root.master-state-raw == "on"
-                                        ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
-                                        : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err);
+                                    text: !root.system-activated
+                                        ? "Not Activated"
+                                        : (root.master-state-raw == "on"
+                                            ? (root.daemon-online ? "Master ON · Active" : "Master ON · Offline")
+                                            : (root.master-state-raw == "off" ? "Master OFF · Bypass" : "Master Degraded"));
+                                    dot-color: !root.system-activated
+                                        ? Theme.status-warn
+                                        : (root.master-state-raw == "on"
+                                            ? (root.daemon-online && root.firewall-ok ? Theme.status-ok : Theme.status-warn)
+                                            : (root.master-state-raw == "off" ? Theme.status-warn : Theme.status-err));
                                 }
 
                                 Text {
@@ -791,12 +835,34 @@ export component AppWindow inherits Window {
                                 route-options: root.global-route-options;
                                 overview-notice: root.overview-notice;
                                 overview-notice-ok: root.overview-notice-ok;
+                                system-activated: root.system-activated;
+                                setup-busy: root.setup-busy;
+                                setup-feedback: root.setup-feedback;
+                                setup-feedback-ok: root.setup-feedback-ok;
+                                admin-busy: root.admin-busy;
+                                has-unapplied-detected-presets: root.has-unapplied-detected-presets;
+                                detected-presets-summary: root.detected-presets-summary;
+                                copied-label: root.copied-label;
                                 external-warning-active: root.external-warning-active;
                                 external-warning-message: root.external-warning-message;
+                                live-ips: root.live-ips;
                                 tunnels: root.tunnels;
                                 active-apps: root.active-apps;
 
                                 toggle-master(en) => { root.toggle-master(en); }
+                                activate-system => { root.activate-system(); }
+                                open-direct-shell => { root.open-direct-shell(); }
+                                copy-text(val) => {
+                                    copy-sink.text = val;
+                                    copy-sink.select-all();
+                                    copy-sink.copy();
+                                    root.copy-text(val);
+                                }
+                                apply-detected-presets(restart) => { root.apply-detected-presets(restart); }
+                                open-services-tab => {
+                                    root.active-tab = 6;
+                                    root.tab-changed(6);
+                                }
                                 set-global-enabled(en) => { root.set-global-enabled(en); }
                                 select-global-route(r) => { root.select-global-route(r); }
                                 set-follow-global(en) => { root.set-follow-global(en); }
@@ -814,6 +880,7 @@ export component AppWindow inherits Window {
                                 always-open-picker: root.always-open-picker;
                                 effective-global: root.effective-global;
                                 resync-busy: root.resync-busy;
+                                admin-busy: root.admin-busy;
                                 apps-status-text: root.apps-status-text;
                                 apps-status-ok: root.apps-status-ok;
                                 search-query <=> root.apps-search-query;
@@ -827,6 +894,7 @@ export component AppWindow inherits Window {
                                 set-always-open-picker(en) => { root.set-always-open-picker(en); }
                                 set-app-default(id, r) => { root.set-app-default(id, r); }
                                 resync-wrappers => { root.resync-wrappers(); }
+                                open-direct-shell => { root.open-direct-shell(); }
                                 search-changed(q) => { root.apps-search-changed(q); }
                                 filter-changed(m) => { root.apps-filter-changed(m); }
                             }
@@ -851,6 +919,7 @@ export component AppWindow inherits Window {
                                 preview-mtu: root.preview-mtu;
                                 preview-listen-port: root.preview-listen-port;
                                 preview-endpoints: root.preview-endpoints;
+                                preview-origin-host: root.preview-origin-host;
                                 preview-peers-summary: root.preview-peers-summary;
                                 preview-stripped: root.preview-stripped;
                                 preview-warnings: root.preview-warnings;
@@ -860,6 +929,7 @@ export component AppWindow inherits Window {
                                 pick-conf-portal => { root.pick-conf-portal(); }
                                 pick-conf-fallback => { root.pick-conf-fallback(); }
                                 install-previewed-profile(name, ow) => { root.install-previewed-profile(name, ow); }
+                                reresolve-profile(name) => { root.reresolve-profile(name); }
                                 clear-preview => { root.clear-preview(); }
                                 set-global-profile(name) => { root.select-global-route(name); }
                                 request-remove-profile(name) => {
@@ -872,6 +942,10 @@ export component AppWindow inherits Window {
 
                             if root.active-tab == 3 : SettingsView {
                                 daemon-online: root.daemon-online;
+                                system-activated: root.system-activated;
+                                setup-busy: root.setup-busy;
+                                setup-feedback: root.setup-feedback;
+                                setup-feedback-ok: root.setup-feedback-ok;
                                 config-matches-running: root.config-matches-running;
                                 config-error: root.config-error;
                                 autostart-error: root.autostart-error;
@@ -884,6 +958,10 @@ export component AppWindow inherits Window {
                                 multi-instance-apps: root.multi-instance-apps;
                                 lo-tcp-ports: root.lo-tcp-ports;
                                 lo-udp-ports: root.lo-udp-ports;
+                                lan-tcp-ports: root.lan-tcp-ports;
+                                lan-udp-ports: root.lan-udp-ports;
+                                auto-allow-container-lan-ports: root.auto-allow-container-lan-ports;
+                                detected-ports: root.detected-ports;
                                 config-status-text: root.config-status-text;
                                 config-status-ok: root.config-status-ok;
                                 autostart-dirty: root.autostart-dirty;
@@ -896,6 +974,8 @@ export component AppWindow inherits Window {
                                 theme-status-ok: root.theme-status-ok;
                                 theme-metrics-text: root.theme-metrics-text;
 
+                                activate-system => { root.activate-system(); }
+                                request-deactivate-system => { root.confirm-deactivate-visible = true; }
                                 add-direct-dns(ip) => { root.add-direct-dns(ip); }
                                 remove-direct-dns(ip) => { root.remove-direct-dns(ip); }
                                 set-single-instance-policy(p) => { root.set-single-instance-policy(p); }
@@ -907,6 +987,14 @@ export component AppWindow inherits Window {
                                 remove-tcp-port(p) => { root.remove-tcp-port(p); }
                                 add-udp-port(p) => { root.add-udp-port(p); }
                                 remove-udp-port(p) => { root.remove-udp-port(p); }
+                                add-lan-tcp-port(p) => { root.add-lan-tcp-port(p); }
+                                remove-lan-tcp-port(p) => { root.remove-lan-tcp-port(p); }
+                                add-lan-udp-port(p) => { root.add-lan-udp-port(p); }
+                                remove-lan-udp-port(p) => { root.remove-lan-udp-port(p); }
+                                set-auto-allow-container-lan(en) => { root.set-auto-allow-container-lan(en); }
+                                toggle-detected-lan-port(proto, port, is_kde, allowed) => {
+                                    root.toggle-detected-lan-port(proto, port, is_kde, allowed);
+                                }
                                 save-config => { root.save-config(); }
                                 discard-config => { root.discard-config(); }
 
@@ -933,12 +1021,21 @@ export component AppWindow inherits Window {
                                 warning-active: root.external-warning-active;
                                 warning-message: root.external-warning-message;
                                 warning-interfaces: root.external-warning-interfaces;
+                                copied-label: root.copied-label;
+                                host-lan-ips: root.host-lan-ips;
                                 external-vpns: root.external-vpns;
                                 runtimes: root.container-runtimes;
                                 containers: root.containers;
                                 bridges: root.bridges;
                                 default-routes: root.default-routes;
                                 veth-count: root.veth-count;
+
+                                copy-text(val) => {
+                                    copy-sink.text = val;
+                                    copy-sink.select-all();
+                                    copy-sink.copy();
+                                    root.copy-text(val);
+                                }
                             }
 
                             if root.active-tab == 5 : DiagnosticsView {
@@ -972,23 +1069,30 @@ export component AppWindow inherits Window {
                                 ebpf-active: root.ebpf-active;
                                 ebpf-error: root.ebpf-error;
                                 system-critical-label: root.system-critical-label;
+                                external-direct-only-label: root.external-direct-only-label;
                                 effective-global: root.effective-global;
                                 external-observed-count: root.external-observed-count;
                                 services-error: root.services-error;
                                 admin-busy: root.admin-busy;
                                 services-status-text: root.services-status-text;
                                 services-status-ok: root.services-status-ok;
+                                has-unapplied-detected-presets: root.has-unapplied-detected-presets;
+                                detected-presets-summary: root.detected-presets-summary;
                                 search-query <=> root.services-search-query;
                                 filter-mode <=> root.services-filter-mode;
                                 services: root.service-entries;
                                 system-critical: root.system-critical-services;
                                 service-route-options: root.service-route-options;
+                                service-direct-route-options: root.service-direct-route-options;
                                 total-services-count: root.total-services-count;
                                 needs-restart-count: root.services-needs-restart-count;
 
                                 set-service-policy(unit, pol, restart) => { root.set-service-policy(unit, pol, restart); }
                                 remove-service-policy(unit, restart) => { root.remove-service-policy(unit, restart); }
                                 restart-service(unit) => { root.restart-service(unit); }
+                                apply-preset(id, restart) => { root.apply-preset(id, restart); }
+                                apply-detected-presets(restart) => { root.apply-detected-presets(restart); }
+                                open-direct-shell => { root.open-direct-shell(); }
                                 search-changed(q) => { root.services-search-changed(q); }
                                 filter-changed(m) => { root.services-filter-changed(m); }
                                 open-external-tab => {
@@ -1099,6 +1203,72 @@ export component AppWindow inherits Window {
                                 primary: true;
                                 enabled: root.contextual-pill-visible && !root.admin-busy;
                                 clicked => { root.save-all-dirty(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Zero-size hidden TextInput sink for synchronous Slint clipboard copies
+        copy-sink := TextInput {
+            x: 0px;
+            y: 0px;
+            width: 0px;
+            height: 0px;
+            opacity: 0;
+            single-line: true;
+        }
+
+        // Confirm System Deactivation Modal
+        if root.confirm-deactivate-visible : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000077;
+            backdrop-blur: Theme.backdrop-blur-px;
+
+            TouchArea { }
+
+            ModalGlassCard {
+                width: min(460px, parent.width - 48px);
+                height: 205px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Deactivate Host Firewall & Services?";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size + 1.5px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        text: "Runs `pkexec vpn-setup deactivate` to remove /etc/nftables.conf app_gate, restore backed-up host configs & desktop launchers, and stop vpnd. Imported WireGuard profiles remain intact.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 0.5px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+
+                        MacButton {
+                            label: "Cancel";
+                            clicked => { root.confirm-deactivate-visible = false; }
+                        }
+                        MacButton {
+                            label: "Deactivate System";
+                            danger: true;
+                            clicked => {
+                                root.confirm-deactivate-visible = false;
+                                root.confirm-deactivate-system();
                             }
                         }
                     }

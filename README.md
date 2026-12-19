@@ -43,11 +43,11 @@ sudo bash install.sh --build-manager
 1. **Install package / binaries & dependencies** (safe by default — leaves `/etc/nftables.conf`, drop-ins, global tray units, NetworkManager, and services untouched):
    - AUR / `pacman`: `paru -S vpnd-portable-bin`
    - Source / release tarball: `sudo bash install.sh --build-manager` (or without `--build-manager` from a release archive)
-2. **Add at least one WireGuard profile** (1–12 chars `[a-zA-Z0-9_-]`, numeric IP `Endpoint = <ip>:<port>`). You can import securely through **vpnd Manager → VPN Profiles** (validates via `vpn-admin` + `pkexec`, writes `0600 root:root`) or manually:
+2. **Add at least one WireGuard profile** (1–12 chars `[a-zA-Z0-9_-]`; hostname `Endpoint = host:port` entries are auto-resolved to numeric IPs on import while preserving `# vpnd-origin-host:` for **Re-resolve Endpoint**). Offline profile metadata is cached safely in `/var/lib/vpnd/profiles-meta.json` (`0644`, secret-free) while `.conf` files remain `0600 root:root`. You can import securely through **vpnd Manager → VPN Profiles** (`pkexec vpn-admin`) or manually:
    ```bash
    sudo install -Dm600 your-profile.conf /etc/vpnd/profiles/your-profile.conf
    ```
-3. **Activate default-deny firewall, tray service, NetworkManager connectivity override, `wheel`-user desktop wrappers, and `vpnd`**:
+3. **Activate default-deny firewall, tray service, NetworkManager connectivity override, `wheel`-user desktop wrappers, and `vpnd`** (`vpn-master on` and `vpnd` refuse cleanly until activated — zero pre-activation lockdown; or click **Activate System** in **vpnd Manager → Settings** via `pkexec vpn-setup`):
    ```bash
    sudo vpn-setup activate
    # Or via install.sh for /usr/local installs:
@@ -61,16 +61,28 @@ sudo bash install.sh --build-manager
 
 ## Desktop GUI, Route Picker, Quick Panel & System Tray
 - **`vpnd-manager`** (desktop app + `winit-skia`):
-  - **Overview:** Master ON/OFF, Global routing switcher, active WireGuard tunnel stats, running app units.
-  - **Applications:** Resync desktop/Flatpak/AppImage/terminal wrappers and assign per-app default routes.
-  - **Services:** Dynamically discovers systemd services attempting outbound connections (allowed or blocked via cgroup/eBPF), separates `System Critical · Uses network outside vpnd`, and sets per-service policies (`Block`, `Direct Internet`, `Follow Global`, or `<profile>`).
-  - **VPN Profiles:** Safe `.conf` preview & `pkexec` import (`PrivateKey` never exposed to GUI memory/logs) and profile removal.
-  - **External / Separated:** Read-only inspection of external host VPNs/mesh tools, host default routes/bridges, and Docker/Podman containers (`Separated · Not routed by vpnd`).
+  - **Overview:** Master ON/OFF, Global routing switcher, **Live IPs** (Host LAN, detected mesh interfaces, and active WireGuard IPv4/IPv6 + endpoint/`origin_host` with 1-click Copy), active WireGuard tunnel stats, running app units.
+  - **Applications:** Resync desktop/Flatpak/AppImage/terminal wrappers, **Open Direct Shell** (`$TERMINAL` or common Linux terminals), and assign per-app default routes.
+  - **Services:** Dynamically discovers systemd services attempting outbound connections (allowed or blocked via cgroup/eBPF) plus pre-discovered installed host network units via **Apply Detected Presets** (`docker`, `podman`, `netbird`, `tailscaled`, `zerotier-one`, `nebula`, `syncthing`, `sshd`); separates `System Critical · Uses network outside vpnd`, enforces Option A (`Direct` / `Block` only) on external mesh/container daemons, and sets per-service policies (`Block`, `Direct Internet`, `Follow Global`, or `<profile>`).
+  - **VPN Profiles:** Immediate offline visibility via `/var/lib/vpnd/profiles-meta.json`, safe `.conf` preview & `pkexec` import (`PrivateKey` never exposed to GUI memory/logs), `# vpnd-origin-host:` endpoint display with 1-click **Re-resolve Endpoint**, and profile removal.
+  - **External / Separated:** Read-only inspection of external host VPNs/mesh tools (`tailscale*`, `wt*`, `zt*`, `nebula*`, host `wireguard`/`tun`), host LAN IPs with 1-click Copy, default routes/bridges, and Docker/Podman containers queried dynamically via `/run/docker.sock` & `/run/podman/podman.sock` (`Separated · Not routed by vpnd`).
   - **Diagnostics & Logs:** Daemon/firewall/DNS health + live journald log viewer.
-  - **Settings & Appearance (`theme.toml` v2):** Direct DNS, single-instance policy, autostart policy, instant Light/Dark macOS palette toggle, selective Liquid Glass accents, density, corner radius, font size, window opacity, and Import/Export/Reset theme config (no raw text/JSON editor). Sample Light preset: `ui/themes/macos-light-sample.toml`.
-- **`vpnd-picker`** (`/usr/bin/vpnd-picker` or `/usr/local/bin/vpnd-picker` → `vpnd-manager --pick`): Fast route prompt shown for unconfigured desktop launchers or when "Always open Route Picker" is enabled.
+  - **Settings & Appearance (`theme.toml` v2):** 1-click **Activate / Deactivate System**, Direct DNS, single-instance policy, **Auto-Allow Published Container Ports on LAN** (opt-in, default `false`), live **Detected Listening Ports & Containers** (`ss -tulnpH` + container sockets) with 1-click **Allow on LAN / Block** toggles (expanding `kdeconnectd` to `1714-1764` TCP/UDP + Direct autostart), manual custom LAN ports, autostart policy, instant Light/Dark macOS palette toggle, selective Liquid Glass accents, density, corner radius, font size, window opacity, and Import/Export/Reset theme config (no raw text/JSON editor). Sample Light preset: `ui/themes/macos-light-sample.toml`.
+- **`vpnd-picker`** (`/usr/bin/vpnd-picker` or `/usr/local/bin/vpnd-picker` → `vpnd-manager --pick`): Fast route prompt shown for unconfigured desktop launchers or when "Always open Route Picker" is enabled (`Direct Internet`: `Host, LAN, Docker & Mesh Services`).
 - **`vpnd-manager --panel`**: Compact floating controller opened by left-clicking `vpnd-tray`.
 - **`vpnd-tray`**: Standalone Rust `ksni` `StatusNotifierItem` + `DBusMenu` tray service (`vpn-tray.service`).
+
+## Setup & Service Compatibility
+
+| Scenario / Workload | Master ON (Default-Deny Active) | Temporary Master OFF (`sudo vpn-master off`) |
+| --- | --- | --- |
+| Desktop apps, Flatpaks, AppImages & Terminals | Strictly isolated per launch (`Global`, `Direct`, `Offline`, or `<profile>`) via wrappers, Route Picker, or **Open Direct Shell** | New launches run on host networking; existing VPN/offline app units keep their netns until closed and reopened |
+| WireGuard profiles & hostname endpoints | Strict numeric runtime `@wg_endpoints_*` sets; hostnames auto-resolved on import (`# vpnd-origin-host:`) with 1-click **Re-resolve Endpoint** | Offline metadata remains readable in `/var/lib/vpnd/profiles-meta.json`; `.conf` secrets stay `0600 root:root` |
+| Docker & Podman (`docker.service`, `podman.service`) | **Separated (`Option A`):** allow image pulls/auth via **Services → Apply Detected Presets** (`Direct` / `Block` only); container bridges accepted in `chain input`/`forward` while host `chain output` stays default-deny | Host outbound/inbound unfiltered |
+| Container & Host Listening Ports (LAN access) | Blocked from LAN by default; toggle individual discovered sockets in **Settings → Detected Listening Ports** or opt into **Auto-Allow Published Container Ports on LAN** | Unfiltered host LAN inbound |
+| Mesh & External VPNs (`NetBird`, `Tailscale`, `ZeroTier`, `Nebula`, host `wg-quick@`) | **Separated (`Option A`):** set `Direct` in **Services**; `wt*`/`tailscale*`/`zt*`/`nebula*` permitted in `chain input`; non-fatal banner shown if external VPN owns default route | Runs standalone on host networking |
+| Syncthing, OpenSSH & KDE Connect | Set daemon `Direct` in **Services** (`syncthing`, `sshd`); open LAN ports on demand in **Settings → Detected Listening Ports** (`kdeconnectd` auto-expands `1714-1764` TCP/UDP + `org.kde.kdeconnect.daemon` Direct autostart) | Unfiltered host LAN & outbound |
+| System Critical units (`NetworkManager`, `systemd-resolved`, `dbus`, `vpnd`) | Read-only locked (`System Critical · Uses network outside vpnd`); NM connectivity probe suppression enabled unless `--keep-nm-connectivity` was passed | Managed normally by systemd |
 
 ## Configuration Notes
 - **Multi-user permissions:** Activation enforces `wheel` membership because `vpnd.sock` (`0660 root:wheel`) and `transition.lock` (`0640 root:wheel`) are restricted to `wheel`. Desktop sync only wraps launchers for `wheel` users.
@@ -82,7 +94,7 @@ sudo bash install.sh --build-manager
 - `vpn-ctl status` / `vpn-ctl details` / `vpn-ctl services` / `vpn-ctl reload` / `vpn-ctl panel`
 - `vpn-run --route direct -- <command>` (run a command outside VPN)
 - `sudo vpn-master off` / `sudo vpn-master on` (bypass toggle for new launches)
-- `sudo vpn-selftest` (run full 25-point live verification suite from `/usr/bin/vpn-selftest` or `/usr/local/bin/vpn-selftest`; requires `>= 2` working profiles for Test 3, running from the repo or setting `VPND_UNINSTALL_SH` for Tests 21–23, and cgroup v2/eBPF support for Tests 24–25)
+- `sudo vpn-selftest` (run full 26-point live verification suite from `/usr/bin/vpn-selftest` or `/usr/local/bin/vpn-selftest`; requires `>= 2` working profiles for Test 3, running from the repo or setting `VPND_UNINSTALL_SH` for Tests 21–23, and cgroup v2/eBPF + `unshare` support for Tests 24–26)
 - Unprivileged unit tests:
   ```bash
   python3 -m unittest discover -s tests -v

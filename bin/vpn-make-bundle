@@ -54,6 +54,7 @@ for f in \
   "$DESKTOP_FILE" \
   /etc/pacman.d/hooks/95-vpnd-desktop-sync.hook \
   "$POLKIT_DIR/50-vpnd-master.rules" \
+  "$POLKIT_DIR/50-vpnd-setup.rules" \
   "$POLKIT_DIR/50-vpnd-admin.rules" \
   /etc/systemd/user/vpn-tray.service \
   "$HOME/.config/systemd/user/vpn-tray.service"

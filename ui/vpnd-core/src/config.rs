@@ -13,6 +13,7 @@ pub const SKIP_SYSTEM_APP_IDS: &[&str] = &[
 
 pub const SYSTEM_CRITICAL_LABEL: &str = "System Critical · Uses network outside vpnd";
 pub const SEPARATED_SERVICE_LABEL: &str = "Separated · Not routed by vpnd";
+pub const SEPARATED_DIRECT_ONLY_LABEL: &str = "External · Direct / Blocked only (not VPN-routed)";
 
 const VPND_INTERNAL_UNIT_PREFIXES: &[&str] = &[
     "vpnd-direct-",
@@ -81,12 +82,14 @@ const EXTERNAL_SERVICE_EXACT: &[&str] = &[
     "waydroid-container.service",
     "tailscaled.service",
     "netbird.service",
+    "zerotier-one.service",
+    "nebula.service",
     "mullvad-daemon.service",
     "nordvpnd.service",
     "cloudflare-warp.service",
 ];
 
-const EXTERNAL_SERVICE_PREFIXES: &[&str] = &["wg-quick@", "openvpn", "protonvpn"];
+const EXTERNAL_SERVICE_PREFIXES: &[&str] = &["wg-quick@", "openvpn", "protonvpn", "nebula@"];
 
 pub const DEFAULT_MULTI_INSTANCE_APPS: &[&str] = &[
     "kitty",
@@ -138,6 +141,148 @@ impl EmergencyNicScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PortSpec {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortSpec {
+    pub fn single(port: u16) -> Result<Self, ConfigError> {
+        if port == 0 {
+            return Err(ConfigError("Port must be between 1 and 65535".to_owned()));
+        }
+        Ok(Self {
+            start: port,
+            end: port,
+        })
+    }
+
+    pub fn range(start: u16, end: u16) -> Result<Self, ConfigError> {
+        if start == 0 || end == 0 || start > end {
+            return Err(ConfigError(format!(
+                "Invalid port range '{start}-{end}' (must satisfy 1 <= start <= end <= 65535)"
+            )));
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, ConfigError> {
+        let s = raw.trim();
+        if let Some((a, b)) = s.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError(format!("Invalid port range '{s}'")))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError(format!("Invalid port range '{s}'")))?;
+            Self::range(start, end)
+        } else {
+            let p = validate_port_str(s)?;
+            Self::single(p)
+        }
+    }
+}
+
+impl std::fmt::Display for PortSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.start == self.end {
+            write!(f, "{}", self.start)
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+impl Serialize for PortSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.start == self.end {
+            serializer.serialize_u16(self.start)
+        } else {
+            serializer.serialize_str(&format!("{}-{}", self.start, self.end))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PortSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawPortSpec {
+            Int(u16),
+            Str(String),
+        }
+        match RawPortSpec::deserialize(deserializer)? {
+            RawPortSpec::Int(p) => PortSpec::single(p).map_err(serde::de::Error::custom),
+            RawPortSpec::Str(s) => PortSpec::parse_str(&s).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+pub fn parse_port_spec_list_text(raw: &str, field: &str) -> Result<Vec<PortSpec>, ConfigError> {
+    let mut out = Vec::new();
+    for tok in raw
+        .split([',', '\n', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        out.push(PortSpec::parse_str(tok)?);
+    }
+    normalize_port_specs(&out, field)
+}
+
+pub fn format_port_spec_list(specs: &[PortSpec]) -> String {
+    specs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn normalize_port_specs(raw: &[PortSpec], field: &str) -> Result<Vec<PortSpec>, ConfigError> {
+    if raw.len() > 256 {
+        return Err(ConfigError(format!(
+            "'{field}' exceeds maximum of 256 entries"
+        )));
+    }
+    let mut sorted = raw.to_vec();
+    for spec in &sorted {
+        if spec.start == 0 || spec.end == 0 || spec.start > spec.end {
+            return Err(ConfigError(format!("'{field}' invalid port entry: {spec}")));
+        }
+    }
+    sorted.sort();
+    let mut merged: Vec<PortSpec> = Vec::with_capacity(sorted.len());
+    for spec in sorted {
+        if let Some(last) = merged.last_mut()
+            && spec.start <= last.end.saturating_add(1)
+        {
+            if spec.end > last.end {
+                last.end = spec.end;
+            }
+            continue;
+        }
+        merged.push(spec);
+    }
+    Ok(merged)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceClass {
+    Controllable,
+    ExternalSeparated,
+    SystemCritical,
+    VpndInternal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VpndConfig {
@@ -146,6 +291,9 @@ pub struct VpndConfig {
     pub multi_instance_apps: Vec<String>,
     pub allowed_loopback_tcp_ports: Vec<u16>,
     pub allowed_loopback_udp_ports: Vec<u16>,
+    pub lan_inbound_tcp_ports: Vec<PortSpec>,
+    pub lan_inbound_udp_ports: Vec<PortSpec>,
+    pub auto_allow_container_lan_ports: bool,
     pub terminal: String,
     pub emergency_nic_scope: EmergencyNicScope,
 }
@@ -161,6 +309,9 @@ impl Default for VpndConfig {
                 .collect(),
             allowed_loopback_tcp_ports: Vec::new(),
             allowed_loopback_udp_ports: Vec::new(),
+            lan_inbound_tcp_ports: Vec::new(),
+            lan_inbound_udp_ports: Vec::new(),
+            auto_allow_container_lan_ports: false,
             terminal: String::new(),
             emergency_nic_scope: EmergencyNicScope::AllNonLoopback,
         }
@@ -221,6 +372,8 @@ impl VpndConfig {
             &self.allowed_loopback_udp_ports,
             "allowed_loopback_udp_ports",
         )?;
+        let lan_tcp = normalize_port_specs(&self.lan_inbound_tcp_ports, "lan_inbound_tcp_ports")?;
+        let lan_udp = normalize_port_specs(&self.lan_inbound_udp_ports, "lan_inbound_udp_ports")?;
         let term = validate_terminal_spec(&self.terminal)?;
 
         Ok(Self {
@@ -229,6 +382,9 @@ impl VpndConfig {
             multi_instance_apps: multi_out,
             allowed_loopback_tcp_ports: lo_tcp,
             allowed_loopback_udp_ports: lo_udp,
+            lan_inbound_tcp_ports: lan_tcp,
+            lan_inbound_udp_ports: lan_udp,
+            auto_allow_container_lan_ports: self.auto_allow_container_lan_ports,
             terminal: term,
             emergency_nic_scope: self.emergency_nic_scope,
         })
@@ -395,6 +551,31 @@ pub fn validate_autostart_map(
     Ok(out)
 }
 
+pub fn classify_service_unit(unit: &str) -> ServiceClass {
+    let lower = unit.trim().to_ascii_lowercase();
+    if VPND_INTERNAL_UNIT_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return ServiceClass::VpndInternal;
+    }
+    if EXTERNAL_SERVICE_EXACT.contains(&lower.as_str())
+        || EXTERNAL_SERVICE_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+    {
+        return ServiceClass::ExternalSeparated;
+    }
+    if PROTECTED_SERVICE_EXACT.contains(&lower.as_str())
+        || PROTECTED_SERVICE_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+    {
+        return ServiceClass::SystemCritical;
+    }
+    ServiceClass::Controllable
+}
+
 pub fn validate_service_unit_name(raw: &str) -> Result<String, ConfigError> {
     let mut unit = raw.trim().to_owned();
     if unit.is_empty() {
@@ -431,34 +612,34 @@ pub fn validate_service_unit_name(raw: &str) -> Result<String, ConfigError> {
         )));
     }
 
-    let lower = unit.to_ascii_lowercase();
-    if VPND_INTERNAL_UNIT_PREFIXES
-        .iter()
-        .any(|p| lower.starts_with(p))
-    {
-        return Err(ConfigError(format!(
+    match classify_service_unit(&unit) {
+        ServiceClass::VpndInternal => Err(ConfigError(format!(
             "Service '{unit}' is managed internally by vpnd"
-        )));
-    }
-    if EXTERNAL_SERVICE_EXACT.contains(&lower.as_str())
-        || EXTERNAL_SERVICE_PREFIXES
-            .iter()
-            .any(|p| lower.starts_with(p))
-    {
-        return Err(ConfigError(format!(
-            "Service '{unit}' is {SEPARATED_SERVICE_LABEL}; manage outside vpnd"
-        )));
-    }
-    if PROTECTED_SERVICE_EXACT.contains(&lower.as_str())
-        || PROTECTED_SERVICE_PREFIXES
-            .iter()
-            .any(|p| lower.starts_with(p))
-    {
-        return Err(ConfigError(format!(
+        ))),
+        ServiceClass::SystemCritical => Err(ConfigError(format!(
             "Service '{unit}' is {SYSTEM_CRITICAL_LABEL} and cannot be routed"
+        ))),
+        ServiceClass::Controllable | ServiceClass::ExternalSeparated => Ok(unit),
+    }
+}
+
+pub fn validate_service_policy(
+    raw_unit: &str,
+    raw_policy: &str,
+) -> Result<(String, String), ConfigError> {
+    let unit = validate_service_unit_name(raw_unit)?;
+    let pol = raw_policy.trim();
+    if pol.is_empty() {
+        return Err(ConfigError("Service policy cannot be empty".to_owned()));
+    }
+    if classify_service_unit(&unit) == ServiceClass::ExternalSeparated
+        && !matches!(pol, "block" | "direct")
+    {
+        return Err(ConfigError(format!(
+            "External service '{unit}' ({SEPARATED_SERVICE_LABEL}) only supports 'direct' or 'block'; VPN routing is not permitted"
         )));
     }
-    Ok(unit)
+    Ok((unit, pol.to_owned()))
 }
 
 #[cfg(test)]
@@ -499,6 +680,13 @@ mod tests {
             multi_instance_apps: vec!["kitty".into(), "kitty".into(), "alacritty".into()],
             allowed_loopback_tcp_ports: vec![8080, 1080, 8080],
             allowed_loopback_udp_ports: vec![5353],
+            lan_inbound_tcp_ports: vec![
+                PortSpec::single(8080).unwrap(),
+                PortSpec::single(22).unwrap(),
+                PortSpec::range(1714, 1764).unwrap(),
+            ],
+            lan_inbound_udp_ports: vec![PortSpec::range(1714, 1764).unwrap()],
+            auto_allow_container_lan_ports: true,
             terminal: "  wezterm start --  ".into(),
             emergency_nic_scope: EmergencyNicScope::PhysicalOnly,
         };
@@ -506,6 +694,9 @@ mod tests {
         assert_eq!(norm.direct_dns, vec!["1.1.1.1", "2606:4700:4700::1111"]);
         assert_eq!(norm.multi_instance_apps, vec!["kitty", "alacritty"]);
         assert_eq!(norm.allowed_loopback_tcp_ports, vec![1080, 8080]);
+        assert_eq!(norm.lan_inbound_tcp_ports.len(), 3);
+        assert!(norm.auto_allow_container_lan_ports);
+        assert!(!VpndConfig::default().auto_allow_container_lan_ports);
         assert_eq!(norm.terminal, "wezterm start --");
     }
 
@@ -528,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_service_unit_names_and_rejects_protected_or_external() {
+    fn validates_service_unit_names_and_rejects_protected_or_external_vpn() {
         assert_eq!(
             validate_service_unit_name("immich").unwrap(),
             "immich.service"
@@ -537,6 +728,13 @@ mod tests {
             validate_service_unit_name("syncthing@alice.service").unwrap(),
             "syncthing@alice.service"
         );
+        // Option A: external services accept direct/block only and reject global/profile VPN routes
+        assert_eq!(
+            validate_service_policy("docker.service", "direct").unwrap(),
+            ("docker.service".to_owned(), "direct".to_owned())
+        );
+        assert!(validate_service_policy("docker.service", "global").is_err());
+        assert!(validate_service_policy("tailscaled.service", "us_ca").is_err());
         for bad in [
             "",
             "bad/unit.service",
@@ -546,8 +744,6 @@ mod tests {
             "dbus.service",
             "dbus-broker.service",
             "vpnd.service",
-            "docker.service",
-            "tailscaled.service",
             "vpnd-direct-firefox.service",
         ] {
             assert!(
@@ -555,5 +751,21 @@ mod tests {
                 "expected err for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_normalizes_and_serializes_port_specs_and_intervals() {
+        let specs =
+            parse_port_spec_list_text("8888, 1714-1764, 8080, 1720-1750, 8080", "lan").unwrap();
+        assert_eq!(format_port_spec_list(&specs), "1714-1764, 8080, 8888");
+        let encoded = serde_json::to_value(&specs).unwrap();
+        assert_eq!(encoded, serde_json::json!(["1714-1764", 8080, 8888]));
+        let decoded: Vec<PortSpec> = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, specs);
+
+        assert!(PortSpec::parse_str("0").is_err());
+        assert!(PortSpec::parse_str("1764-1714").is_err());
+        assert!(PortSpec::parse_str("70000").is_err());
+        assert!(PortSpec::parse_str("abc-def").is_err());
     }
 }

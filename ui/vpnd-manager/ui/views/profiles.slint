@@ -33,6 +33,7 @@ export component ProfilesView inherits VerticalLayout {
     in property <string> preview-mtu: "-";
     in property <string> preview-listen-port: "-";
     in property <string> preview-endpoints: "-";
+    in property <string> preview-origin-host: "";
     in property <string> preview-peers-summary: "-";
     in property <string> preview-stripped: "None";
     in property <string> preview-warnings: "None";
@@ -44,6 +45,7 @@ export component ProfilesView inherits VerticalLayout {
     callback install-previewed-profile(string, bool);
     callback clear-preview();
     callback set-global-profile(string);
+    callback reresolve-profile(string);
     callback request-remove-profile(string);
     callback reload-profiles();
     callback import-name-edited(string);
@@ -230,8 +232,13 @@ export component ProfilesView inherits VerticalLayout {
                 monospace: true;
             }
             KeyValueRow {
-                label: "Numeric Endpoints";
+                label: "Resolved Endpoints";
                 value: root.preview-endpoints;
+                monospace: true;
+            }
+            if root.preview-origin-host != "" : KeyValueRow {
+                label: "Origin Hostname";
+                value: root.preview-origin-host;
                 monospace: true;
             }
             KeyValueRow {
@@ -286,7 +293,7 @@ export component ProfilesView inherits VerticalLayout {
             if root.profiles.length == 0 : Text {
                 text: root.daemon-online
                     ? "No WireGuard profiles installed in /etc/vpnd/profiles/."
-                    : "Daemon is offline; installed profile list unavailable over vpnd.sock.";
+                    : "No WireGuard profiles cached yet. Import a .conf profile above — it stays visible offline immediately.";
                 color: Theme.text-muted;
                 font-size: Theme.base-font-size - 0.5px;
                 wrap: word-wrap;
@@ -323,10 +330,16 @@ export component ProfilesView inherits VerticalLayout {
                             horizontal-stretch: 0;
                             spacing: 6px;
 
+                            if prof.origin-host != "" : MacButton {
+                                label: "Re-resolve Endpoint";
+                                compact: true;
+                                enabled: !root.admin-busy;
+                                clicked => { root.reresolve-profile(prof.name); }
+                            }
                             if !prof.is-global-route : MacButton {
                                 label: "Set Global";
                                 compact: true;
-                                enabled: root.daemon-online && !root.admin-busy;
+                                enabled: root.daemon-online && !prof.offline-only && !root.admin-busy;
                                 clicked => { root.set-global-profile(prof.name); }
                             }
                             MacButton {
@@ -345,6 +358,10 @@ export component ProfilesView inherits VerticalLayout {
                         alignment: start;
                         spacing: 6px;
 
+                        if prof.offline-only : StatusPill {
+                            text: "Offline — activate to connect";
+                            dot-color: Theme.status-warn;
+                        }
                         if prof.is-global-route : StatusPill {
                             text: "Global Route";
                             dot-color: Theme.accent;
@@ -372,6 +389,11 @@ export component ProfilesView inherits VerticalLayout {
                     KeyValueRow {
                         label: "Endpoints";
                         value: prof.endpoints;
+                        monospace: true;
+                    }
+                    if prof.origin-host != "" : KeyValueRow {
+                        label: "Origin Host";
+                        value: prof.origin-host;
                         monospace: true;
                     }
                     KeyValueRow {

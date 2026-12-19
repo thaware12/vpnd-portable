@@ -10,6 +10,7 @@ StateDirectory=vpnd
 StateDirectoryMode=0755
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=78
 WatchdogSec=30s
 TimeoutStopSec=10s
 Environment=PYTHONUNBUFFERED=1

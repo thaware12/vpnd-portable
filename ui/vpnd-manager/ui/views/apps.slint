@@ -17,6 +17,7 @@ export component AppsView inherits VerticalLayout {
     in property <bool> always-open-picker: false;
     in property <string> effective-global: "direct";
     in property <bool> resync-busy: false;
+    in property <bool> admin-busy: false;
     in property <string> apps-status-text: "";
     in property <bool> apps-status-ok: true;
 
@@ -33,6 +34,7 @@ export component AppsView inherits VerticalLayout {
     callback set-always-open-picker(bool);
     callback set-app-default(string, string); // (app_id, route_or_empty_for_clear)
     callback resync-wrappers();
+    callback open-direct-shell();
     callback search-changed(string);
     callback filter-changed(int);
 
@@ -64,14 +66,29 @@ export component AppsView inherits VerticalLayout {
                     vertical-alignment: center;
                 }
 
-                VerticalLayout {
+                HorizontalLayout {
                     horizontal-stretch: 0;
-                    alignment: center;
-                    MacButton {
-                        label: root.resync-busy ? "Resyncing…" : "Resync Wrappers";
-                        primary: true;
-                        enabled: !root.resync-busy;
-                        clicked => { root.resync-wrappers(); }
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: "Open Direct Shell";
+                            compact: true;
+                            enabled: !root.resync-busy;
+                            clicked => { root.open-direct-shell(); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: root.resync-busy ? "Resyncing…" : "Resync Wrappers";
+                            primary: true;
+                            enabled: !root.resync-busy;
+                            clicked => { root.resync-wrappers(); }
+                        }
                     }
                 }
             }

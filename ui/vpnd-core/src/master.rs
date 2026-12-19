@@ -10,6 +10,7 @@ pub const RUN_DIR_PATH: &str = "/run/vpnd";
 pub enum MasterStateKind {
     On,
     OffBypass,
+    NotActivated,
     Transitioning,
     Degraded,
     Untrusted,
@@ -20,6 +21,7 @@ impl MasterStateKind {
         match self {
             Self::On => "ON",
             Self::OffBypass => "OFF (Bypass)",
+            Self::NotActivated => "Not Activated",
             Self::Transitioning => "TRANSITIONING",
             Self::Degraded => "DEGRADED",
             Self::Untrusted => "UNTRUSTED",
@@ -85,10 +87,19 @@ fn read_trusted_regular(path: &Path, require_root_owner: bool) -> Result<Option<
 }
 
 pub fn read_master_snapshot() -> MasterSnapshot {
-    read_master_snapshot_at(Path::new(RUN_DIR_PATH), true)
+    let activated = crate::rpc::probe_system_activation_state().activated;
+    read_master_snapshot_with_activation(Path::new(RUN_DIR_PATH), true, activated)
 }
 
 pub fn read_master_snapshot_at(run_dir: &Path, require_root_owner: bool) -> MasterSnapshot {
+    read_master_snapshot_with_activation(run_dir, require_root_owner, true)
+}
+
+pub fn read_master_snapshot_with_activation(
+    run_dir: &Path,
+    require_root_owner: bool,
+    system_activated: bool,
+) -> MasterSnapshot {
     let master_path = run_dir.join("master-state");
     let bypass_path = run_dir.join("bypass");
     let nics_path = run_dir.join("disabled-nics.json");
@@ -119,6 +130,18 @@ pub fn read_master_snapshot_at(run_dir: &Path, require_root_owner: bool) -> Mast
                     raw_state: "degraded".to_owned(),
                     reason: "Bypass marker present without master-state".to_owned(),
                     bypass_exists,
+                    pending_disabled_nics,
+                    ts: None,
+                    pid: None,
+                }
+            } else if !system_activated {
+                MasterSnapshot {
+                    kind: MasterStateKind::NotActivated,
+                    raw_state: "inactive".to_owned(),
+                    reason:
+                        "Not activated yet — click Activate System or run sudo vpn-setup activate"
+                            .to_owned(),
+                    bypass_exists: false,
                     pending_disabled_nics,
                     ts: None,
                     pid: None,

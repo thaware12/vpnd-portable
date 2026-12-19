@@ -5,17 +5,19 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vpnd_core::{
-    AutostartDesktopEntry, ConfigSnapshot, DesktopAppEntry, DetailsBody, DiagnosticsSnapshot,
-    ExternalSnapshot, MasterSnapshot, MasterStateKind, ProfileMeta, ProfilesSnapshot,
+    AutostartDesktopEntry, ConfigSnapshot, DesktopAppEntry, DetailsBody, DetectedPortInfo,
+    DiagnosticsSnapshot, ExternalSnapshot, LocalNetworkIpsSnapshot, MasterSnapshot,
+    MasterStateKind, PortSpec, ProfileMeta, ProfilesSnapshot, SEPARATED_DIRECT_ONLY_LABEL,
     SYSTEM_CRITICAL_LABEL, ServicePolicyInfo, ServicesSnapshot, StatusResponse,
     SystemCriticalServiceInfo, VpndClient, VpndConfig, discover_autostart_apps,
-    discover_desktop_apps, read_master_snapshot,
+    discover_desktop_apps, probe_local_network_ips, probe_system_activation_state,
+    read_master_snapshot, read_offline_config_files, read_offline_profiles_cache,
 };
 
 use crate::{
-    ActiveAppItem, AppWindow, AutostartItem, ContainerItem, DesktopAppItem,
-    DiscoveredAutostartItem, ExternalVpnItem, LogLineItem, ProfileItem, RouteOptionItem,
-    RuntimeStatusItem, ServiceEntryItem, SystemCriticalServiceItem, TunnelItem,
+    ActiveAppItem, AppWindow, AutostartItem, ContainerItem, DesktopAppItem, DetectedPortItem,
+    DiscoveredAutostartItem, ExternalVpnItem, LiveIpItem, LogLineItem, ProfileItem,
+    RouteOptionItem, RuntimeStatusItem, ServiceEntryItem, SystemCriticalServiceItem, TunnelItem,
 };
 
 pub(crate) fn update_model_in_place<T: Clone + PartialEq + 'static>(
@@ -48,11 +50,14 @@ pub(crate) fn route_opt_eq(a: &RouteOptionItem, b: &RouteOptionItem) -> bool {
 #[derive(Debug, Default)]
 pub struct ControllerState {
     pub master: MasterSnapshot,
+    pub system_activated: bool,
     pub daemon_online: bool,
     pub daemon_error: Option<String>,
     pub status: Option<StatusResponse>,
     pub details: Option<DetailsBody>,
     pub profiles: Option<ProfilesSnapshot>,
+    pub offline_profiles_loaded: bool,
+    pub local_ips: LocalNetworkIpsSnapshot,
     pub config_snap: Option<ConfigSnapshot>,
     pub diagnostics: Option<DiagnosticsSnapshot>,
     pub external: Option<ExternalSnapshot>,
@@ -79,12 +84,22 @@ pub struct ControllerState {
     pub diag_log_filter: String,
 }
 
+pub type OfflineConfigTuple = (
+    VpndConfig,
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+);
+
 #[derive(Debug)]
 pub struct FetchedBundle {
     pub master: MasterSnapshot,
+    pub system_activated: bool,
     pub status: Result<StatusResponse, String>,
     pub details: Option<DetailsBody>,
     pub profiles: Option<ProfilesSnapshot>,
+    pub offline_profiles_loaded: bool,
+    pub offline_config: Option<OfflineConfigTuple>,
+    pub local_ips: LocalNetworkIpsSnapshot,
     pub config_snap: Option<ConfigSnapshot>,
     pub diagnostics: Option<DiagnosticsSnapshot>,
     pub external: Option<ExternalSnapshot>,
@@ -94,17 +109,34 @@ pub struct FetchedBundle {
 }
 
 pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool) -> FetchedBundle {
+    let system_activated = probe_system_activation_state().activated;
     let master = read_master_snapshot();
     let discovered_apps = discover_desktop_apps();
     let discovered_autostart = discover_autostart_apps();
+    let local_ips = probe_local_network_ips();
 
     let status_res = client.status().map_err(|e| e.to_string());
     if status_res.is_err() {
+        let offline_profiles = read_offline_profiles_cache().map(|cache| ProfilesSnapshot {
+            ok: true,
+            profiles: cache.profiles,
+            profile_errors: cache.profile_errors,
+            pending_reload: false,
+            global_route: None,
+            effective_global: "offline".to_owned(),
+            error: None,
+        });
+        let (cfg_opt, auto_map, svc_map) = read_offline_config_files();
+        let offline_config = cfg_opt.map(|c| (c, auto_map, svc_map));
         return FetchedBundle {
             master,
+            system_activated,
             status: status_res,
             details: None,
-            profiles: None,
+            offline_profiles_loaded: offline_profiles.is_some(),
+            profiles: offline_profiles,
+            offline_config,
+            local_ips,
             config_snap: None,
             diagnostics: None,
             external: None,
@@ -129,9 +161,13 @@ pub fn fetch_all_bundle(client: &VpndClient, log_lines: u16, include_heavy: bool
 
     FetchedBundle {
         master,
+        system_activated,
         status: status_res,
         details,
         profiles,
+        offline_profiles_loaded: false,
+        offline_config: None,
+        local_ips,
         config_snap,
         diagnostics,
         external,
@@ -182,6 +218,8 @@ pub fn fmt_uptime(secs: u64) -> String {
 
 pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
     st.master = bundle.master;
+    st.system_activated = bundle.system_activated;
+    st.local_ips = bundle.local_ips;
     st.discovered_apps = bundle.discovered_apps;
     st.discovered_autostart = bundle.discovered_autostart;
 
@@ -206,8 +244,10 @@ pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
     if let Some(p) = bundle.profiles {
         st.existing_profile_names = p.profiles.iter().filter_map(|m| m.name.clone()).collect();
         st.profiles = Some(p);
+        st.offline_profiles_loaded = bundle.offline_profiles_loaded;
     } else if !st.daemon_online {
         st.profiles = None;
+        st.offline_profiles_loaded = false;
     }
     if let Some(c) = bundle.config_snap {
         st.saved_config = c.config.clone();
@@ -219,6 +259,16 @@ pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
             st.draft_autostart = c.autostart.clone();
         }
         st.config_snap = Some(c);
+    } else if let Some((cfg, auto_map, _svc_map)) = bundle.offline_config {
+        st.saved_config = cfg.clone();
+        if !st.config_dirty {
+            st.draft_config = cfg;
+        }
+        st.saved_autostart = auto_map.clone();
+        if !st.autostart_dirty {
+            st.draft_autostart = auto_map;
+        }
+        st.config_snap = None;
     }
     if bundle.diagnostics.is_some() {
         st.diagnostics = bundle.diagnostics;
@@ -238,6 +288,7 @@ pub fn merge_bundle(st: &mut ControllerState, bundle: FetchedBundle) {
 }
 
 pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
+    ui.set_system_activated(st.system_activated);
     ui.set_master_state_raw(SharedString::from(st.master.raw_state.as_str()));
     ui.set_master_state_label(SharedString::from(st.master.kind.label()));
     ui.set_master_reason(SharedString::from(st.master.reason.as_str()));
@@ -353,6 +404,23 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             |m| ui.set_service_route_options(m),
         );
 
+        let direct_svc_opts = vec![
+            RouteOptionItem {
+                key: SharedString::from("block"),
+                label: SharedString::from("Block"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            },
+        ];
+        update_model_in_place(
+            ui.get_service_direct_route_options(),
+            direct_svc_opts,
+            route_opt_eq,
+            |m| ui.set_service_direct_route_options(m),
+        );
+
         let active_items: Vec<ActiveAppItem> = status
             .active_units
             .iter()
@@ -368,6 +436,10 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
         let offline_msg = match st.master.kind {
             MasterStateKind::OffBypass => {
                 "Master OFF — vpnd.service stopped (bypass active for new launches)".to_owned()
+            }
+            MasterStateKind::NotActivated => {
+                "System not activated yet — click Activate System to install nftables rules and start vpnd."
+                    .to_owned()
             }
             MasterStateKind::Degraded
             | MasterStateKind::Transitioning
@@ -456,6 +528,22 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             route_opt_eq,
             |m| ui.set_service_route_options(m),
         );
+        let fallback_direct_svc_opts = vec![
+            RouteOptionItem {
+                key: SharedString::from("block"),
+                label: SharedString::from("Block"),
+            },
+            RouteOptionItem {
+                key: SharedString::from("direct"),
+                label: SharedString::from("Direct Internet"),
+            },
+        ];
+        update_model_in_place(
+            ui.get_service_direct_route_options(),
+            fallback_direct_svc_opts,
+            route_opt_eq,
+            |m| ui.set_service_direct_route_options(m),
+        );
     }
 
     // Tunnels
@@ -491,7 +579,7 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
         .unwrap_or_default();
     ui.set_tunnels(ModelRc::from(Rc::new(VecModel::from(tunnel_items))));
 
-    // Profiles
+    // Profiles (supports both online RPC and sanitized offline metadata cache)
     if let Some(ref prof_snap) = st.profiles {
         ui.set_pending_reload(prof_snap.pending_reload);
         let errs: Vec<SharedString> = prof_snap
@@ -500,10 +588,11 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             .map(|e| SharedString::from(e.as_str()))
             .collect();
         ui.set_profile_errors(ModelRc::from(Rc::new(VecModel::from(errs))));
+        let offline_flag = !st.daemon_online;
         let p_items: Vec<ProfileItem> = prof_snap
             .profiles
             .iter()
-            .map(profile_meta_to_item)
+            .map(|m| profile_meta_to_item(m, offline_flag))
             .collect();
         ui.set_profiles(ModelRc::from(Rc::new(VecModel::from(p_items))));
     } else {
@@ -516,11 +605,30 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
     sync_config_draft_to_ui(ui, st);
     sync_autostart_draft_to_ui(ui, st);
     sync_external_to_ui(ui, st);
+    sync_live_ips_to_ui(ui, st);
     sync_diagnostics_to_ui(ui, st);
     sync_services_to_ui(ui, st);
 }
 
-fn profile_meta_to_item(m: &ProfileMeta) -> ProfileItem {
+fn format_profile_endpoints(m: &ProfileMeta) -> String {
+    let mut eps: Vec<String> = m
+        .endpoints_v4
+        .iter()
+        .map(|e| format!("{}:{}", e.ip, e.port))
+        .collect();
+    eps.extend(
+        m.endpoints_v6
+            .iter()
+            .map(|e| format!("[{}]:{}", e.ip, e.port)),
+    );
+    if eps.is_empty() {
+        "-".to_owned()
+    } else {
+        eps.join(", ")
+    }
+}
+
+fn profile_meta_to_item(m: &ProfileMeta, offline_only: bool) -> ProfileItem {
     let mut eps: Vec<String> = m
         .endpoints_v4
         .iter()
@@ -590,15 +698,13 @@ fn profile_meta_to_item(m: &ProfileMeta) -> ProfileItem {
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "Auto".to_owned()),
         ),
-        endpoints: SharedString::from(if eps.is_empty() {
-            "-".to_owned()
-        } else {
-            eps.join(", ")
-        }),
+        endpoints: SharedString::from(format_profile_endpoints(m)),
+        origin_host: SharedString::from(m.origin_host.as_str()),
         peers_summary: SharedString::from(peers_summary),
         has_private_key: m.has_private_key,
         has_psk: m.has_preshared_key,
         is_global_route: m.is_global_route,
+        offline_only,
         active_namespace: SharedString::from(m.active_namespace.as_deref().unwrap_or("")),
         tunnel_summary: SharedString::from(tun_summary),
         file_status: SharedString::from(file_status),
@@ -765,6 +871,106 @@ pub fn sync_config_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
         .map(|p| SharedString::from(p.to_string()))
         .collect();
     ui.set_lo_udp_ports(ModelRc::from(Rc::new(VecModel::from(udp))));
+    let lan_tcp: Vec<SharedString> = st
+        .draft_config
+        .lan_inbound_tcp_ports
+        .iter()
+        .map(|p| SharedString::from(p.to_string()))
+        .collect();
+    ui.set_lan_tcp_ports(ModelRc::from(Rc::new(VecModel::from(lan_tcp))));
+    let lan_udp: Vec<SharedString> = st
+        .draft_config
+        .lan_inbound_udp_ports
+        .iter()
+        .map(|p| SharedString::from(p.to_string()))
+        .collect();
+    ui.set_lan_udp_ports(ModelRc::from(Rc::new(VecModel::from(lan_udp))));
+    ui.set_auto_allow_container_lan_ports(st.draft_config.auto_allow_container_lan_ports);
+}
+
+fn remove_port_range(specs: &mut Vec<PortSpec>, target_lo: u16, target_hi: u16) {
+    let mut next = Vec::with_capacity(specs.len());
+    for sp in specs.drain(..) {
+        let (lo, hi) = (sp.start, sp.end);
+        if hi < target_lo || lo > target_hi {
+            next.push(sp);
+            continue;
+        }
+        if lo < target_lo {
+            next.push(PortSpec {
+                start: lo,
+                end: target_lo - 1,
+            });
+        }
+        if hi > target_hi {
+            next.push(PortSpec {
+                start: target_hi + 1,
+                end: hi,
+            });
+        }
+    }
+    *specs = next;
+}
+
+#[derive(Debug, Clone)]
+pub struct LanPortTogglePlan {
+    pub config: VpndConfig,
+    pub autostart: Option<BTreeMap<String, String>>,
+    pub app_defaults: Vec<(&'static str, &'static str)>,
+}
+
+/// Compute updated config, optional autostart policy, and Direct app defaults for a detected LAN port toggle.
+pub fn compute_toggled_lan_port_update(
+    base_cfg: &VpndConfig,
+    base_autostart: &BTreeMap<String, String>,
+    proto: &str,
+    port: u16,
+    is_kdeconnect: bool,
+    currently_allowed: bool,
+) -> Result<LanPortTogglePlan, String> {
+    let mut next_cfg = base_cfg.clone();
+    let mut next_auto: Option<BTreeMap<String, String>> = None;
+    let mut app_defaults: Vec<(&'static str, &'static str)> = Vec::new();
+
+    if is_kdeconnect {
+        let range_spec = PortSpec::range(1714, 1764).map_err(|e| e.to_string())?;
+        if currently_allowed {
+            remove_port_range(&mut next_cfg.lan_inbound_tcp_ports, 1714, 1764);
+            remove_port_range(&mut next_cfg.lan_inbound_udp_ports, 1714, 1764);
+        } else {
+            next_cfg.lan_inbound_tcp_ports.push(range_spec);
+            next_cfg.lan_inbound_udp_ports.push(range_spec);
+            let mut auto = base_autostart.clone();
+            if auto.get("org.kde.kdeconnect.daemon").map(String::as_str) != Some("direct") {
+                auto.insert("org.kde.kdeconnect.daemon".to_owned(), "direct".to_owned());
+                next_auto = Some(auto);
+            }
+            app_defaults.push(("org.kde.kdeconnect.daemon", "direct"));
+            app_defaults.push(("org.kde.kdeconnect.app", "direct"));
+            app_defaults.push(("kdeconnectd", "direct"));
+        }
+    } else {
+        let single_spec = PortSpec::single(port).map_err(|e| e.to_string())?;
+        let target_list = if proto.eq_ignore_ascii_case("udp") {
+            &mut next_cfg.lan_inbound_udp_ports
+        } else {
+            &mut next_cfg.lan_inbound_tcp_ports
+        };
+        if currently_allowed {
+            remove_port_range(target_list, port, port);
+        } else {
+            target_list.push(single_spec);
+        }
+    }
+
+    let norm = next_cfg
+        .validate_and_normalize()
+        .map_err(|e| e.to_string())?;
+    Ok(LanPortTogglePlan {
+        config: norm,
+        autostart: next_auto,
+        app_defaults,
+    })
 }
 
 pub fn sync_autostart_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
@@ -796,7 +1002,158 @@ pub fn sync_autostart_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
     ui.set_discovered_autostart(ModelRc::from(Rc::new(VecModel::from(disc))));
 }
 
+fn link_to_live_ip_item(label: &str, l: &vpnd_core::HostLinkInfo, kind: &str) -> LiveIpItem {
+    LiveIpItem {
+        label: SharedString::from(label),
+        iface: SharedString::from(l.ifname.as_str()),
+        ipv4: SharedString::from(l.ipv4.join(", ")),
+        ipv6: SharedString::from(l.ipv6.join(", ")),
+        extra: SharedString::from(format!("{} · {}", l.kind, l.operstate)),
+        kind: SharedString::from(kind),
+    }
+}
+
+pub(crate) fn split_wg_addresses(addresses: &[String]) -> (String, String) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addresses {
+        if addr.contains(':') {
+            v6.push(addr.as_str());
+        } else {
+            v4.push(addr.as_str());
+        }
+    }
+    (v4.join(", "), v6.join(", "))
+}
+
+pub(crate) fn build_live_ip_rows(st: &ControllerState) -> Vec<LiveIpItem> {
+    let mut rows: Vec<LiveIpItem> = Vec::new();
+
+    let lan_links = st
+        .external
+        .as_ref()
+        .map(|e| e.host_lan_ips.as_slice())
+        .filter(|slice| !slice.is_empty())
+        .unwrap_or(&st.local_ips.host_lan_ips);
+
+    for l in lan_links {
+        rows.push(link_to_live_ip_item("Host LAN", l, "lan"));
+    }
+
+    if let Some(ref ext) = st.external {
+        for v in &ext.external_vpns {
+            if !v.ipv4.is_empty() || !v.ipv6.is_empty() || !v.interfaces.is_empty() {
+                rows.push(LiveIpItem {
+                    label: SharedString::from(v.name.as_str()),
+                    iface: SharedString::from(v.interfaces.join(", ")),
+                    ipv4: SharedString::from(v.ipv4.join(", ")),
+                    ipv6: SharedString::from(v.ipv6.join(", ")),
+                    extra: SharedString::from(if v.active {
+                        "active mesh/vpn"
+                    } else {
+                        "inactive"
+                    }),
+                    kind: SharedString::from("mesh"),
+                });
+            }
+        }
+    } else {
+        for v in &st.local_ips.host_vpn_interfaces {
+            rows.push(link_to_live_ip_item("Mesh / External", v, "mesh"));
+        }
+    }
+
+    if let Some(ref prof_snap) = st.profiles {
+        for p in &prof_snap.profiles {
+            if p.active_namespace.is_none() && !p.is_global_route && prof_snap.profiles.len() > 1 {
+                continue;
+            }
+            let eps = format_profile_endpoints(p);
+            let origin_suffix = if p.origin_host.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", p.origin_host)
+            };
+            let (wg_v4, wg_v6) = split_wg_addresses(&p.addresses);
+            rows.push(LiveIpItem {
+                label: SharedString::from(format!(
+                    "WireGuard {}",
+                    p.name.as_deref().unwrap_or("-")
+                )),
+                iface: SharedString::from(p.active_namespace.as_deref().unwrap_or("offline")),
+                ipv4: SharedString::from(wg_v4),
+                ipv6: SharedString::from(wg_v6),
+                extra: SharedString::from(format!("{eps}{origin_suffix}")),
+                kind: SharedString::from("wireguard"),
+            });
+        }
+    }
+
+    rows
+}
+
+pub fn sync_live_ips_to_ui(ui: &AppWindow, st: &ControllerState) {
+    let rows = build_live_ip_rows(st);
+    ui.set_live_ips(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+pub(crate) fn detected_port_to_item(dp: &DetectedPortInfo) -> DetectedPortItem {
+    let proto_upper = dp.proto.to_ascii_uppercase();
+    let owner = if !dp.container_name.is_empty() {
+        if dp.container_runtime.is_empty() {
+            dp.container_name.clone()
+        } else {
+            format!("{} ({})", dp.container_name, dp.container_runtime)
+        }
+    } else if !dp.process.is_empty() {
+        dp.process.clone()
+    } else if !dp.systemd_unit.is_empty() {
+        dp.systemd_unit.clone()
+    } else {
+        "listener".to_owned()
+    };
+    let title = format!("{proto_upper} {} · {owner}", dp.port);
+    let mut parts = Vec::new();
+    if !dp.bind_addr.is_empty() {
+        parts.push(format!("bind {}", dp.bind_addr));
+    }
+    if !dp.systemd_unit.is_empty() {
+        parts.push(dp.systemd_unit.clone());
+    } else if !dp.process.is_empty() && !dp.container_name.is_empty() {
+        parts.push(format!("via {}", dp.process));
+    }
+    if dp.is_kdeconnect {
+        parts.push("KDE Connect · expands 1714-1764 TCP/UDP + Direct autostart".to_owned());
+    }
+    DetectedPortItem {
+        proto: SharedString::from(dp.proto.as_str()),
+        port: dp.port as i32,
+        bind_addr: SharedString::from(dp.bind_addr.as_str()),
+        process: SharedString::from(dp.process.as_str()),
+        systemd_unit: SharedString::from(dp.systemd_unit.as_str()),
+        container_name: SharedString::from(dp.container_name.as_str()),
+        container_runtime: SharedString::from(dp.container_runtime.as_str()),
+        source: SharedString::from(dp.source.as_str()),
+        is_kdeconnect: dp.is_kdeconnect,
+        allowed_on_lan: dp.allowed_on_lan,
+        title: SharedString::from(title),
+        detail: SharedString::from(parts.join(" · ")),
+    }
+}
+
 fn sync_external_to_ui(ui: &AppWindow, st: &ControllerState) {
+    let lan_links = st
+        .external
+        .as_ref()
+        .map(|e| e.host_lan_ips.as_slice())
+        .filter(|slice| !slice.is_empty())
+        .unwrap_or(&st.local_ips.host_lan_ips);
+    let lan_items: Vec<LiveIpItem> = lan_links
+        .iter()
+        .map(|l| link_to_live_ip_item("Host LAN", l, "lan"))
+        .collect();
+    ui.set_host_lan_ips(ModelRc::from(Rc::new(VecModel::from(lan_items))));
+
     if let Some(ref ext) = st.external {
         ui.set_separated_label(SharedString::from(if ext.label.is_empty() {
             "Separated · Not routed by vpnd"
@@ -835,6 +1192,8 @@ fn sync_external_to_ui(ui: &AppWindow, st: &ControllerState) {
                     state: SharedString::from(if v.active { "active" } else { "inactive" }),
                     detail: SharedString::from(details.join(" · ")),
                     interfaces: SharedString::from(v.interfaces.join(", ")),
+                    ipv4: SharedString::from(v.ipv4.join(", ")),
+                    ipv6: SharedString::from(v.ipv6.join(", ")),
                     label: SharedString::from(if v.label.is_empty() {
                         "Separated · Not routed by vpnd"
                     } else {
@@ -902,13 +1261,35 @@ fn sync_external_to_ui(ui: &AppWindow, st: &ControllerState) {
             .collect();
         ui.set_default_routes(ModelRc::from(Rc::new(VecModel::from(routes))));
         ui.set_veth_count(ext.veth_count as i32);
+        let port_items: Vec<DetectedPortItem> = ext
+            .detected_ports
+            .iter()
+            .map(detected_port_to_item)
+            .collect();
+        ui.set_detected_ports(ModelRc::from(Rc::new(VecModel::from(port_items))));
     } else {
+        let offline_vpns: Vec<ExternalVpnItem> = st
+            .local_ips
+            .host_vpn_interfaces
+            .iter()
+            .map(|v| ExternalVpnItem {
+                name: SharedString::from(v.ifname.as_str()),
+                tool: SharedString::from(v.kind.as_str()),
+                state: SharedString::from(if v.up { "active" } else { "inactive" }),
+                detail: SharedString::from(v.operstate.as_str()),
+                interfaces: SharedString::from(v.ifname.as_str()),
+                ipv4: SharedString::from(v.ipv4.join(", ")),
+                ipv6: SharedString::from(v.ipv6.join(", ")),
+                label: SharedString::from(v.label.as_str()),
+            })
+            .collect();
         ui.set_external_warning_active(false);
-        ui.set_external_vpns(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_external_vpns(ModelRc::from(Rc::new(VecModel::from(offline_vpns))));
         ui.set_container_runtimes(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
         ui.set_containers(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
         ui.set_bridges(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
         ui.set_default_routes(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
+        ui.set_detected_ports(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
         ui.set_veth_count(0);
     }
 }
@@ -1139,6 +1520,17 @@ fn service_info_to_item(s: &ServicePolicyInfo, now_epoch: u64) -> ServiceEntryIt
         unit: SharedString::from(s.unit.as_str()),
         policy: SharedString::from(s.policy.as_str()),
         effective_target: SharedString::from(s.effective_target.as_str()),
+        category: SharedString::from(if s.category.is_empty() {
+            "controllable"
+        } else {
+            s.category.as_str()
+        }),
+        external_direct_only: s.external_direct_only,
+        installed: s.installed,
+        preset_id: SharedString::from(s.preset_id.as_str()),
+        preset_label: SharedString::from(s.preset_label.as_str()),
+        preset_summary: SharedString::from(s.preset_summary.as_str()),
+        recommended_policy: SharedString::from(s.recommended_policy.as_str()),
         active_state: SharedString::from(if s.active_state.is_empty() {
             "unknown"
         } else {
@@ -1254,10 +1646,34 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
                 snap.system_critical_label.as_str()
             },
         ));
+        ui.set_external_direct_only_label(SharedString::from(
+            if snap.external_direct_only_label.is_empty() {
+                SEPARATED_DIRECT_ONLY_LABEL
+            } else {
+                snap.external_direct_only_label.as_str()
+            },
+        ));
         ui.set_external_observed_count(clamp_i32(snap.external_observed_count));
         ui.set_services_error(SharedString::from(
             snap.services_error.as_deref().unwrap_or(""),
         ));
+
+        let mut pending_names: Vec<String> = Vec::new();
+        for s in &snap.services {
+            if !s.recommended_policy.is_empty()
+                && s.policy != s.recommended_policy
+                && !pending_names.contains(&s.unit)
+            {
+                pending_names.push(s.unit.clone());
+            }
+        }
+        ui.set_has_unapplied_detected_presets(!pending_names.is_empty());
+        ui.set_detected_presets_summary(SharedString::from(if pending_names.is_empty() {
+            String::new()
+        } else {
+            format!("Detected: {}", pending_names.join(", "))
+        }));
+
         let (svc_items, crit_items, total, needs_restart_count) =
             build_service_items(st, now_epoch);
         ui.set_services_filter_mode(st.services_filter);
@@ -1275,8 +1691,11 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
         ui.set_ebpf_active(false);
         ui.set_ebpf_error(SharedString::from(""));
         ui.set_system_critical_label(SharedString::from(SYSTEM_CRITICAL_LABEL));
+        ui.set_external_direct_only_label(SharedString::from(SEPARATED_DIRECT_ONLY_LABEL));
         ui.set_external_observed_count(0);
         ui.set_services_error(SharedString::from(""));
+        ui.set_has_unapplied_detected_presets(false);
+        ui.set_detected_presets_summary(SharedString::from(""));
         ui.set_total_services_count(0);
         ui.set_services_needs_restart_count(0);
         ui.set_service_entries(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
@@ -1395,5 +1814,112 @@ mod tests {
         assert_eq!(total_kept, 3);
         assert_eq!(srch.len(), 1);
         assert_eq!(srch[0].unit.as_str(), "unknown-agent.service");
+    }
+
+    #[test]
+    fn toggled_lan_port_handles_generic_and_kdeconnect_expansion() {
+        let base_cfg = VpndConfig::default();
+        let base_auto = BTreeMap::new();
+
+        // Generic TCP port toggle on & off
+        let p1 = compute_toggled_lan_port_update(&base_cfg, &base_auto, "tcp", 8096, false, false)
+            .expect("allow tcp 8096");
+        let cfg1 = p1.config;
+        assert_eq!(
+            cfg1.lan_inbound_tcp_ports,
+            vec![PortSpec::single(8096).unwrap()]
+        );
+        assert!(cfg1.lan_inbound_udp_ports.is_empty());
+        assert!(p1.autostart.is_none());
+        assert!(p1.app_defaults.is_empty());
+
+        let cfg1_off = compute_toggled_lan_port_update(&cfg1, &base_auto, "tcp", 8096, false, true)
+            .expect("block tcp 8096")
+            .config;
+        assert!(cfg1_off.lan_inbound_tcp_ports.is_empty());
+
+        // KDE Connect expands 1714-1764 TCP/UDP + Direct autostart
+        let p2 = compute_toggled_lan_port_update(&cfg1, &base_auto, "udp", 1716, true, false)
+            .expect("allow kdeconnect");
+        let cfg2 = p2.config;
+        assert_eq!(
+            cfg2.lan_inbound_tcp_ports,
+            vec![
+                PortSpec::range(1714, 1764).unwrap(),
+                PortSpec::single(8096).unwrap()
+            ]
+        );
+        assert_eq!(
+            cfg2.lan_inbound_udp_ports,
+            vec![PortSpec::range(1714, 1764).unwrap()]
+        );
+        let auto2_map = p2.autostart.expect("kdeconnect autostart added");
+        assert_eq!(
+            auto2_map
+                .get("org.kde.kdeconnect.daemon")
+                .map(String::as_str),
+            Some("direct")
+        );
+        assert!(!p2.app_defaults.is_empty());
+
+        // Blocking KDE Connect cleanly removes 1714-1764 while keeping unrelated 8096
+        let cfg2_off = compute_toggled_lan_port_update(&cfg2, &auto2_map, "udp", 1716, true, true)
+            .expect("block kdeconnect")
+            .config;
+        assert_eq!(
+            cfg2_off.lan_inbound_tcp_ports,
+            vec![PortSpec::single(8096).unwrap()]
+        );
+        assert!(cfg2_off.lan_inbound_udp_ports.is_empty());
+    }
+
+    #[test]
+    fn live_ips_split_wireguard_families_and_detected_port_items() {
+        let profiles_snap = ProfilesSnapshot {
+            ok: true,
+            profiles: vec![ProfileMeta {
+                name: Some("wg0".to_owned()),
+                addresses: vec!["10.64.0.2/32".to_owned(), "fc00::2/128".to_owned()],
+                endpoints_v4: vec![vpnd_core::EndpointAddr {
+                    ip: "203.0.113.10".to_owned(),
+                    port: 51820,
+                }],
+                origin_host: "vpn.example.com".to_owned(),
+                active_namespace: Some("ns-wg0-g1".to_owned()),
+                is_global_route: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let st = ControllerState {
+            profiles: Some(profiles_snap),
+            ..Default::default()
+        };
+        let rows = build_live_ip_rows(&st);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ipv4.as_str(), "10.64.0.2/32");
+        assert_eq!(rows[0].ipv6.as_str(), "fc00::2/128");
+        assert_eq!(
+            rows[0].extra.as_str(),
+            "203.0.113.10:51820 (vpn.example.com)"
+        );
+
+        let dp = DetectedPortInfo {
+            proto: "udp".to_owned(),
+            port: 1716,
+            bind_addr: "0.0.0.0".to_owned(),
+            pid: Some(4242),
+            process: "kdeconnectd".to_owned(),
+            cgroup: "user.slice/kdeconnectd.service".to_owned(),
+            systemd_unit: "app-org.kde.kdeconnect.daemon.service".to_owned(),
+            container_name: String::new(),
+            container_runtime: String::new(),
+            source: "host".to_owned(),
+            is_kdeconnect: true,
+            allowed_on_lan: false,
+        };
+        let item = detected_port_to_item(&dp);
+        assert!(item.title.as_str().contains("UDP 1716 · kdeconnectd"));
+        assert!(item.detail.as_str().contains("1714-1764 TCP/UDP"));
     }
 }

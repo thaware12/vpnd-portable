@@ -109,7 +109,7 @@ if [ -z "$SD_VER" ] || [ "$SD_VER" -lt 255 ]; then
   exit 1
 fi
 
-for conflict in /usr/bin/vpn-admin /usr/bin/vpn-master /usr/lib/vpnd/vpnd.py /usr/share/polkit-1/rules.d/50-vpnd-admin.rules; do
+for conflict in /usr/bin/vpn-admin /usr/bin/vpn-master /usr/lib/vpnd/vpnd.py /usr/share/polkit-1/rules.d/50-vpnd-admin.rules /usr/share/polkit-1/rules.d/50-vpnd-setup.rules; do
   if [ -e "$conflict" ] || [ -L "$conflict" ]; then
     echo "Error: Conflicting /usr installation detected ($conflict, likely from pacman package vpnd-portable-bin)." >&2
     echo "Remove it first before installing under /usr/local: sudo pacman -Rns vpnd-portable-bin" >&2
@@ -277,6 +277,7 @@ fi
 
 install -Dm644 "$SCRIPT_DIR/etc/systemd/system/vpnd.service" /etc/systemd/system/vpnd.service
 install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-master.rules" /etc/polkit-1/rules.d/50-vpnd-master.rules
+install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-setup.rules" /etc/polkit-1/rules.d/50-vpnd-setup.rules
 install -Dm644 "$SCRIPT_DIR/etc/polkit-1/rules.d/50-vpnd-admin.rules" /etc/polkit-1/rules.d/50-vpnd-admin.rules
 systemctl daemon-reload
 
@@ -310,10 +311,10 @@ INSTALL COMPLETE (NOT ACTIVATED YET — /etc/nftables.conf, DROP-INS, GLOBAL TRA
 Next steps:
 1. Ensure your desktop user is in the 'wheel' group:
        sudo usermod -aG wheel <username>   (then re-login)
-2. Add at least one WireGuard .conf profile (numeric Endpoint IP:port) via vpnd-manager or manually:
-       sudo install -Dm600 your-vpn.conf /etc/vpnd/profiles/your-vpn.conf
+2. Add at least one WireGuard .conf profile via vpnd-manager (hostname endpoints auto-resolve on import) or manually:
+       sudo /usr/local/bin/vpn-admin import-profile --name your-vpn --src your-vpn.conf
 3. Activate default-deny firewall, tray service, desktop wrappers, and vpnd:
-       sudo /usr/local/bin/vpn-setup activate
+       Open vpnd-manager and click "Activate System" (or run: sudo /usr/local/bin/vpn-setup activate)
    (Or: sudo bash install.sh --activate; pass --keep-nm-connectivity or --allow-no-profiles if needed.)
 DONE_SAFE
   exit 0

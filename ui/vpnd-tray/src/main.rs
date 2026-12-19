@@ -107,6 +107,12 @@ fn derive_icon_and_tooltip(
                 "VPN System: OFF (Bypass for New Launches)".to_owned(),
             );
         }
+        MasterStateKind::NotActivated => {
+            return (
+                "network-wireless-offline-symbolic".to_owned(),
+                "VPN System: Not Activated (open vpnd Manager to activate)".to_owned(),
+            );
+        }
         MasterStateKind::On => {}
     }
 
@@ -508,6 +514,16 @@ impl ksni::Tray for VpndTray {
                     .into(),
                 );
             }
+            MasterStateKind::NotActivated => {
+                items.push(
+                    StandardItem {
+                        label: "Status: Not Activated — open vpnd Manager to activate".to_owned(),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             MasterStateKind::On | MasterStateKind::OffBypass => {}
         }
 
@@ -577,6 +593,7 @@ impl ksni::Tray for VpndTray {
         if !self.snapshot.daemon_online {
             let status_lbl = match self.snapshot.master.kind {
                 MasterStateKind::OffBypass => "Status: OFF (Bypass for New Launches)".to_owned(),
+                MasterStateKind::NotActivated => "Status: Not Activated (Open Manager)".to_owned(),
                 MasterStateKind::Degraded => "Status: DEGRADED (Launches Blocked)".to_owned(),
                 MasterStateKind::Transitioning => {
                     "Status: TRANSITIONING (Launches Blocked)".to_owned()

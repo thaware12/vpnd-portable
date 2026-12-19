@@ -6,8 +6,26 @@ export struct RouteOptionItem {
 export struct PickerRouteItem {
     key: string,
     label: string,
+    subtitle: string,
     badge: string,
     is-default: bool,
+}
+
+export struct LiveIpItem {
+    label: string,
+    iface: string,
+    ipv4: string,
+    ipv6: string,
+    extra: string,
+    kind: string,
+}
+
+export struct AppPresetItem {
+    id: string,
+    label: string,
+    summary: string,
+    detected: bool,
+    applied: bool,
 }
 
 export struct TunnelItem {
@@ -50,10 +68,12 @@ export struct ProfileItem {
     mtu: string,
     listen-port: string,
     endpoints: string,
+    origin-host: string,
     peers-summary: string,
     has-private-key: bool,
     has-psk: bool,
     is-global-route: bool,
+    offline-only: bool,
     active-namespace: string,
     tunnel-summary: string,
     file-status: string,
@@ -77,6 +97,8 @@ export struct ExternalVpnItem {
     state: string,
     detail: string,
     interfaces: string,
+    ipv4: string,
+    ipv6: string,
     label: string,
 }
 
@@ -115,6 +137,13 @@ export struct ServiceEntryItem {
     unit: string,
     policy: string,
     effective-target: string,
+    category: string,
+    external-direct-only: bool,
+    installed: bool,
+    preset-id: string,
+    preset-label: string,
+    preset-summary: string,
+    recommended-policy: string,
     active-state: string,
     active-route: string,
     needs-restart: bool,
@@ -138,4 +167,19 @@ export struct SystemCriticalServiceItem {
     last-seen-text: string,
     last-dest: string,
     last-proto: string,
+}
+
+export struct DetectedPortItem {
+    proto: string,
+    port: int,
+    bind-addr: string,
+    process: string,
+    systemd-unit: string,
+    container-name: string,
+    container-runtime: string,
+    source: string,
+    is-kdeconnect: bool,
+    allowed-on-lan: bool,
+    title: string,
+    detail: string,
 }

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -464,6 +465,7 @@ class Phase1DaemonRPCTests(unittest.TestCase):
         # Production serve() must still require the wheel group and enforce 0660 root:wheel on SOCK_PATH
         d_srv = vpnd.VPNDaemon()
         with (
+            mock.patch.object(vpnd, "is_system_activated", return_value=True),
             mock.patch.object(vpnd, "check_systemd_version", return_value=262),
             mock.patch.object(d_srv, "inspect_resolv_target", return_value=None),
             mock.patch.object(d_srv, "verify_firewall_integrity", return_value=2),
@@ -475,6 +477,7 @@ class Phase1DaemonRPCTests(unittest.TestCase):
 
         d_srv2 = vpnd.VPNDaemon()
         with (
+            mock.patch.object(vpnd, "is_system_activated", return_value=True),
             mock.patch.object(vpnd, "check_systemd_version", return_value=262),
             mock.patch.object(d_srv2, "inspect_resolv_target", return_value=None),
             mock.patch.object(d_srv2, "verify_firewall_integrity", return_value=2),
@@ -551,6 +554,8 @@ class Phase1DaemonRPCTests(unittest.TestCase):
         with (
             mock.patch.object(vpnd, "_run_probe", side_effect=fake_probe),
             mock.patch.object(vpnd.shutil, "which", side_effect=fake_which),
+            mock.patch.object(vpnd, "DOCKER_SOCK_PATH", Path("/nonexistent/vpnd-test-docker.sock")),
+            mock.patch.object(vpnd, "PODMAN_SOCK_PATH", Path("/nonexistent/vpnd-test-podman.sock")),
         ):
             ext = d.handle_request(1000, {"action": "get_external"})
 
@@ -590,9 +595,20 @@ class Phase1VpnAdminTests(unittest.TestCase):
             mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
             mock.patch.object(vpnd, "CFG_FILE", self.cfg_file),
             mock.patch.object(vpnd, "AUTOSTART_FILE", self.auto_file),
+            mock.patch.object(vpnd, "SERVICES_FILE", self.cfg_dir / "services.json"),
+            mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", self.tmp / "service-history.json"),
+            mock.patch.object(vpnd, "STATE_FILE", self.tmp / "state.json"),
             mock.patch.object(vpnd, "RUN_DIR", self.run_dir),
             mock.patch.object(vpnd, "SOCK_PATH", self.sock_path),
             mock.patch.object(vpnd, "ADMIN_LOCK_FILE", self.run_dir / "admin.lock"),
+            mock.patch.object(vpnd, "DNS_BASE", self.tmp / "dns"),
+            mock.patch.object(vpnd, "NETNS_META_FILE", self.run_dir / "netns-meta.json"),
+            mock.patch.object(vpnd, "MASTER_STATE_FILE", self.run_dir / "master-state"),
+            mock.patch.object(vpnd, "BYPASS_FILE", self.run_dir / "bypass"),
+            mock.patch.object(vpnd, "NIC_STATE_FILE", self.run_dir / "disabled-nics.json"),
+            mock.patch.object(vpnd, "NFTABLES_CONF_PATH", self.tmp / "nftables.conf"),
+            mock.patch.object(vpnd, "PRE_INSTALL_STATE_FILE", self.tmp / "pre-install-state"),
+            mock.patch.object(vpnd, "PROFILES_META_FILE", self.tmp / "profiles-meta.json"),
             mock.patch.object(self.admin, "PRE_INSTALL_STATE", self.pre_state),
             mock.patch.object(os, "chown", return_value=None),
             mock.patch.object(os, "fchown", return_value=None),
@@ -768,6 +784,449 @@ class Phase1VpnAdminTests(unittest.TestCase):
                 ("setgroups", ([0],)),
             ],
         )
+
+    def test_v32_hostname_resolution_reresolve_rollback_and_meta_cache(self):
+        priv, _ = _gen_wg_pair()
+        _, peer_pub = _gen_wg_pair()
+        conf_txt = (
+            "[Interface]\n"
+            f"PrivateKey = {priv}\n"
+            "Address = 10.200.1.2/32\n\n"
+            "[Peer]\n"
+            f"PublicKey = {peer_pub}\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+            "Endpoint = edge.example.test:51820\n"
+        )
+        meta_file = self.tmp / "var_lib_vpnd" / "profiles-meta.json"
+        import argparse
+
+        with (
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(vpnd, "CFG_DIR", self.cfg_dir),
+            mock.patch.object(vpnd, "CFG_FILE", self.cfg_file),
+            mock.patch.object(vpnd, "AUTOSTART_FILE", self.auto_file),
+            mock.patch.object(vpnd, "PROFILES_META_FILE", meta_file),
+            mock.patch.object(self.admin.os, "geteuid", return_value=0),
+            mock.patch.object(self.admin, "_daemon_resolve_endpoint", side_effect=["198.51.100.40", "198.51.100.99"]),
+            mock.patch.object(self.admin, "_try_reload_daemon", side_effect=[
+                (True, True, {"ok": True}, None),
+                (True, True, {"ok": True, "errors": ["hostp.conf: simulated reject"]}, None),
+                (True, True, {"ok": True}, None),
+            ]),
+            mock.patch("builtins.print"),
+        ):
+            with mock.patch.object(self.admin, "_read_input_text", return_value=conf_txt):
+                rc_imp = self.admin.cmd_import_profile(argparse.Namespace(
+                    name="hostp", stdin=True, file=None, overwrite=False, no_reload=False,
+                ))
+            self.assertEqual(rc_imp, 0)
+            saved_conf = (self.prof_dir / "hostp.conf").read_text(encoding="utf-8")
+            self.assertIn("# vpnd-origin-host: edge.example.test", saved_conf)
+            self.assertIn("Endpoint = 198.51.100.40:51820", saved_conf)
+            self.assertTrue(meta_file.is_file())
+            meta_raw = meta_file.read_text(encoding="utf-8")
+            self.assertNotIn("PrivateKey", meta_raw)
+            self.assertNotIn(priv, meta_raw)
+            meta_json = json.loads(meta_raw)
+            self.assertEqual(meta_json["profiles"][0]["origin_host"], "edge.example.test")
+
+            # Reresolve triggers daemon error -> must roll back both .conf and profiles-meta.json!
+            with self.assertRaises(RuntimeError):
+                self.admin.cmd_reresolve_endpoint(argparse.Namespace(name="hostp", no_reload=False))
+            rolled_conf = (self.prof_dir / "hostp.conf").read_text(encoding="utf-8")
+            self.assertIn("Endpoint = 198.51.100.40:51820", rolled_conf)
+
+            # Successful reresolve without daemon reload errors updates endpoint
+            with mock.patch.object(
+                self.admin, "_daemon_resolve_endpoint", return_value="198.51.100.99"
+            ), mock.patch.object(
+                self.admin, "_try_reload_daemon", return_value=(True, True, {"ok": True}, None)
+            ):
+                rc_rr = self.admin.cmd_reresolve_endpoint(argparse.Namespace(name="hostp", no_reload=False))
+            self.assertEqual(rc_rr, 0)
+            updated_conf = (self.prof_dir / "hostp.conf").read_text(encoding="utf-8")
+            self.assertIn("# vpnd-origin-host: edge.example.test", updated_conf)
+            self.assertIn("Endpoint = 198.51.100.99:51820", updated_conf)
+
+    def test_v32_pre_activation_guard_and_other_prefix_artifacts(self):
+        pre_state = self.tmp / "nonexistent-pre-install-state"
+        nic_state = self.tmp / "nonexistent-nic-state"
+        nft_conf = self.tmp / "nonexistent-nftables.conf"
+        nft_absent = subprocess.CompletedProcess(["nft"], 1, "", "No such file or directory")
+        nft_present = subprocess.CompletedProcess(["nft"], 0, "table inet app_gate {}\n", "")
+
+        with (
+            mock.patch.object(vpnd, "PRE_INSTALL_STATE_FILE", pre_state),
+            mock.patch.object(vpnd, "NIC_STATE_FILE", nic_state),
+            mock.patch.object(vpnd, "NFTABLES_CONF_PATH", nft_conf),
+            mock.patch.object(vpnd, "run_cmd", return_value=nft_absent),
+        ):
+            self.assertFalse(vpnd.is_system_activated())
+
+            pre_state.write_text("ACTIVATED=1\n", encoding="utf-8")
+            self.assertTrue(vpnd.is_system_activated())
+            pre_state.unlink()
+
+            nic_state.write_text('{"interfaces":["eth0"]}\n', encoding="utf-8")
+            self.assertTrue(vpnd.is_system_activated())
+            nic_state.unlink()
+
+            nft_conf.write_text("table inet app_gate {\n}\n", encoding="utf-8")
+            self.assertTrue(vpnd.is_system_activated())
+            nft_conf.unlink()
+
+        with (
+            mock.patch.object(vpnd, "PRE_INSTALL_STATE_FILE", pre_state),
+            mock.patch.object(vpnd, "NIC_STATE_FILE", nic_state),
+            mock.patch.object(vpnd, "NFTABLES_CONF_PATH", nft_conf),
+            mock.patch.object(vpnd, "run_cmd", return_value=nft_present),
+        ):
+            self.assertTrue(vpnd.is_system_activated())
+
+        existing = {
+            "/usr/local/bin/vpn-setup",
+            "/etc/polkit-1/rules.d/50-vpnd-setup.rules",
+        }
+        with mock.patch.object(vpnd.os.path, "lexists", side_effect=lambda p: p in existing):
+            hits = vpnd.detect_other_prefix_artifacts("/usr")
+        self.assertEqual(sorted(hits), sorted(existing))
+
+    def test_v32_dynamic_unix_sockets_ss_cgroup_mesh_and_auto_allow_containers(self):
+        docker_sock = self.tmp / "docker.sock"
+        podman_sock = self.tmp / "podman.sock"
+
+        docker_payload = json.dumps([
+            {
+                "Id": "1111111111112222",
+                "Names": ["/immich_server"],
+                "Image": "ghcr.io/immich-app/immich-server:release",
+                "State": "running",
+                "Status": "Up 3 hours",
+                "NetworkSettings": {"Networks": {"immich_default": {}}},
+                "Ports": [
+                    {"IP": "0.0.0.0", "PrivatePort": 2283, "PublicPort": 2283, "Type": "tcp"},
+                ],
+            },
+            {
+                "Id": "3333333333334444",
+                "Names": ["/gluetun"],
+                "Image": "qmcgaw/gluetun:latest",
+                "State": "running",
+                "Status": "Up 3 hours",
+                "NetworkSettings": {"Networks": {"bridge": {}}},
+                "Ports": [
+                    {"IP": "127.0.0.1", "PrivatePort": 8888, "PublicPort": 8888, "Type": "tcp"},
+                ],
+            },
+            {
+                "Id": "5555555555556666",
+                "Names": ["/stopped_app"],
+                "Image": "example/app:latest",
+                "State": "exited",
+                "Status": "Exited (0)",
+                "NetworkSettings": {"Networks": {"bridge": {}}},
+                "Ports": [
+                    {"IP": "0.0.0.0", "PrivatePort": 9999, "PublicPort": 9999, "Type": "tcp"},
+                ],
+            },
+        ]).encode("utf-8")
+        podman_payload = json.dumps([
+            {
+                "Id": "aaaaaabbbbbbcccc",
+                "Names": ["jellyfin"],
+                "Image": "docker.io/jellyfin/jellyfin:latest",
+                "State": "running",
+                "Status": "Up 1 hour",
+                "NetworkSettings": {"Networks": {"podman": {}}},
+                "Ports": [
+                    {"IP": "::", "PrivatePort": 8096, "PublicPort": 8096, "Type": "tcp"},
+                    {"IP": "0.0.0.0", "PrivatePort": 7359, "PublicPort": 7359, "Type": "udp"},
+                ],
+            },
+        ]).encode("utf-8")
+
+        def _serve_once(sock_path: Path, body: bytes):
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(2.0)
+
+            def _loop():
+                try:
+                    for _ in range(4):
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            break
+                        with conn:
+                            conn.recv(4096)
+                            hdr = (
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Type: application/json\r\n"
+                                f"Content-Length: {len(body)}\r\n"
+                                "Connection: close\r\n\r\n"
+                            ).encode("ascii")
+                            conn.sendall(hdr + body)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        srv.close()
+                    except OSError:
+                        pass
+
+            t = threading.Thread(target=_loop, daemon=True)
+            t.start()
+            return srv
+
+        srv_d = _serve_once(docker_sock, docker_payload)
+        srv_p = _serve_once(podman_sock, podman_payload)
+
+        ss_out = "\n".join([
+            'tcp LISTEN 0 128 0.0.0.0:2283 0.0.0.0:* users:(("docker-proxy",pid=5555,fd=4))',
+            'tcp LISTEN 0 128 [::]:22 0.0.0.0:* users:(("sshd",pid=2222,fd=3))',
+            'udp UNCONN 0 0 0.0.0.0:1716 0.0.0.0:* users:(("kdeconnectd",pid=4242,fd=12))',
+            'tcp LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=1111,fd=5))',
+        ])
+        links_json = json.dumps([
+            {"ifname": "lo", "flags": ["UP", "LOOPBACK"], "operstate": "UNKNOWN"},
+            {"ifname": "enp3s0", "flags": ["UP"], "operstate": "UP", "linkinfo": {"info_kind": "ether"}},
+            {"ifname": "zt0", "flags": ["UP"], "operstate": "UNKNOWN", "linkinfo": {"info_kind": "tun"}},
+            {"ifname": "nebula1", "flags": ["UP"], "operstate": "UNKNOWN", "linkinfo": {"info_kind": "tun"}},
+            {"ifname": "wg-ext", "flags": ["UP"], "operstate": "UNKNOWN", "linkinfo": {"info_kind": "wireguard"}},
+            {"ifname": "incusbr0", "flags": ["UP"], "operstate": "UP", "linkinfo": {"info_kind": "bridge"}},
+        ])
+        addrs_json = json.dumps([
+            {"ifname": "enp3s0", "addr_info": [{"family": "inet", "local": "192.0.2.10", "prefixlen": 24, "scope": "global"}]},
+            {"ifname": "zt0", "addr_info": [{"family": "inet", "local": "10.147.10.5", "prefixlen": 24, "scope": "global"}]},
+            {"ifname": "nebula1", "addr_info": [{"family": "inet", "local": "192.168.100.2", "prefixlen": 24, "scope": "global"}]},
+        ])
+
+        def fake_probe(cmd, timeout=2.0):
+            if cmd == ["ss", "-tulnpH"]:
+                return subprocess.CompletedProcess(cmd, 0, ss_out, "")
+            if cmd == ["ip", "-d", "-j", "link", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, links_json, "")
+            if cmd == ["ip", "-j", "addr", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, addrs_json, "")
+            if cmd[:2] == ["ip", "-j"]:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[:2] == ["systemctl", "is-active"]:
+                unit = cmd[2]
+                act = unit in ("zerotier-one.service", "nebula.service")
+                return subprocess.CompletedProcess(cmd, 0 if act else 3, "active" if act else "inactive", "")
+            if cmd[:2] == ["systemctl", "list-units"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        def fake_read_cg(pid: int):
+            mapping = {
+                2222: ("system.slice/sshd.service", "sshd.service"),
+                4242: ("user.slice/user-1000.slice/app-org.kde.kdeconnect.daemon.service", "app-org.kde.kdeconnect.daemon.service"),
+                5555: ("system.slice/docker.service", "docker.service"),
+            }
+            return mapping.get(pid, ("", ""))
+
+        try:
+            d = vpnd.VPNDaemon()
+            with (
+                mock.patch.object(vpnd, "DOCKER_SOCK_PATH", docker_sock),
+                mock.patch.object(vpnd, "PODMAN_SOCK_PATH", podman_sock),
+                mock.patch.object(vpnd, "_run_probe", side_effect=fake_probe),
+                mock.patch.object(vpnd.VPNDaemon, "_read_pid_cgroup_and_unit", staticmethod(fake_read_cg)),
+            ):
+                # Default: auto_allow_container_lan_ports=False
+                self.assertFalse(d.config["auto_allow_container_lan_ports"])
+                self.assertEqual(d._compute_expected_lan_sets(), ((), ()))
+
+                # Opt-in auto_allow_container_lan_ports=True picks running non-loopback container ports
+                d.config["auto_allow_container_lan_ports"] = True
+                exp_tcp, exp_udp = d._compute_expected_lan_sets()
+                self.assertEqual(exp_tcp, ((2283, 2283), (8096, 8096)))
+                self.assertEqual(exp_udp, ((7359, 7359),))
+
+                ext = d.handle_request(1000, {"action": "get_external"})
+                tools = {v["tool"]: v for v in ext["external_vpns"]}
+                self.assertIn("zerotier", tools)
+                self.assertIn("nebula", tools)
+                self.assertIn("wireguard-host", tools)
+                self.assertEqual([b["ifname"] for b in ext["bridges"]], ["incusbr0"])
+
+                dports = {(p["proto"], p["port"]): p for p in ext["detected_ports"]}
+                self.assertNotIn(("tcp", 5432), dports)  # loopback skipped
+                self.assertNotIn(("tcp", 9999), dports)  # exited container skipped
+                self.assertNotIn(("tcp", 8888), dports)  # 127.0.0.1 gluetun skipped
+                self.assertEqual(dports[("tcp", 2283)]["container_name"], "immich_server")
+                self.assertEqual(dports[("tcp", 2283)]["container_runtime"], "docker")
+                self.assertTrue(dports[("tcp", 2283)]["allowed_on_lan"])
+                self.assertEqual(dports[("tcp", 8096)]["container_name"], "jellyfin")
+                self.assertEqual(dports[("udp", 7359)]["container_runtime"], "podman")
+                self.assertEqual(dports[("tcp", 22)]["systemd_unit"], "sshd.service")
+                self.assertTrue(dports[("udp", 1716)]["is_kdeconnect"])
+                self.assertFalse(dports[("udp", 1716)]["allowed_on_lan"])
+        finally:
+            for s in (srv_d, srv_p):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def test_v32_apply_presets_installed_network_services_only(self):
+        import argparse
+
+        cfg_orig = dict(vpnd.CONFIG_DEFAULTS)
+        self.cfg_file.write_text(json.dumps(cfg_orig), encoding="utf-8")
+        svc_file = self.cfg_dir / "services.json"
+
+        def fake_subproc(cmd, **kwargs):
+            if cmd[:2] == ["systemctl", "list-unit-files"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "docker.service enabled\nzerotier-one.service enabled\nsyncthing.service enabled\n", "",
+                )
+            if cmd[:2] == ["systemctl", "list-units"]:
+                return subprocess.CompletedProcess(cmd, 0, "nebula@mesh.service loaded active running\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(vpnd, "CFG_DIR", self.cfg_dir),
+            mock.patch.object(vpnd, "CFG_FILE", self.cfg_file),
+            mock.patch.object(vpnd, "SERVICES_FILE", svc_file),
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(self.admin.os, "geteuid", return_value=0),
+            mock.patch.object(self.admin.subprocess, "run", side_effect=fake_subproc),
+            mock.patch.object(self.admin, "_apply_service_dropin", return_value=(False, Path("/dev/null"), None)),
+            mock.patch.object(self.admin, "_try_reload_daemon", return_value=(False, False, None, None)),
+        ):
+            with mock.patch("builtins.print"), self.assertRaises(ValueError):
+                self.admin.cmd_apply_presets(argparse.Namespace(
+                    preset=["immich"], restart=False, no_reload=True, no_sync=True,
+                ))
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = self.admin.cmd_apply_presets(argparse.Namespace(
+                    preset=["detected"], restart=False, no_reload=True, no_sync=True,
+                ))
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(
+            set(out["units_applied"]),
+            {"docker.service", "zerotier-one.service", "nebula@mesh.service", "syncthing.service"},
+        )
+        self.assertEqual(out["config"]["lan_inbound_tcp_ports"], [])
+        self.assertEqual(out["config"]["lan_inbound_udp_ports"], [])
+
+    def test_v32_resolve_endpoint_host_uses_piped_direct_probe_and_pins_dns_gen(self):
+        d = vpnd.VPNDaemon()
+        d.resolv_mode = "file"
+        d.resolv_target = "/etc/resolv.conf"
+        seen_cmds = []
+        gen_dir_during_probe = []
+
+        def fake_run_cmd(cmd, check=True, input_text=None, timeout=None):
+            seen_cmds.append((cmd, input_text))
+            if cmd[:4] == ["nft", "list", "table", "inet"]:
+                return subprocess.CompletedProcess(cmd, 0, "table inet app_gate {}\n", "")
+            if cmd[:3] == ["ip", "route", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, "1.1.1.1 dev eth0\n", "")
+            if cmd and cmd[0] == "systemd-run":
+                if any("DNS_PROBE_SCRIPT" in str(a) or "import socket, sys, threading" in str(a) for a in cmd):
+                    return subprocess.CompletedProcess(cmd, 0, "1.1.1.1\n", "")
+                # Simulate watchdog cleanup running concurrently while resolve_endpoint_host executes
+                d._cleanup_unused_dns_gens()
+                gen_dir_during_probe.append(list((vpnd.DNS_BASE).glob("gen-*")))
+                return subprocess.CompletedProcess(cmd, 0, '{"ip": "127.0.0.1", "family": 4}\n', "")
+            if cmd[:2] == ["systemctl", "list-units"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.object(vpnd, "run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(d, "inspect_resolv_target"),
+        ):
+            res = d.handle_request(1000, {"action": "resolve_endpoint", "host": "localhost", "port": 51820})
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ip"], "127.0.0.1")
+        self.assertEqual(res["endpoint"], "127.0.0.1:51820")
+        self.assertEqual(d._pinned_dns_gens, {})
+        self.assertTrue(gen_dir_during_probe and len(gen_dir_during_probe[0]) == 1)
+        sd_cmds = [(c, inp) for c, inp in seen_cmds if c and c[0] == "systemd-run"]
+        self.assertGreaterEqual(len(sd_cmds), 2)
+        for sd_cmd, sd_inp in sd_cmds:
+            self.assertEqual(sd_cmd[:6], ["systemd-run", "--system", "--wait", "--pipe", "--collect", "--quiet"])
+            self.assertEqual(sd_inp, "")
+        resolve_cmd = sd_cmds[-1][0]
+        self.assertIn("--slice=vpnddirect.slice", resolve_cmd)
+        self.assertIn("NFTSet=cgroup:inet:app_gate:direct_cgroups", resolve_cmd)
+        self.assertTrue(any(str(a).startswith("BindReadOnlyPaths=") and "nsswitch.conf" in str(a) for a in resolve_cmd))
+
+        # Verify descriptive failure if probe returns empty stdout (e.g. broken unit output)
+        def fake_empty_probe(cmd, check=True, input_text=None, timeout=None):
+            if cmd[:4] == ["nft", "list", "table", "inet"]:
+                return subprocess.CompletedProcess(cmd, 0, "table inet app_gate {}\n", "")
+            if cmd and cmd[0] == "systemd-run":
+                return subprocess.CompletedProcess(cmd, 0, "", "probe warning")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        d.dns_probe_cache = (tuple(d.config["direct_dns"]), time.time() + 60.0)
+        with (
+            mock.patch.object(vpnd, "run_cmd", side_effect=fake_empty_probe),
+            mock.patch.object(d, "inspect_resolv_target"),
+            self.assertRaises(RuntimeError) as cm,
+        ):
+            d.resolve_endpoint_host("localhost", 51820)
+        self.assertIn("probe warning", str(cm.exception))
+
+        # Execute the embedded _RESOLVE_ENDPOINT_SCRIPT directly against localhost
+        script_run = subprocess.run(
+            [sys.executable, "-c", vpnd._RESOLVE_ENDPOINT_SCRIPT, "localhost", "51820"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(script_run.returncode, 0, script_run.stderr)
+        parsed_ep = json.loads(script_run.stdout.strip().splitlines()[-1])
+        self.assertIn(parsed_ep["family"], (4, 6))
+        self.assertTrue(parsed_ep["ip"])
+
+        # Verify vpn-admin _daemon_resolve_endpoint handles daemon success and error responses
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        srv.listen(4)
+        srv.settimeout(2.0)
+
+        def _serve_resolve():
+            try:
+                for idx in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        req_raw = conn.recv(4096).decode("utf-8")
+                        req_j = json.loads(req_raw.strip())
+                        self.assertEqual(req_j["action"], "resolve_endpoint")
+                        if idx == 0:
+                            resp = {"ok": True, "host": "localhost", "ip": "127.0.0.1", "port": 51820, "family": 4, "endpoint": "127.0.0.1:51820"}
+                        else:
+                            resp = {"ok": False, "error": "simulated daemon dns failure"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=_serve_resolve, daemon=True)
+        th.start()
+        try:
+            ok_resp = self.admin._daemon_resolve_endpoint("localhost", 51820)
+            self.assertEqual(ok_resp["endpoint"], "127.0.0.1:51820")
+            with self.assertRaises(ValueError) as err_cm:
+                self.admin._daemon_resolve_endpoint("localhost", 51820)
+            self.assertIn("simulated daemon dns failure", str(err_cm.exception))
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            th.join(timeout=2.0)
 
 
 def run_live_integration() -> int:

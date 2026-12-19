@@ -750,6 +750,7 @@ rm -f \
   /etc/systemd/system/vpnd.service \
   "$HOOK_PATH" \
   /etc/polkit-1/rules.d/50-vpnd-master.rules \
+  /etc/polkit-1/rules.d/50-vpnd-setup.rules \
   /etc/polkit-1/rules.d/50-vpnd-admin.rules
 rmdir /usr/local/share/applications 2>/dev/null || true
 
@@ -778,6 +779,7 @@ if [ "$PRE_RM_NIC_RC" -ne 1 ]; then
 fi
 
 rm -rf /run/vpnd
+rm -f /var/lib/vpnd/profiles-meta.json
 
 if [ "$HAS_PRE_STATE" -eq 1 ]; then
   echo "UNINSTALL COMPLETE. Firewall table verified absent; emergency-disabled NIC recovery verified clean; user desktop entries, NetworkManager connectivity config, global tray unit/symlinks, drop-in, and prior nftables state restored and verified before removing controller files; profiles in /etc/vpnd/profiles/ were left untouched."

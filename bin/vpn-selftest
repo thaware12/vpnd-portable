@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+import base64
 import concurrent.futures
 import errno
 import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -2338,6 +2340,8 @@ out_p.write_text(json.dumps({
         p24_detail = "uninitialized"
         p25_ok = False
         p25_detail = "uninitialized"
+        ext_tmp_unit = None
+        ext_tmp_unit_path = None
         try:
             sv0 = rpc_as_user(target_user, {"action": "get_services"})
             ebpf_on = sv0.get("ebpf_active") is True
@@ -2402,20 +2406,96 @@ out_p.write_text(json.dumps({
                 + p24_extra
             )
 
-            # Test 25: Protected/external rejection, Direct/VPN/Global/Block routing, Needs Restart, and tamper auto-repair
+            # Test 25: Protected isolation, External Option A (direct/block only), Direct/VPN/Global/Block routing, Needs Restart, and tamper auto-repair
             prot_rejected = True
+            prot_fail_reason = ""
             for prot_u in (
                 "NetworkManager.service",
                 "systemd-resolved.service",
                 "dbus.service",
                 "vpnd.service",
-                "docker.service",
-                "tailscaled.service",
             ):
-                rr = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", prot_u, "--policy", "direct"])
-                if rr.returncode == 0:
+                rr = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", prot_u, "--policy", "direct", "--no-reload"])
+                rr_msg = (rr.stdout + "\n" + rr.stderr).lower()
+                if rr.returncode == 0 or "system critical" not in rr_msg:
                     prot_rejected = False
+                    prot_fail_reason = f"{prot_u}:rc={rr.returncode}"
                     break
+
+            ext_opt_a_ok = True
+            ext_fail_reason = ""
+            orig_svc_map = json.loads(orig_svc_txt) if orig_svc_txt else {}
+            ext_candidates = (
+                "docker.service",
+                "podman.service",
+                "tailscaled.service",
+                "netbird.service",
+                "zerotier-one.service",
+                "nebula.service",
+            )
+            for ext_u in ext_candidates:
+                rj_glb = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_u, "--policy", "global", "--no-reload"])
+                rj_glb_msg = rj_glb.stdout + "\n" + rj_glb.stderr
+                if rj_glb.returncode == 0 or "only supports 'direct' or 'block'" not in rj_glb_msg:
+                    ext_opt_a_ok = False
+                    ext_fail_reason = f"{ext_u}:global:rc={rj_glb.returncode}"
+                    break
+                if ns_map:
+                    vpn_p = next(iter(ns_map.keys()))
+                    rj_vpn = run([
+                        VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_u,
+                        "--policy", vpn_p, "--no-reload",
+                    ])
+                    rj_vpn_msg = rj_vpn.stdout + "\n" + rj_vpn.stderr
+                    if rj_vpn.returncode == 0 or "only supports 'direct' or 'block'" not in rj_vpn_msg:
+                        ext_opt_a_ok = False
+                        ext_fail_reason = f"{ext_u}:{vpn_p}:rc={rj_vpn.returncode}"
+                        break
+            if ext_opt_a_ok:
+                ext_direct_unit = None
+                for ext_u in ext_candidates:
+                    ls = run(["systemctl", "show", "-p", "LoadState", "--value", ext_u]).stdout.strip()
+                    if ls == "loaded":
+                        ext_direct_unit = ext_u
+                        break
+                if ext_direct_unit is None:
+                    ext_tmp_unit = f"openvpn-selftest-{svc_tag}.service"
+                    ext_tmp_unit_path = Path("/etc/systemd/system") / ext_tmp_unit
+                    true_bin = shutil.which("true") or "/usr/bin/true"
+                    ext_tmp_unit_path.write_text(
+                        "[Unit]\n"
+                        "Description=vpnd selftest external unit\n\n"
+                        "[Service]\n"
+                        "Type=oneshot\n"
+                        f"ExecStart={true_bin}\n",
+                        encoding="utf-8",
+                    )
+                    run(["systemctl", "daemon-reload"], check=True)
+                    ext_direct_unit = ext_tmp_unit
+                    rj_tmp_glb = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_direct_unit, "--policy", "global", "--no-reload"])
+                    if rj_tmp_glb.returncode == 0 or "only supports 'direct' or 'block'" not in (rj_tmp_glb.stdout + "\n" + rj_tmp_glb.stderr):
+                        ext_opt_a_ok = False
+                        ext_fail_reason = f"{ext_direct_unit}:global:rc={rj_tmp_glb.returncode}"
+                    if ext_opt_a_ok and ns_map:
+                        vpn_p = next(iter(ns_map.keys()))
+                        rj_tmp_vpn = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_direct_unit, "--policy", vpn_p, "--no-reload"])
+                        if rj_tmp_vpn.returncode == 0 or "only supports 'direct' or 'block'" not in (rj_tmp_vpn.stdout + "\n" + rj_tmp_vpn.stderr):
+                            ext_opt_a_ok = False
+                            ext_fail_reason = f"{ext_direct_unit}:{vpn_p}:rc={rj_tmp_vpn.returncode}"
+                if ext_opt_a_ok:
+                    ok_ext_dir = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_direct_unit, "--policy", "direct", "--no-reload"])
+                    if ok_ext_dir.returncode != 0:
+                        ext_opt_a_ok = False
+                        ext_fail_reason = f"{ext_direct_unit}:direct:rc={ok_ext_dir.returncode}"
+                    else:
+                        ok_ext_blk = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_direct_unit, "--policy", "block", "--no-reload"])
+                        if ok_ext_blk.returncode != 0:
+                            ext_opt_a_ok = False
+                            ext_fail_reason = f"{ext_direct_unit}:block:rc={ok_ext_blk.returncode}"
+                    if ext_direct_unit in orig_svc_map:
+                        run([VPN_ADMIN_BIN, "set-service-policy", "--unit", ext_direct_unit, "--policy", orig_svc_map[ext_direct_unit], "--no-reload"], check=False)
+                    else:
+                        run([VPN_ADMIN_BIN, "remove-service-policy", "--unit", ext_direct_unit, "--no-reload"], check=False)
 
             # Direct policy
             r_dir = run([VPN_ADMIN_BIN, "set-service-policy", "--unit", test_unit, "--policy", "direct"])
@@ -2517,8 +2597,12 @@ out_p.write_text(json.dumps({
                     break
                 time.sleep(0.3)
 
-            p25_ok = all([prot_rejected, direct_ok, vpn_ok, global_switch_ok, reblock_ok, svc_tamper_caught, svc_tamper_repaired])
+            p25_ok = all([prot_rejected, ext_opt_a_ok, direct_ok, vpn_ok, global_switch_ok, reblock_ok, svc_tamper_caught, svc_tamper_repaired])
             p25_extra = []
+            if not prot_rejected:
+                p25_extra.append(f"prot_diag({prot_fail_reason})")
+            if not ext_opt_a_ok:
+                p25_extra.append(f"ext_opt_a_diag({ext_fail_reason})")
             if not direct_ok:
                 p25_extra.append(
                     f"direct_diag(rc={r_dir.returncode},ext={probe_dir.get('ext')},route={ent_dir.get('active_route')},allowed={ent_dir.get('allowed_attempts')})"
@@ -2528,7 +2612,7 @@ out_p.write_text(json.dumps({
                     f"reblk_diag(rc={r_blk.returncode},dropin_gone={dropin_gone},ext={probe_reblk.get('ext')},route={ent_reblk.get('active_route')})"
                 )
             p25_detail = (
-                f"prot_rejected={prot_rejected}, direct={direct_ok}, vpn={vpn_ok}, "
+                f"prot_rejected={prot_rejected}, ext_opt_a={ext_opt_a_ok}, direct={direct_ok}, vpn={vpn_ok}, "
                 f"global_needs_restart={global_switch_ok}, reblock={reblock_ok}, "
                 f"tamper=({svc_tamper_caught},{svc_tamper_repaired})"
                 + (f" [{'; '.join(p25_extra)}]" if p25_extra else "")
@@ -2539,6 +2623,12 @@ out_p.write_text(json.dumps({
             test_unit_path.unlink(missing_ok=True)
             d_dir = Path("/etc/systemd/system") / f"{test_unit}.d"
             shutil.rmtree(d_dir, ignore_errors=True)
+            if ext_tmp_unit is not None:
+                run(["systemctl", "stop", ext_tmp_unit], check=False)
+                run([VPN_ADMIN_BIN, "remove-service-policy", "--unit", ext_tmp_unit, "--no-reload"], check=False)
+                if ext_tmp_unit_path is not None:
+                    ext_tmp_unit_path.unlink(missing_ok=True)
+                shutil.rmtree(Path("/etc/systemd/system") / f"{ext_tmp_unit}.d", ignore_errors=True)
             run(["systemctl", "daemon-reload"], check=False)
             if orig_svc_txt is not None:
                 svc_file.write_text(orig_svc_txt, encoding="utf-8")
@@ -2566,6 +2656,167 @@ out_p.write_text(json.dumps({
 
         ok_all &= report("24. Phase 5 dynamic eBPF service discovery (blocked + allowed) & persistence", p24_ok, p24_detail)
         ok_all &= report("25. Phase 5 per-service routing, protected isolation & @service_direct_cgroups tamper repair", p25_ok, p25_detail)
+
+        # Test 26: v3.2.0 endpoint hostname resolution, offline profile cache, pre-activation guard & dynamic LAN port discovery
+        p26_ok = False
+        p26_detail = ""
+        cfg_file = Path("/etc/vpnd/config.json")
+        orig_cfg_txt = cfg_file.read_text(encoding="utf-8") if cfg_file.is_file() else None
+        probe_sock = None
+        try:
+            # 1) Hostname endpoint auto-resolution on validate-profile
+            test_priv = base64.b64encode(b"\x01" * 32).decode("ascii")
+            test_pub = base64.b64encode(b"\x02" * 32).decode("ascii")
+            wg_host_conf = (
+                f"[Interface]\nPrivateKey = {test_priv}\nAddress = 10.200.200.2/32\n\n"
+                f"[Peer]\nPublicKey = {test_pub}\n"
+                "Endpoint = localhost:51820\nAllowedIPs = 0.0.0.0/0\n"
+            )
+            r_val = subprocess.run(
+                [VPN_ADMIN_BIN, "validate-profile", "--name", "st32tmp", "--stdin"],
+                input=wg_host_conf,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            try:
+                val_j = json.loads(r_val.stdout) if (r_val.stdout or "").strip() else {}
+            except Exception:
+                val_j = {}
+            val_prof = val_j.get("profile") or {}
+            host_res_ok = (
+                r_val.returncode == 0
+                and val_j.get("resolved") is True
+                and val_prof.get("origin_host") == "localhost"
+                and test_priv not in r_val.stdout
+                and (bool(val_prof.get("endpoints_v4")) or bool(val_prof.get("endpoints_v6")))
+            )
+            host_res_err = ""
+            if not host_res_ok:
+                raw_err = (
+                    (val_j.get("error") if isinstance(val_j, dict) else None)
+                    or r_val.stderr
+                    or r_val.stdout
+                    or f"rc={r_val.returncode}"
+                )
+                raw_err = str(raw_err).replace(test_priv, "[REDACTED]").strip()
+                host_res_err = (
+                    f"host_res_err(rc={r_val.returncode},resolved={val_j.get('resolved')},"
+                    f"origin={val_prof.get('origin_host')!r},err={raw_err})"
+                )
+
+            # 2) Offline /var/lib/vpnd/profiles-meta.json non-secret check
+            meta_p = Path("/var/lib/vpnd/profiles-meta.json")
+            meta_txt = meta_p.read_text(encoding="utf-8") if meta_p.is_file() else ""
+            meta_j = json.loads(meta_txt) if meta_txt else {}
+            meta_ok = (
+                meta_p.is_file()
+                and "PrivateKey" not in meta_txt
+                and "PresharedKey" not in meta_txt
+                and isinstance(meta_j.get("profiles"), list)
+            )
+
+            # 3) Zero pre-activation lockdown (isolated unshare --net --mount hiding ALL activation markers)
+            pre_iso_script = (
+                "import os, shutil, subprocess, sys, uuid\n"
+                "from pathlib import Path\n"
+                "master_bin, wdir = sys.argv[1], Path(sys.argv[2])\n"
+                "ovl = wdir / f'pre-ovl-{uuid.uuid4().hex[:8]}'\n"
+                "ovl.mkdir(mode=0o755)\n"
+                "subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)\n"
+                "for sub in ('etc_up', 'etc_work', 'run_up', 'run_work'):\n"
+                "    (ovl / sub).mkdir(mode=0o755)\n"
+                "subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)\n"
+                "subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)\n"
+                "Path('/etc/nftables.conf').unlink(missing_ok=True)\n"
+                "shutil.rmtree('/run/vpnd', ignore_errors=True)\n"
+                "Path('/run/vpnd').mkdir(parents=True, exist_ok=True)\n"
+                "os.chmod('/run/vpnd', 0o755)\n"
+                "if Path('/var/lib/vpnd').is_dir():\n"
+                "    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)\n"
+                "r = subprocess.run([master_bin, 'on'], text=True, capture_output=True, check=False)\n"
+                "if r.stdout:\n"
+                "    sys.stdout.write(r.stdout)\n"
+                "if r.stderr:\n"
+                "    sys.stderr.write(r.stderr)\n"
+                "sys.exit(r.returncode)\n"
+            )
+            pre_chk = run([
+                "/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
+                "/usr/bin/python3", "-c", pre_iso_script, VPN_MASTER_BIN, str(work_dir),
+            ])
+            pre_msg = (pre_chk.stderr + pre_chk.stdout).strip()
+            pre_ok = pre_chk.returncode != 0 and "not activated" in pre_msg.lower()
+            pre_err = "" if pre_ok else f"pre_err(rc={pre_chk.returncode},out={pre_msg!r})"
+
+            # 4) Dynamic non-loopback `ss -tulnpH` port discovery & @lan_inbound_tcp_ports sync
+            probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe_sock.bind(("0.0.0.0", 0))
+            probe_sock.listen(1)
+            dyn_port = int(probe_sock.getsockname()[1])
+
+            ext_before = rpc_as_user(target_user, {"action": "get_external"})
+            d_before = [
+                p for p in ext_before.get("detected_ports", [])
+                if p.get("proto") == "tcp" and p.get("port") == dyn_port
+            ]
+            cfg_cur = json.loads(orig_cfg_txt) if orig_cfg_txt else rpc_as_user(target_user, {"action": "get_config"}).get("config", {})
+            cfg_tmp = dict(cfg_cur)
+            cfg_tmp["lan_inbound_tcp_ports"] = list(cfg_tmp.get("lan_inbound_tcp_ports", [])) + [dyn_port]
+            w_cfg = subprocess.run(
+                [VPN_ADMIN_BIN, "write-config", "--stdin"],
+                input=json.dumps(cfg_tmp),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            nft_lan = run(["nft", "list", "set", "inet", "app_gate", "lan_inbound_tcp_ports"]).stdout
+            ext_after = rpc_as_user(target_user, {"action": "get_external"})
+            d_after = [
+                p for p in ext_after.get("detected_ports", [])
+                if p.get("proto") == "tcp" and p.get("port") == dyn_port
+            ]
+
+            nft_tbl = json.loads(run(["nft", "-n", "-j", "list", "table", "inet", "app_gate"]).stdout)
+            out_rules = []
+            for item in nft_tbl.get("nftables", []):
+                if "rule" in item and item["rule"].get("chain") == "output":
+                    out_rules.append(item["rule"])
+            dyn_ok = (
+                len(d_before) == 1
+                and d_before[0].get("allowed_on_lan") is False
+                and w_cfg.returncode == 0
+                and str(dyn_port) in nft_lan
+                and len(d_after) == 1
+                and d_after[0].get("allowed_on_lan") is True
+                and isinstance(cfg_cur.get("auto_allow_container_lan_ports", False), bool)
+                and bool(out_rules)
+                and "reject" in json.dumps(out_rules[-1])
+            )
+
+            p26_ok = all([host_res_ok, meta_ok, pre_ok, dyn_ok])
+            p26_extra = [x for x in (host_res_err, pre_err) if x]
+            p26_detail = (
+                f"host_res={host_res_ok}, meta_cache={meta_ok}, pre_guard={pre_ok}, dyn_ports={dyn_ok} (port={dyn_port})"
+                + (f" [{'; '.join(p26_extra)}]" if p26_extra else "")
+            )
+        finally:
+            if probe_sock is not None:
+                try:
+                    probe_sock.close()
+                except OSError:
+                    pass
+            if orig_cfg_txt is not None:
+                subprocess.run(
+                    [VPN_ADMIN_BIN, "write-config", "--stdin"],
+                    input=orig_cfg_txt,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+
+        ok_all &= report("26. v3.2.0 hostname resolution, offline profile cache, pre-activation guard & dynamic LAN port discovery", p26_ok, p26_detail)
 
         # 21. Isolated uninstall.sh pending-NIC recovery regression (daemon stopped + app_gate absent)
         u_candidates = []
@@ -3147,17 +3398,50 @@ subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 ovl = wdir / f'u3-ovl-{uuid.uuid4().hex[:8]}'
 ovl.mkdir(mode=0o755)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', str(ovl)], check=True)
-for sub in ('etc_up', 'etc_work', 'ul_up', 'ul_work', 'run_up', 'run_work', 'fake_bin'):
+for sub in (
+    'etc_up', 'etc_work', 'ul_up', 'ul_work',
+    'ub_up', 'ub_work', 'ulib_up', 'ulib_work', 'ush_up', 'ush_work',
+    'run_up', 'run_work', 'fake_bin',
+):
     (ovl / sub).mkdir(mode=0o755)
 
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/etc,upperdir={ovl}/etc_up,workdir={ovl}/etc_work', '/etc'], check=True)
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/usr/local,upperdir={ovl}/ul_up,workdir={ovl}/ul_work', '/usr/local'], check=True)
+for mnt_dir, up_name, wk_name in (
+    ('/usr/bin', 'ub_up', 'ub_work'),
+    ('/usr/lib', 'ulib_up', 'ulib_work'),
+    ('/usr/share', 'ush_up', 'ush_work'),
+):
+    if Path(mnt_dir).is_dir() and not Path(mnt_dir).is_symlink():
+        subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir={mnt_dir},upperdir={ovl}/{up_name},workdir={ovl}/{wk_name}', mnt_dir], check=True)
 subprocess.run(['mount', '-t', 'overlay', 'overlay', '-o', f'lowerdir=/run,upperdir={ovl}/run_up,workdir={ovl}/run_work', '/run'], check=True)
 shutil.rmtree('/run/vpnd', ignore_errors=True)
 Path('/run/vpnd').mkdir(parents=True, exist_ok=True)
 os.chmod('/run/vpnd', 0o755)
 Path('/var/lib/vpnd').mkdir(parents=True, exist_ok=True)
 subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/lib/vpnd'], check=True)
+
+# Mask any host /usr vpnd installation (e.g., vpnd-portable-bin) inside the private mount namespace
+# without weakening install.sh's live dual-prefix conflict guard.
+for usr_art in (
+    *(f'/usr/bin/{b}' for b in (
+        'vpn-run', 'vpn-ctl', 'vpn-master', 'vpn-admin', 'vpn-setup',
+        'vpn-sync-desktop', 'vpn-sync-all-users', 'vpn-selftest',
+        'vpn-make-bundle', 'vpnd-manager', 'vpnd-tray', 'vpnd-picker',
+    )),
+    '/usr/lib/vpnd',
+    '/usr/lib/systemd/system/vpnd.service',
+    '/usr/share/polkit-1/rules.d/50-vpnd-admin.rules',
+    '/usr/share/polkit-1/rules.d/50-vpnd-master.rules',
+    '/usr/share/polkit-1/rules.d/50-vpnd-setup.rules',
+    '/usr/share/applications/vpnd-manager.desktop',
+    '/usr/share/vpnd',
+):
+    up = Path(usr_art)
+    if up.is_symlink() or up.is_file():
+        up.unlink(missing_ok=True)
+    elif up.is_dir():
+        shutil.rmtree(up, ignore_errors=True)
 
 # Copy repo into tmpfs (excluding build artifacts) and stub vpn-sync-all-users + vpn-master so install.sh --activate never touches /home or live vpnd.sock
 sandbox_repo = ovl / 'repo'
@@ -3351,7 +3635,7 @@ nm_conf.parent.mkdir(parents=True, exist_ok=True)
 nm_conf.write_bytes(custom_nm_bytes)
 set_nm_state(nm_active=True, nmcli_fail=False)
 prep_uninstall_state(include_nm_vars=False)
-r9a = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--keep-nm-connectivity', '--skip-manager'], text=True, capture_output=True, env=env)
+r9a = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--keep-nm-connectivity', '--skip-manager', '--skip-tray'], text=True, capture_output=True, env=env)
 st9a = state_file.read_text(encoding='utf-8')
 keep_ok = (
     r9a.returncode == 0
@@ -3361,7 +3645,7 @@ keep_ok = (
     and 'NFT_WAS_ENABLED="disabled"' in st9a
 )
 set_nm_state(nm_active=True, nmcli_fail=False)
-r9b = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--skip-manager'], text=True, capture_output=True, env=env)
+r9b = subprocess.run(['bash', str(sandbox_inst), '--activate', '--allow-no-profiles', '--skip-manager', '--skip-tray'], text=True, capture_output=True, env=env)
 st9b = state_file.read_text(encoding='utf-8')
 migrate_ok = (
     r9b.returncode == 0

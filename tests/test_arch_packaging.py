@@ -380,6 +380,19 @@ class VpnSetupTests(unittest.TestCase):
             rc = self.setup_mod.main(["activate", "--allow-no-profiles"])
         self.assertEqual(rc, 1)
 
+    def test_invoking_wheel_user_supports_pkexec_uid(self):
+        fake_user = mock.Mock(pw_name="alice")
+        with (
+            mock.patch.dict(os.environ, {"SUDO_USER": "", "PKEXEC_UID": "1000"}, clear=False),
+            mock.patch.object(self.setup_mod.pwd, "getpwuid", return_value=fake_user),
+            mock.patch.object(self.setup_mod.grp, "getgrnam", return_value=mock.Mock(gr_gid=998, gr_mem=["alice"])),
+        ):
+            self.assertEqual(self.setup_mod._invoking_wheel_user(), "alice")
+        with (
+            mock.patch.dict(os.environ, {"SUDO_USER": "", "PKEXEC_UID": "0"}, clear=False),
+        ):
+            self.assertIsNone(self.setup_mod._invoking_wheel_user())
+
 
 class ArchPackagingFilesTests(unittest.TestCase):
     def test_pkgbuild_and_install_script_invariants(self):
@@ -389,13 +402,16 @@ class ArchPackagingFilesTests(unittest.TestCase):
 
         for text in (pkgbuild, pkgbuild_local):
             self.assertIn("pkgname=vpnd-portable-bin", text)
-            self.assertIn("pkgver=3.1.0", text)
+            self.assertIn("pkgver=3.2.0", text)
             self.assertIn("provides=('vpnd-portable')", text)
             self.assertIn("conflicts=('vpnd-portable')", text)
             self.assertIn("'etc/vpnd/config.json'", text)
             self.assertIn("'etc/vpnd/autostart.json'", text)
             self.assertIn("'etc/vpnd/services.json'", text)
             self.assertIn("/usr/share/polkit-1/rules.d/50-vpnd-admin.rules", text)
+            self.assertIn("/usr/share/polkit-1/rules.d/50-vpnd-master.rules", text)
+            self.assertIn("/usr/share/polkit-1/rules.d/50-vpnd-setup.rules", text)
+            self.assertIn('"/usr/bin/vpn-setup"', text)
             self.assertIn("/usr/lib/systemd/system/vpnd.service", text)
             self.assertIn("/usr/share/vpnd/templates/", text)
             for dep in (

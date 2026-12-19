@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import {
     AutostartItem,
+    DetectedPortItem,
     DiscoveredAutostartItem,
     RouteOptionItem,
 } from "../types.slint";
@@ -20,6 +21,10 @@ import {
 
 export component SettingsView inherits VerticalLayout {
     in property <bool> daemon-online: false;
+    in property <bool> system-activated: false;
+    in property <bool> setup-busy: false;
+    in property <string> setup-feedback: "";
+    in property <bool> setup-feedback-ok: true;
     in property <bool> config-matches-running: true;
     in property <string> config-error: "";
     in property <string> autostart-error: "";
@@ -38,6 +43,12 @@ export component SettingsView inherits VerticalLayout {
     in-out property <string> new-tcp-port-input: "";
     in property <[string]> lo-udp-ports: [];
     in-out property <string> new-udp-port-input: "";
+    in property <[string]> lan-tcp-ports: [];
+    in-out property <string> new-lan-tcp-port-input: "";
+    in property <[string]> lan-udp-ports: [];
+    in-out property <string> new-lan-udp-port-input: "";
+    in property <bool> auto-allow-container-lan-ports: false;
+    in property <[DetectedPortItem]> detected-ports: [];
     in property <string> config-status-text: "";
     in property <bool> config-status-ok: true;
 
@@ -67,6 +78,14 @@ export component SettingsView inherits VerticalLayout {
     callback remove-tcp-port(string);
     callback add-udp-port(string);
     callback remove-udp-port(string);
+    callback add-lan-tcp-port(string);
+    callback remove-lan-tcp-port(string);
+    callback add-lan-udp-port(string);
+    callback remove-lan-udp-port(string);
+    callback set-auto-allow-container-lan(bool);
+    callback toggle-detected-lan-port(string, int, bool, bool);
+    callback activate-system();
+    callback request-deactivate-system();
     callback save-config();
     callback discard-config();
 
@@ -92,6 +111,72 @@ export component SettingsView inherits VerticalLayout {
         severity: "warn";
         title: "Config on Disk Differs From Running Daemon";
         body: "Reload daemon configs from Overview or save updated configuration to apply changes.";
+    }
+
+    // 0. Host System Activation (/etc/nftables.conf & services via pkexec vpn-setup)
+    GlassCard {
+        VerticalLayout {
+            padding: Theme.compact-density ? 13px : 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Host Firewall & System Activation (vpn-setup)";
+                    color: Theme.text-primary;
+                    font-size: Theme.base-font-size + 0.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    StatusPill {
+                        text: root.system-activated ? "Activated" : "Not Activated";
+                        dot-color: root.system-activated ? Theme.status-ok : Theme.status-warn;
+                    }
+                }
+            }
+
+            Text {
+                text: "Activates /etc/nftables.conf (table inet app_gate), wraps wheel desktop launchers, enables systemd units, or deactivates cleanly restoring pre-install host state (profiles stay untouched).";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                if !root.system-activated : MacButton {
+                    label: root.setup-busy ? "Activating…" : "Activate System (pkexec)";
+                    primary: true;
+                    enabled: !root.setup-busy && !root.admin-busy;
+                    clicked => { root.activate-system(); }
+                }
+                if root.system-activated : MacButton {
+                    label: root.setup-busy ? "Working…" : "Deactivate System (pkexec)";
+                    danger: true;
+                    enabled: !root.setup-busy && !root.admin-busy;
+                    clicked => { root.request-deactivate-system(); }
+                }
+            }
+
+            if root.setup-feedback != "" : Text {
+                text: root.setup-feedback;
+                color: root.setup-feedback-ok ? Theme.status-ok : Theme.status-err;
+                font-size: Theme.base-font-size - 0.5px;
+                wrap: word-wrap;
+            }
+        }
     }
 
     if root.config-error != "" || root.autostart-error != "" : AlertBanner {
@@ -373,6 +458,206 @@ export component SettingsView inherits VerticalLayout {
                     clicked => {
                         root.add-udp-port(root.new-udp-port-input);
                         root.new-udp-port-input = "";
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Dynamic LAN Inbound Container & Socket Discovery (RFC1918 IPv4 / ULA+Link-Local IPv6 only)
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Auto-Allow Published Container Ports on LAN";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Opt-in (default OFF): reconciles running Docker/Podman non-loopback published host ports into @lan_inbound_*_ports while host chain output stays strictly default-deny.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    MacSwitch {
+                        checked: root.auto-allow-container-lan-ports;
+                        enabled: !root.admin-busy;
+                        toggled(val) => { root.set-auto-allow-container-lan(val); }
+                    }
+                }
+            }
+
+            SectionHeader { text: "DETECTED LISTENING PORTS & CONTAINERS (LIVE)"; }
+
+            Text {
+                text: "Non-loopback TCP/UDP listeners discovered via ss & container sockets. Use Allow on LAN / Block to update validated rules (KDE Connect toggles 1714-1764 TCP/UDP + Direct autostart).";
+                color: Theme.text-secondary;
+                font-size: Theme.base-font-size - 1.5px;
+                wrap: word-wrap;
+            }
+
+            if root.detected-ports.length == 0 : Text {
+                text: "No non-loopback listening sockets or published container ports detected.";
+                color: Theme.text-muted;
+                font-size: Theme.base-font-size - 1px;
+                wrap: word-wrap;
+            }
+
+            for dp in root.detected-ports : Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.control-radius-px;
+                background: Theme.card-elevated-bg;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                HorizontalLayout {
+                    padding: 9px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: dp.title;
+                            color: Theme.text-primary;
+                            font-size: Theme.base-font-size - 0.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        if dp.detail != "" : Text {
+                            text: dp.detail;
+                            color: Theme.text-secondary;
+                            font-size: Theme.base-font-size - 1.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        StatusPill {
+                            text: dp.allowed-on-lan ? "LAN Allowed" : "LAN Blocked";
+                            dot-color: dp.allowed-on-lan ? Theme.status-ok : Theme.text-muted;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        MacButton {
+                            label: dp.allowed-on-lan ? "Block on LAN" : "Allow on LAN";
+                            compact: true;
+                            primary: !dp.allowed-on-lan;
+                            enabled: !root.admin-busy;
+                            clicked => {
+                                root.toggle-detected-lan-port(dp.proto, dp.port, dp.is-kdeconnect, dp.allowed-on-lan);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Manual custom LAN Inbound Ports (RFC1918 IPv4 / ULA+Link-Local IPv6 only)
+            SectionHeader { text: "ALLOWED LAN INBOUND TCP PORTS (PORT OR START-END RANGE, E.G. 22, 1714-1764)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                if root.lan-tcp-ports.length == 0 : Text {
+                    text: "None configured (strict inbound drop from physical LAN)";
+                    color: Theme.text-muted;
+                    font-size: Theme.base-font-size - 1px;
+                }
+                for p in root.lan-tcp-ports : MacChip {
+                    label: "LAN TCP " + p;
+                    remove-clicked => { root.remove-lan-tcp-port(p); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 190px;
+                    text <=> root.new-lan-tcp-port-input;
+                    placeholder: "e.g. 22 or 1714-1764";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-lan-tcp-port(txt);
+                        root.new-lan-tcp-port-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add LAN TCP";
+                    compact: true;
+                    enabled: root.new-lan-tcp-port-input != "";
+                    clicked => {
+                        root.add-lan-tcp-port(root.new-lan-tcp-port-input);
+                        root.new-lan-tcp-port-input = "";
+                    }
+                }
+            }
+
+            SectionHeader { text: "ALLOWED LAN INBOUND UDP PORTS (PORT OR START-END RANGE, E.G. 1714-1764, 51820)"; }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 6px;
+                alignment: start;
+
+                if root.lan-udp-ports.length == 0 : Text {
+                    text: "None configured (strict inbound drop from physical LAN)";
+                    color: Theme.text-muted;
+                    font-size: Theme.base-font-size - 1px;
+                }
+                for p in root.lan-udp-ports : MacChip {
+                    label: "LAN UDP " + p;
+                    remove-clicked => { root.remove-lan-udp-port(p); }
+                }
+            }
+
+            FlexboxLayout {
+                flex-direction: row;
+                flex-wrap: wrap;
+                spacing: 8px;
+                alignment: start;
+
+                GlassInput {
+                    width: 190px;
+                    text <=> root.new-lan-udp-port-input;
+                    placeholder: "e.g. 1714-1764";
+                    monospace: true;
+                    accepted(txt) => {
+                        root.add-lan-udp-port(txt);
+                        root.new-lan-udp-port-input = "";
+                    }
+                }
+                MacButton {
+                    label: "Add LAN UDP";
+                    compact: true;
+                    enabled: root.new-lan-udp-port-input != "";
+                    clicked => {
+                        root.add-lan-udp-port(root.new-lan-udp-port-input);
+                        root.new-lan-udp-port-input = "";
                     }
                 }
             }

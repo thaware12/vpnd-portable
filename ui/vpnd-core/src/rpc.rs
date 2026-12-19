@@ -1,13 +1,21 @@
-use crate::config::VpndConfig;
+use crate::config::{PortSpec, VpndConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/vpnd/vpnd.sock";
+pub const DEFAULT_PROFILES_META_PATH: &str = "/var/lib/vpnd/profiles-meta.json";
+pub const DEFAULT_PRE_INSTALL_STATE_PATH: &str = "/var/lib/vpnd/pre-install-state";
+pub const DEFAULT_NFTABLES_CONF_PATH: &str = "/etc/nftables.conf";
+pub const DEFAULT_DISABLED_NICS_PATH: &str = "/run/vpnd/disabled-nics.json";
+pub const DEFAULT_CFG_PATH: &str = "/etc/vpnd/config.json";
+pub const DEFAULT_AUTOSTART_PATH: &str = "/etc/vpnd/autostart.json";
+pub const DEFAULT_SERVICES_PATH: &str = "/etc/vpnd/services.json";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -150,6 +158,8 @@ pub struct PeerMeta {
     #[serde(default)]
     pub endpoint: Option<String>,
     #[serde(default)]
+    pub origin_host: String,
+    #[serde(default)]
     pub allowed_ips: Vec<String>,
     #[serde(default)]
     pub persistent_keepalive: Option<u16>,
@@ -174,7 +184,7 @@ pub struct TunnelStats {
 }
 
 /// Strictly sanitized WireGuard profile metadata (never holds PrivateKey or PresharedKey).
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProfileMeta {
     #[serde(default)]
     pub name: Option<String>,
@@ -195,6 +205,8 @@ pub struct ProfileMeta {
     #[serde(default)]
     pub has_preshared_key: bool,
     #[serde(default)]
+    pub origin_host: String,
+    #[serde(default)]
     pub endpoints_v4: Vec<EndpointAddr>,
     #[serde(default)]
     pub endpoints_v6: Vec<EndpointAddr>,
@@ -212,7 +224,7 @@ pub struct ProfileMeta {
     pub file_uid_ok: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProfilesSnapshot {
     pub ok: bool,
     #[serde(default)]
@@ -298,6 +310,10 @@ pub struct FirewallSetsDiag {
     pub lo_tcp_ports: Vec<u16>,
     #[serde(default)]
     pub lo_udp_ports: Vec<u16>,
+    #[serde(default)]
+    pub lan_inbound_tcp_ports: Vec<PortSpec>,
+    #[serde(default)]
+    pub lan_inbound_udp_ports: Vec<PortSpec>,
     #[serde(default)]
     pub direct_cgroups_count: usize,
     #[serde(default)]
@@ -426,6 +442,10 @@ pub struct HostLinkInfo {
     #[serde(default)]
     pub up: bool,
     #[serde(default)]
+    pub ipv4: Vec<String>,
+    #[serde(default)]
+    pub ipv6: Vec<String>,
+    #[serde(default)]
     pub label: String,
 }
 
@@ -451,6 +471,10 @@ pub struct ExternalVpnInfo {
     pub units: Vec<String>,
     #[serde(default)]
     pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub ipv4: Vec<String>,
+    #[serde(default)]
+    pub ipv6: Vec<String>,
     #[serde(default)]
     pub label: String,
 }
@@ -491,6 +515,34 @@ pub struct ContainerInfo {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct DetectedPortInfo {
+    #[serde(default)]
+    pub proto: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub cgroup: String,
+    #[serde(default)]
+    pub systemd_unit: String,
+    #[serde(default)]
+    pub container_name: String,
+    #[serde(default)]
+    pub container_runtime: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub is_kdeconnect: bool,
+    #[serde(default)]
+    pub allowed_on_lan: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExternalSnapshot {
     pub ok: bool,
@@ -503,6 +555,8 @@ pub struct ExternalSnapshot {
     #[serde(default)]
     pub default_routes: Vec<HostRouteInfo>,
     #[serde(default)]
+    pub host_lan_ips: Vec<HostLinkInfo>,
+    #[serde(default)]
     pub host_vpn_interfaces: Vec<HostLinkInfo>,
     #[serde(default)]
     pub external_vpns: Vec<ExternalVpnInfo>,
@@ -510,6 +564,8 @@ pub struct ExternalSnapshot {
     pub runtimes: BTreeMap<String, ContainerRuntimeInfo>,
     #[serde(default)]
     pub containers: Vec<ContainerInfo>,
+    #[serde(default)]
+    pub detected_ports: Vec<DetectedPortInfo>,
     #[serde(default)]
     pub bridges: Vec<HostLinkInfo>,
     #[serde(default)]
@@ -526,6 +582,20 @@ pub struct ServicePolicyInfo {
     pub policy: String,
     #[serde(default)]
     pub effective_target: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub external_direct_only: bool,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub preset_id: String,
+    #[serde(default)]
+    pub preset_label: String,
+    #[serde(default)]
+    pub preset_summary: String,
+    #[serde(default)]
+    pub recommended_policy: String,
     #[serde(default)]
     pub active_state: String,
     #[serde(default)]
@@ -589,6 +659,26 @@ pub struct SystemCriticalServiceInfo {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct AppPresetInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub units: Vec<String>,
+    #[serde(default)]
+    pub lan_tcp: Vec<PortSpec>,
+    #[serde(default)]
+    pub lan_udp: Vec<PortSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ServicesSnapshot {
     pub ok: bool,
     #[serde(default)]
@@ -598,11 +688,15 @@ pub struct ServicesSnapshot {
     #[serde(default)]
     pub system_critical_label: String,
     #[serde(default)]
+    pub external_direct_only_label: String,
+    #[serde(default)]
     pub effective_global: String,
     #[serde(default)]
     pub services: Vec<ServicePolicyInfo>,
     #[serde(default)]
     pub system_critical: Vec<SystemCriticalServiceInfo>,
+    #[serde(default)]
+    pub app_presets: Vec<AppPresetInfo>,
     #[serde(default)]
     pub external_observed_count: u64,
     #[serde(default)]
@@ -797,10 +891,258 @@ impl VpndClient {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct OfflineProfilesCache {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_ts: u64,
+    #[serde(default)]
+    pub profiles: Vec<ProfileMeta>,
+    #[serde(default)]
+    pub profile_errors: Vec<String>,
+}
+
+/// Reads the sanitized `/var/lib/vpnd/profiles-meta.json` cache (zero PrivateKey exposure)
+/// so imported profiles display immediately while `vpnd` is offline or unactivated.
+pub fn read_offline_profiles_cache() -> Option<OfflineProfilesCache> {
+    read_offline_profiles_cache_at(Path::new(DEFAULT_PROFILES_META_PATH))
+}
+
+pub fn read_offline_profiles_cache_at(path: &Path) -> Option<OfflineProfilesCache> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Reads readable offline config/autostart/services files when the daemon socket is down.
+pub fn read_offline_config_files() -> (
+    Option<VpndConfig>,
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+) {
+    read_offline_config_files_at(
+        Path::new(DEFAULT_CFG_PATH),
+        Path::new(DEFAULT_AUTOSTART_PATH),
+        Path::new(DEFAULT_SERVICES_PATH),
+    )
+}
+
+pub fn read_offline_config_files_at(
+    cfg_path: &Path,
+    autostart_path: &Path,
+    services_path: &Path,
+) -> (
+    Option<VpndConfig>,
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+) {
+    let cfg = std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<VpndConfig>(&s).ok())
+        .and_then(|c| c.validate_and_normalize().ok());
+    let autostart = std::fs::read_to_string(autostart_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default();
+    let services = std::fs::read_to_string(services_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default();
+    (cfg, autostart, services)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemActivationState {
+    pub activated: bool,
+    pub pre_install_state_exists: bool,
+    pub nftables_conf_activated: bool,
+    pub disabled_nics_exists: bool,
+}
+
+/// Checks whether vpnd host integration has been activated (pure unprivileged read-only inspection).
+pub fn probe_system_activation_state() -> SystemActivationState {
+    probe_system_activation_state_at(
+        Path::new(DEFAULT_PRE_INSTALL_STATE_PATH),
+        Path::new(DEFAULT_NFTABLES_CONF_PATH),
+        Path::new(DEFAULT_DISABLED_NICS_PATH),
+    )
+}
+
+pub fn probe_system_activation_state_at(
+    pre_state_path: &Path,
+    nft_conf_path: &Path,
+    disabled_nics_path: &Path,
+) -> SystemActivationState {
+    let pre_install_state_exists = std::fs::symlink_metadata(pre_state_path).is_ok();
+    let disabled_nics_exists = std::fs::symlink_metadata(disabled_nics_path).is_ok();
+    let nftables_conf_activated = std::fs::read_to_string(nft_conf_path)
+        .map(|s| s.contains("table inet app_gate"))
+        .unwrap_or(false);
+    SystemActivationState {
+        activated: pre_install_state_exists || nftables_conf_activated || disabled_nics_exists,
+        pre_install_state_exists,
+        nftables_conf_activated,
+        disabled_nics_exists,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalNetworkIpsSnapshot {
+    pub host_lan_ips: Vec<HostLinkInfo>,
+    pub host_vpn_interfaces: Vec<HostLinkInfo>,
+}
+
+/// Unprivileged fallback probe of live host LAN and mesh/tunnel interface IPs via `ip -j`.
+pub fn probe_local_network_ips() -> LocalNetworkIpsSnapshot {
+    let mut out = LocalNetworkIpsSnapshot::default();
+    let Ok(link_out) = Command::new("ip")
+        .args(["-d", "-j", "link", "show"])
+        .output()
+    else {
+        return out;
+    };
+    let Ok(addr_out) = Command::new("ip").args(["-j", "addr", "show"]).output() else {
+        return out;
+    };
+    if !link_out.status.success() || !addr_out.status.success() {
+        return out;
+    }
+
+    let links: Vec<Value> = serde_json::from_slice(&link_out.stdout).unwrap_or_default();
+    let addrs: Vec<Value> = serde_json::from_slice(&addr_out.stdout).unwrap_or_default();
+
+    let mut addr_map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for iface in addrs {
+        let Some(ifname) = iface.get("ifname").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        if let Some(list) = iface.get("addr_info").and_then(Value::as_array) {
+            for a in list {
+                let Some(local) = a.get("local").and_then(Value::as_str) else {
+                    continue;
+                };
+                let fam = a.get("family").and_then(Value::as_str).unwrap_or("");
+                let scope = a.get("scope").and_then(Value::as_str).unwrap_or("");
+                if scope == "host" {
+                    continue;
+                }
+                if fam == "inet" {
+                    let s = local.to_owned();
+                    if !v4.contains(&s) {
+                        v4.push(s);
+                    }
+                } else if fam == "inet6" {
+                    if scope == "link"
+                        && !ifname.starts_with("wt")
+                        && !ifname.starts_with("tailscale")
+                        && !ifname.starts_with("zt")
+                        && !ifname.starts_with("nebula")
+                    {
+                        continue;
+                    }
+                    let s = local.to_owned();
+                    if !v6.contains(&s) {
+                        v6.push(s);
+                    }
+                }
+            }
+        }
+        addr_map.insert(ifname.to_owned(), (v4, v6));
+    }
+
+    for item in links {
+        let Some(ifname) = item.get("ifname").and_then(Value::as_str) else {
+            continue;
+        };
+        if ifname == "lo" {
+            continue;
+        }
+        let kind = item
+            .get("linkinfo")
+            .and_then(|li| li.get("info_kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let operstate = item
+            .get("operstate")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_owned();
+        let flags: Vec<&str> = item
+            .get("flags")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if flags.contains(&"LOOPBACK") {
+            continue;
+        }
+        let up = flags.contains(&"UP");
+        let (v4, v6) = addr_map.get(ifname).cloned().unwrap_or_default();
+
+        let is_bridge = ifname == "docker0"
+            || ["br-", "podman", "cni-", "virbr", "incusbr", "lxcbr"]
+                .iter()
+                .any(|p| ifname.starts_with(p))
+            || matches!(kind.as_str(), "bridge" | "veth")
+            || ifname.starts_with("veth");
+        let is_vpn = !is_bridge
+            && (matches!(kind.as_str(), "wireguard" | "tun" | "tap")
+                || [
+                    "wg",
+                    "tun",
+                    "tap",
+                    "tailscale",
+                    "wt",
+                    "nb-",
+                    "zt",
+                    "nebula",
+                    "proton",
+                    "mullvad",
+                    "nordlynx",
+                    "ppp",
+                ]
+                .iter()
+                .any(|p| ifname.starts_with(p)));
+
+        if is_vpn {
+            out.host_vpn_interfaces.push(HostLinkInfo {
+                ifname: ifname.to_owned(),
+                kind: if kind.is_empty() {
+                    "tunnel".to_owned()
+                } else {
+                    kind
+                },
+                operstate,
+                up,
+                ipv4: v4,
+                ipv6: v6,
+                label: crate::config::SEPARATED_SERVICE_LABEL.to_owned(),
+            });
+        } else if !is_bridge && (!v4.is_empty() || !v6.is_empty()) {
+            out.host_lan_ips.push(HostLinkInfo {
+                ifname: ifname.to_owned(),
+                kind: if kind.is_empty() {
+                    "ether".to_owned()
+                } else {
+                    kind
+                },
+                operstate,
+                up,
+                ipv4: v4,
+                ipv6: v6,
+                label: String::new(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EmergencyNicScope, SingleInstancePolicy};
+    use crate::config::{EmergencyNicScope, SingleInstancePolicy, format_port_spec_list};
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -902,6 +1244,17 @@ mod tests {
                         "warning": {"active": true, "severity": "warning", "message": "Tailscale owns default", "interfaces": ["tailscale0"], "routes": []},
                         "external_vpns": [{"tool": "tailscale", "name": "Tailscale", "installed": true, "active": true, "interfaces": ["tailscale0"], "label": "Separated · Not routed by vpnd"}],
                         "containers": [{"runtime": "docker", "id": "abc", "name": "gluetun", "image": "qmcgaw/gluetun", "state": "running", "is_gluetun": true, "label": "Separated · Not routed by vpnd"}],
+                        "detected_ports": [{
+                            "proto": "tcp",
+                            "port": 9090,
+                            "bind_addr": "0.0.0.0",
+                            "process": "docker-proxy",
+                            "container_name": "gluetun",
+                            "container_runtime": "docker",
+                            "source": "host+container",
+                            "is_kdeconnect": false,
+                            "allowed_on_lan": false
+                        }],
                         "runtimes": {"docker": {"installed": true, "active": true, "service_state": "active"}},
                         "veth_count": 1
                     }),
@@ -988,6 +1341,8 @@ mod tests {
         assert!(ext.external_vpn_owns_default_route);
         assert!(ext.containers[0].is_gluetun);
         assert_eq!(ext.external_vpns[0].name, "Tailscale");
+        assert_eq!(ext.detected_ports.len(), 1);
+        assert_eq!(ext.detected_ports[0].container_name, "gluetun");
 
         let svcs = client.get_services().unwrap();
         assert!(svcs.ebpf_active);
@@ -1001,5 +1356,85 @@ mod tests {
         srv.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn reads_offline_profile_cache_config_and_activation_probes() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vpnd-core-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let meta_path = tmp_dir.join("profiles-meta.json");
+        std::fs::write(
+            &meta_path,
+            serde_json::json!({
+                "version": 1,
+                "updated_ts": 123456,
+                "profiles": [{
+                    "name": "warp",
+                    "hash": "deadbeef",
+                    "addresses": ["172.16.0.2/32"],
+                    "dns": ["1.1.1.1"],
+                    "mtu": 1280,
+                    "has_private_key": true,
+                    "origin_host": "engage.cloudflareclient.com",
+                    "endpoints_v4": [{"ip": "162.159.192.1", "port": 2408}],
+                    "endpoints_v6": [],
+                    "peers": [{"endpoint": "162.159.192.1:2408", "origin_host": "engage.cloudflareclient.com"}],
+                    "file_mode": "0600",
+                    "file_uid_ok": true
+                }],
+                "profile_errors": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cached = read_offline_profiles_cache_at(&meta_path).unwrap();
+        assert_eq!(cached.profiles.len(), 1);
+        assert_eq!(cached.profiles[0].name.as_deref(), Some("warp"));
+        assert_eq!(
+            cached.profiles[0].origin_host,
+            "engage.cloudflareclient.com"
+        );
+        assert_eq!(
+            cached.profiles[0].peers[0].origin_host,
+            "engage.cloudflareclient.com"
+        );
+
+        let cfg_path = tmp_dir.join("config.json");
+        let auto_path = tmp_dir.join("autostart.json");
+        let svc_path = tmp_dir.join("services.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"direct_dns":["1.1.1.1"],"lan_inbound_tcp_ports":[8080,"1714-1764"],"lan_inbound_udp_ports":["1714-1764"]}"#,
+        )
+        .unwrap();
+        std::fs::write(&auto_path, r#"{"kdeconnectd":"direct"}"#).unwrap();
+        std::fs::write(&svc_path, r#"{"docker.service":"direct"}"#).unwrap();
+        let (cfg, auto, svcs) = read_offline_config_files_at(&cfg_path, &auto_path, &svc_path);
+        let cfg = cfg.unwrap();
+        assert_eq!(
+            format_port_spec_list(&cfg.lan_inbound_tcp_ports),
+            "1714-1764, 8080"
+        );
+        assert_eq!(auto.get("kdeconnectd").map(String::as_str), Some("direct"));
+        assert_eq!(
+            svcs.get("docker.service").map(String::as_str),
+            Some("direct")
+        );
+
+        let pre_state = tmp_dir.join("pre-install-state");
+        let nft_conf = tmp_dir.join("nftables.conf");
+        let disabled_nics = tmp_dir.join("disabled-nics.json");
+        let inactive = probe_system_activation_state_at(&pre_state, &nft_conf, &disabled_nics);
+        assert!(!inactive.activated);
+
+        std::fs::write(&nft_conf, "table inet app_gate { }").unwrap();
+        let active = probe_system_activation_state_at(&pre_state, &nft_conf, &disabled_nics);
+        assert!(active.activated);
+        assert!(active.nftables_conf_activated);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

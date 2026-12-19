@@ -4492,7 +4492,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpnd-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "vpnd-manager"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "rfd",
  "slint",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "vpnd-tray"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "ksni",
  "vpnd-core",
