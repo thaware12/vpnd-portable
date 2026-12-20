@@ -304,7 +304,9 @@ export component ProfilesView inherits VerticalLayout {
                 border-radius: Theme.control-radius-px;
                 background: Theme.card-elevated-bg;
                 border-width: 1px;
-                border-color: prof.is-global-route ? Theme.accent.with-alpha(0.55) : Theme.border-subtle;
+                border-color: prof.endpoint-stale
+                    ? Theme.status-warn.with-alpha(0.60)
+                    : (prof.is-global-route ? Theme.accent.with-alpha(0.55) : Theme.border-subtle);
 
                 VerticalLayout {
                     padding: 13px;
@@ -358,6 +360,10 @@ export component ProfilesView inherits VerticalLayout {
                         alignment: start;
                         spacing: 6px;
 
+                        if prof.endpoint-stale : StatusPill {
+                            text: "Endpoint Stale";
+                            dot-color: Theme.status-warn;
+                        }
                         if prof.offline-only : StatusPill {
                             text: "Offline — activate to connect";
                             dot-color: Theme.status-warn;
@@ -373,6 +379,42 @@ export component ProfilesView inherits VerticalLayout {
                         StatusPill {
                             text: prof.file-status;
                             dot-color: prof.file-ok ? Theme.status-ok : Theme.status-warn;
+                        }
+                    }
+
+                    if prof.endpoint-stale : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.control-radius-px;
+                        background: Theme.status-warn.with-alpha(Theme.is-dark ? 0.14 : 0.10);
+                        border-width: 1px;
+                        border-color: Theme.status-warn.with-alpha(Theme.is-dark ? 0.45 : 0.38);
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            Text {
+                                text: prof.stale-reason != ""
+                                    ? prof.stale-reason
+                                    : "WireGuard handshake is stale or missing while traffic is active — endpoint may have rotated.";
+                                color: Theme.text-primary;
+                                font-size: Theme.base-font-size - 0.5px;
+                                wrap: word-wrap;
+                            }
+
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                alignment: start;
+                                spacing: 8px;
+
+                                MacButton {
+                                    label: root.admin-busy ? "Re-resolving…" : "Endpoint may have rotated — Re-resolve Endpoint";
+                                    compact: true;
+                                    enabled: !root.admin-busy;
+                                    clicked => { root.reresolve-profile(prof.name); }
+                                }
+                            }
                         }
                     }
 

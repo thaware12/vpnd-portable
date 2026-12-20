@@ -1228,6 +1228,219 @@ class Phase1VpnAdminTests(unittest.TestCase):
                 pass
             th.join(timeout=2.0)
 
+    def test_v321_notify_config_and_stale_endpoint_heuristics(self):
+        # 1) notify_blocked_services defaults True and validates strictly bool
+        norm_def = vpnd.validate_config_payload({"direct_dns": ["1.1.1.1"]}, allow_unknown=False)
+        self.assertTrue(norm_def["notify_blocked_services"])
+        norm_false = vpnd.validate_config_payload(
+            {"direct_dns": ["1.1.1.1"], "notify_blocked_services": False},
+            allow_unknown=False,
+        )
+        self.assertFalse(norm_false["notify_blocked_services"])
+        with self.assertRaises(ValueError):
+            vpnd.validate_config_payload({"notify_blocked_services": "yes"}, allow_unknown=False)
+
+        # 2) Pure heuristic matrix
+        # Missing origin_host -> never stale
+        self.assertEqual(
+            vpnd.evaluate_endpoint_staleness(
+                origin_host="",
+                master_on=True,
+                uplink_up=True,
+                ns_active=True,
+                wg_ok=True,
+                grace_elapsed=True,
+                has_active_units=True,
+                recent_tx_activity=True,
+                handshake_age_s=None,
+            ),
+            (False, ""),
+        )
+        # Grace period not elapsed -> never stale
+        self.assertEqual(
+            vpnd.evaluate_endpoint_staleness(
+                origin_host="edge.example.test",
+                master_on=True,
+                uplink_up=True,
+                ns_active=True,
+                wg_ok=True,
+                grace_elapsed=False,
+                has_active_units=True,
+                recent_tx_activity=True,
+                handshake_age_s=300,
+            ),
+            (False, ""),
+        )
+        # Idle profile (no active units & no recent tx) -> never stale
+        self.assertEqual(
+            vpnd.evaluate_endpoint_staleness(
+                origin_host="edge.example.test",
+                master_on=True,
+                uplink_up=True,
+                ns_active=True,
+                wg_ok=True,
+                grace_elapsed=True,
+                has_active_units=False,
+                recent_tx_activity=False,
+                handshake_age_s=300,
+            ),
+            (False, ""),
+        )
+        # Uplink down -> never stale
+        self.assertEqual(
+            vpnd.evaluate_endpoint_staleness(
+                origin_host="edge.example.test",
+                master_on=True,
+                uplink_up=False,
+                ns_active=True,
+                wg_ok=True,
+                grace_elapsed=True,
+                has_active_units=True,
+                recent_tx_activity=True,
+                handshake_age_s=300,
+            ),
+            (False, ""),
+        )
+        # Handshake fresh (<= 180s) -> never stale
+        self.assertEqual(
+            vpnd.evaluate_endpoint_staleness(
+                origin_host="edge.example.test",
+                master_on=True,
+                uplink_up=True,
+                ns_active=True,
+                wg_ok=True,
+                grace_elapsed=True,
+                has_active_units=True,
+                recent_tx_activity=True,
+                handshake_age_s=180,
+            ),
+            (False, ""),
+        )
+        # Stale > 180s with origin_host + active units -> stale
+        st_old, reason_old = vpnd.evaluate_endpoint_staleness(
+            origin_host="edge.example.test",
+            master_on=True,
+            uplink_up=True,
+            ns_active=True,
+            wg_ok=True,
+            grace_elapsed=True,
+            has_active_units=False,
+            recent_tx_activity=True,
+            handshake_age_s=181,
+        )
+        self.assertTrue(st_old)
+        self.assertIn("181s ago", reason_old)
+        self.assertIn("edge.example.test", reason_old)
+
+        # Missing handshake (0 / None) with active units -> stale
+        st_zero, reason_zero = vpnd.evaluate_endpoint_staleness(
+            origin_host="edge.example.test",
+            master_on=True,
+            uplink_up=True,
+            ns_active=True,
+            wg_ok=True,
+            grace_elapsed=True,
+            has_active_units=True,
+            recent_tx_activity=False,
+            handshake_age_s=None,
+        )
+        self.assertTrue(st_zero)
+        self.assertIn("No WireGuard handshake", reason_zero)
+
+        # 3) End-to-end get_profiles_snapshot heuristics without any DNS lookups
+        priv_k, _ = _gen_wg_pair()
+        _, pub_k = _gen_wg_pair()
+        host_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {priv_k}\n"
+            "Address = 10.77.0.2/32\n"
+            "DNS = 10.77.0.1\n\n"
+            "[Peer]\n"
+            f"PublicKey = {pub_k}\n"
+            "# vpnd-origin-host: dynamic.example.test\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+            "Endpoint = 198.51.100.77:51820\n"
+        )
+        prof_parsed = vpnd.parse_wg_conf_text("dyn", host_conf, strict=True)
+        d = vpnd.VPNDaemon.__new__(vpnd.VPNDaemon)
+        d.lock = threading.RLock()
+        d.started_monotonic = time.monotonic() - 120.0
+        d.sets_initialized = True
+        d.config = dict(vpnd.CONFIG_DEFAULTS)
+        d.state = {**vpnd.DEFAULT_STATE, "global_enabled": True, "global_route": "dyn"}
+        d.profiles = {"dyn": prof_parsed}
+        d.profile_errors = []
+        d.current_profile_ns = {"dyn": "ns-dyn-g1"}
+        d.netns_meta = {"ns-dyn-g1": {"profile": "dyn", "gen": 1, "created_ts": int(time.time()) - 120}}
+        d._ns_created_monotonic = {"ns-dyn-g1": time.monotonic() - 120.0}
+        d._wg_tx_tracker = {}
+        d._last_wg_dump_ok = {}
+        d._last_netlink_refresh_monotonic = 0.0
+        d.active_units = {}
+
+        master_on = {
+            "master_state": {"state": "on", "reason": "ok"},
+            "system_activated": True,
+            "bypass_exists": False,
+            "pending_disabled_nics": [],
+        }
+        master_off = {
+            "master_state": {"state": "off", "reason": "bypass"},
+            "system_activated": True,
+            "bypass_exists": True,
+            "pending_disabled_nics": [],
+        }
+
+        with (
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(vpnd, "read_master_state_snapshot", return_value=master_on),
+            mock.patch.object(vpnd, "resolve_hostname_to_ip", side_effect=AssertionError("DNS must never run")),
+            mock.patch.object(d, "resolve_endpoint_host", side_effect=AssertionError("DNS must never run")),
+            mock.patch.object(d, "reconstruct_active_units", return_value={}),
+            mock.patch.object(d, "_netns_has_pids", return_value=False),
+            mock.patch.object(d, "_host_has_active_default_route", return_value=True),
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 240, "rx_bytes": 100, "tx_bytes": 200}),
+        ):
+            # Idle profile (no active units, first-seen established handshake with static tx) -> NOT stale
+            snap_idle = d.get_profiles_snapshot()
+            self.assertFalse(snap_idle["profiles"][0]["endpoint_stale"])
+
+        # Recent tx increase with handshake > 180s -> stale
+        with (
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(vpnd, "read_master_state_snapshot", return_value=master_on),
+            mock.patch.object(vpnd, "resolve_hostname_to_ip", side_effect=AssertionError("DNS must never run")),
+            mock.patch.object(d, "reconstruct_active_units", return_value={}),
+            mock.patch.object(d, "_netns_has_pids", return_value=False),
+            mock.patch.object(d, "_host_has_active_default_route", return_value=True),
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 240, "rx_bytes": 100, "tx_bytes": 450}),
+        ):
+            snap_tx = d.get_profiles_snapshot()
+            self.assertTrue(snap_tx["profiles"][0]["endpoint_stale"])
+            self.assertIn("240s ago", snap_tx["profiles"][0]["stale_reason"])
+
+        # Master OFF -> NOT stale even with active tx
+        with (
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(vpnd, "read_master_state_snapshot", return_value=master_off),
+            mock.patch.object(vpnd, "resolve_hostname_to_ip", side_effect=AssertionError("DNS must never run")),
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": 240, "rx_bytes": 100, "tx_bytes": 700}),
+        ):
+            snap_off = d.get_profiles_snapshot()
+            self.assertFalse(snap_off["profiles"][0]["endpoint_stale"])
+
+        # Grace period (<45s) -> NOT stale
+        d._ns_created_monotonic["ns-dyn-g1"] = time.monotonic() - 10.0
+        with (
+            mock.patch.object(vpnd, "PROFILES_DIR", self.prof_dir),
+            mock.patch.object(vpnd, "read_master_state_snapshot", return_value=master_on),
+            mock.patch.object(d, "reconstruct_active_units", return_value={"u1": {"ns": "ns-dyn-g1", "route": "dyn"}}),
+            mock.patch.object(d, "_host_has_active_default_route", return_value=True),
+            mock.patch.object(d, "_read_wg_stats", return_value={"handshake_age_s": None, "rx_bytes": 0, "tx_bytes": 512}),
+        ):
+            snap_grace = d.get_profiles_snapshot()
+            self.assertFalse(snap_grace["profiles"][0]["endpoint_stale"])
+
 
 def run_live_integration() -> int:
     """Live integration verification against installed vpn-admin, 50-vpnd-admin.rules, and vpnd.sock."""

@@ -439,9 +439,16 @@ CONFIG_DEFAULTS = {
     "lan_inbound_tcp_ports": [],
     "lan_inbound_udp_ports": [],
     "auto_allow_container_lan_ports": False,
+    "notify_blocked_services": True,
     "terminal": "",
     "emergency_nic_scope": "all_non_loopback",
 }
+
+TRANSIENT_SELFTEST_PREFIXES = ("vpn-selftest", "vpnd-selftest", "selftest-")
+WG_STALE_HANDSHAKE_SECONDS = 180
+WG_STALE_GRACE_SECONDS = 45
+WG_RECENT_TX_WINDOW_SECONDS = 120
+MAX_RECENT_BLOCKED_SERVICES = 16
 
 DEFAULT_STATE = {
     "global_enabled": False,
@@ -1166,6 +1173,8 @@ def sanitize_profile_meta(
     tunnel: dict | None = None,
     file_mode: str | None = None,
     file_uid_ok: bool | None = None,
+    endpoint_stale: bool = False,
+    stale_reason: str = "",
 ) -> dict:
     """Return strictly allowlisted profile metadata with PrivateKey/PresharedKey omitted."""
     peers_source = prof.get("sanitized_peers") or [
@@ -1210,7 +1219,44 @@ def sanitize_profile_meta(
         "tunnel": tunnel,
         "file_mode": file_mode,
         "file_uid_ok": file_uid_ok,
+        "endpoint_stale": bool(endpoint_stale),
+        "stale_reason": str(stale_reason or ""),
     }
+
+
+def evaluate_endpoint_staleness(
+    *,
+    origin_host: str,
+    master_on: bool,
+    uplink_up: bool,
+    ns_active: bool,
+    wg_ok: bool,
+    grace_elapsed: bool,
+    has_active_units: bool,
+    recent_tx_activity: bool,
+    handshake_age_s: int | None,
+    stale_threshold_s: int = WG_STALE_HANDSHAKE_SECONDS,
+) -> tuple[bool, str]:
+    """Return (endpoint_stale, stale_reason) using pure telemetry without background DNS."""
+    if not origin_host:
+        return False, ""
+    if not master_on or not uplink_up or not ns_active or not wg_ok:
+        return False, ""
+    if not grace_elapsed:
+        return False, ""
+    if not (has_active_units or recent_tx_activity):
+        return False, ""
+    if handshake_age_s is None:
+        return (
+            True,
+            f"No WireGuard handshake for {origin_host} while traffic is active — endpoint IP may have rotated",
+        )
+    if handshake_age_s > stale_threshold_s:
+        return (
+            True,
+            f"Last WireGuard handshake was {handshake_age_s}s ago for {origin_host} — endpoint IP may have rotated",
+        )
+    return False, ""
 
 
 def sync_profiles_meta_cache(
@@ -1393,6 +1439,10 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
     if not isinstance(auto_allow_container_lan, bool):
         raise ValueError("auto_allow_container_lan_ports must be a boolean")
 
+    notify_blocked = merged.get("notify_blocked_services", True)
+    if not isinstance(notify_blocked, bool):
+        raise ValueError("notify_blocked_services must be a boolean")
+
     raw_term = merged["terminal"]
     if raw_term is None:
         term_out = ""
@@ -1425,6 +1475,7 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
         "lan_inbound_tcp_ports": lan_tcp,
         "lan_inbound_udp_ports": lan_udp,
         "auto_allow_container_lan_ports": auto_allow_container_lan,
+        "notify_blocked_services": notify_blocked,
         "terminal": term_out,
         "emergency_nic_scope": nic_scope,
     }
@@ -1503,6 +1554,28 @@ def classify_service_unit(unit: str, *, resolve_systemd: bool = True) -> str:
         if prio in classes:
             return prio
     return "controllable"
+
+
+def is_transient_selftest_unit(unit: str) -> bool:
+    """Return True for transient selftest units that must never trigger desktop alerts."""
+    return str(unit or "").strip().lower().startswith(TRANSIENT_SELFTEST_PREFIXES)
+
+
+def is_alertable_blocked_service(
+    unit: str,
+    *,
+    category: str | None = None,
+    configured_policies: dict | None = None,
+) -> bool:
+    """Return True only for unconfigured, non-critical, non-selftest controllable services."""
+    if not unit or is_transient_selftest_unit(unit):
+        return False
+    cls = category or classify_service_unit(unit, resolve_systemd=False)
+    if cls != "controllable":
+        return False
+    if configured_policies and unit in configured_policies:
+        return False
+    return True
 
 
 def extract_system_service_from_cgroup(cg_rel: str) -> tuple[str, str, int] | None:
@@ -1744,6 +1817,12 @@ class VPNDaemon:
         self._ebpf_monitor = None
         self._ebpf_active = False
         self._ebpf_error = None
+        self._blocked_alert_seq = 0
+        self._session_blocked_alerts = {}
+        self._ns_created_monotonic = {}
+        self._wg_tx_tracker = {}
+        self._last_wg_dump_ok = {}
+        self._last_netlink_refresh_monotonic = 0.0
         self.external_services_observed = set()
         self.dns_gen = self._init_dns_gen_counter()
         self.direct_cgroup_level = None
@@ -2465,12 +2544,21 @@ class VPNDaemon:
             "profile": name,
             "gen": gen,
             "hash": prof["hash"],
+            "created_ts": int(time.time()),
             "addresses": prof["addresses"],
             "dns": prof["dns"],
             "endpoints_v4": prof["endpoints_v4"],
             "endpoints_v6": prof["endpoints_v6"],
             "peers": prof["peers"],
         }
+        ns_created_map = getattr(self, "_ns_created_monotonic", None)
+        if ns_created_map is None:
+            ns_created_map = {}
+            self._ns_created_monotonic = ns_created_map
+        ns_created_map[ns] = time.monotonic()
+        tx_tracker = getattr(self, "_wg_tx_tracker", None)
+        if tx_tracker is not None:
+            tx_tracker.pop(ns, None)
         self._save_netns_meta()
         return ns
 
@@ -3391,6 +3479,13 @@ class VPNDaemon:
 
                 if reused:
                     new_current[name] = reused
+                    ns_created_map = getattr(self, "_ns_created_monotonic", None)
+                    if ns_created_map is None:
+                        ns_created_map = {}
+                        self._ns_created_monotonic = ns_created_map
+                    ns_created_map.setdefault(
+                        reused, getattr(self, "started_monotonic", time.monotonic())
+                    )
                 else:
                     self.netns_meta[f"ns-{name}-g{next_gen}"] = {
                         "profile": name,
@@ -3404,6 +3499,17 @@ class VPNDaemon:
 
             self.current_profile_ns = new_current
             self._cleanup_unused_vpn_netns()
+            session_alerts = getattr(self, "_session_blocked_alerts", None)
+            if isinstance(session_alerts, dict):
+                for pol_unit in list(self.service_policies.keys()):
+                    session_alerts.pop(pol_unit, None)
+            active_ns_vals = set(new_current.values())
+            for attr_name in ("_ns_created_monotonic", "_wg_tx_tracker", "_last_wg_dump_ok"):
+                m_obj = getattr(self, attr_name, None)
+                if isinstance(m_obj, dict):
+                    for old_ns in list(m_obj.keys()):
+                        if old_ns not in active_ns_vals:
+                            m_obj.pop(old_ns, None)
             self._ensure_nft_endpoints()
             self.sets_initialized = True
             issues = self.reconcile_runtime(resync_direct=True)
@@ -3588,8 +3694,14 @@ class VPNDaemon:
 
     def _read_wg_stats(self, ns: str) -> dict:
         dump = _run_probe(["ip", "netns", "exec", ns, "wg", "show", "wg0", "dump"], timeout=2.0)
+        dump_ok = bool(dump is not None and dump.returncode == 0)
+        dump_map = getattr(self, "_last_wg_dump_ok", None)
+        if dump_map is None:
+            dump_map = {}
+            self._last_wg_dump_ok = dump_map
+        dump_map[ns] = dump_ok
         handshake, rx, tx = 0, 0, 0
-        if dump is not None and dump.returncode == 0:
+        if dump_ok:
             for line in dump.stdout.splitlines()[1:]:
                 cols = line.split("\t")
                 if len(cols) >= 7:
@@ -3604,6 +3716,62 @@ class VPNDaemon:
             "rx_bytes": rx,
             "tx_bytes": tx,
         }
+
+    def _host_has_active_default_route(self) -> bool:
+        for family_flag in ("-4", "-6"):
+            res = _run_probe(["ip", "-j", family_flag, "route", "show", "default"], timeout=1.5)
+            if res is None or res.returncode != 0:
+                continue
+            try:
+                routes = json.loads(res.stdout)
+            except Exception:
+                continue
+            if not isinstance(routes, list):
+                continue
+            for rt in routes:
+                if not isinstance(rt, dict):
+                    continue
+                dev = str(rt.get("dev") or "")
+                rtype = str(rt.get("type") or "unicast")
+                if dev and dev != "lo" and rtype not in ("blackhole", "unreachable", "prohibit"):
+                    return True
+        return False
+
+    def _update_wg_tx_activity(
+        self, ns: str, tx_bytes: int, handshake_age_s: int | None, now_mono: float
+    ) -> bool:
+        tracker = getattr(self, "_wg_tx_tracker", None)
+        if tracker is None:
+            tracker = {}
+            self._wg_tx_tracker = tracker
+        rec = tracker.get(ns)
+        if rec is None:
+            last_change = now_mono if (handshake_age_s is None and tx_bytes > 0) else None
+            tracker[ns] = {"last_tx": tx_bytes, "last_change": last_change}
+            return last_change is not None
+        if tx_bytes > rec["last_tx"]:
+            rec["last_tx"] = tx_bytes
+            rec["last_change"] = now_mono
+        elif tx_bytes < rec["last_tx"]:
+            rec["last_tx"] = tx_bytes
+            rec["last_change"] = now_mono if (handshake_age_s is None and tx_bytes > 0) else None
+        last_change = rec["last_change"]
+        return last_change is not None and (now_mono - last_change) <= WG_RECENT_TX_WINDOW_SECONDS
+
+    def _namespace_grace_elapsed(self, ns: str, now_mono: float, now_wall: float) -> bool:
+        started_mono = getattr(self, "started_monotonic", now_mono - WG_STALE_GRACE_SECONDS)
+        if (now_mono - started_mono) < WG_STALE_GRACE_SECONDS:
+            return False
+        last_nl = getattr(self, "_last_netlink_refresh_monotonic", 0.0)
+        if last_nl and (now_mono - last_nl) < WG_STALE_GRACE_SECONDS:
+            return False
+        ns_created = getattr(self, "_ns_created_monotonic", {}).get(ns)
+        if ns_created is not None:
+            return (now_mono - ns_created) >= WG_STALE_GRACE_SECONDS
+        created_ts = (getattr(self, "netns_meta", {}).get(ns) or {}).get("created_ts")
+        if isinstance(created_ts, (int, float)) and created_ts > 0:
+            return (now_wall - float(created_ts)) >= WG_STALE_GRACE_SECONDS
+        return True
 
     def get_details(self):
         self.reconstruct_active_units()
@@ -3669,14 +3837,94 @@ class VPNDaemon:
             prof_errors = list(self.profile_errors)
             global_route = self.state.get("global_route")
             eff_global = self.resolve_effective_route("global")
+            sets_init = bool(getattr(self, "sets_initialized", False))
+            active_units_snap = dict(getattr(self, "active_units", {}))
         loaded_hashes = {name: prof["hash"] for name, prof in profs.items()}
         pending_reload = self._compute_pending_profile_reload(loaded_hashes)
-        items = []
+        now_mono = time.monotonic()
+        now_wall = time.time()
+
+        raw_entries = []
+        needs_uplink_check = False
         for name in sorted(profs.keys()):
             prof = profs[name]
             ns = cur_ns.get(name)
             tun = self._read_wg_stats(ns) if ns else None
+            wg_ok = bool(ns and getattr(self, "_last_wg_dump_ok", {}).get(ns, True))
+            recent_tx = (
+                self._update_wg_tx_activity(
+                    ns,
+                    int(tun.get("tx_bytes", 0)),
+                    tun.get("handshake_age_s"),
+                    now_mono,
+                )
+                if (ns and tun is not None and wg_ok)
+                else False
+            )
             fmode, fuid_ok = self._profile_file_stat(name)
+            primary_origin = next(
+                (str(p.get("origin_host") or "") for p in prof.get("peers", []) if p.get("origin_host")),
+                "",
+            )
+            if (
+                primary_origin
+                and ns
+                and wg_ok
+                and tun is not None
+                and (tun.get("handshake_age_s") is None or int(tun["handshake_age_s"]) > WG_STALE_HANDSHAKE_SECONDS)
+            ):
+                needs_uplink_check = True
+            raw_entries.append((name, prof, ns, tun, wg_ok, recent_tx, fmode, fuid_ok, primary_origin))
+
+        master_on = False
+        uplink_up = False
+        if needs_uplink_check and sets_init:
+            master_snap = read_master_state_snapshot()
+            master_on = (
+                bool(master_snap.get("system_activated"))
+                and (master_snap.get("master_state") or {}).get("state") == "on"
+                and not bool(master_snap.get("bypass_exists"))
+            )
+            if master_on:
+                uplink_up = self._host_has_active_default_route()
+                if uplink_up:
+                    try:
+                        self.reconstruct_active_units()
+                        with self.lock:
+                            active_units_snap = dict(self.active_units)
+                    except Exception:
+                        pass
+
+        items = []
+        for name, prof, ns, tun, wg_ok, recent_tx, fmode, fuid_ok, primary_origin in raw_entries:
+            ep_stale = False
+            stale_reason = ""
+            if (
+                primary_origin
+                and ns
+                and wg_ok
+                and tun is not None
+                and master_on
+                and uplink_up
+            ):
+                grace_ok = self._namespace_grace_elapsed(ns, now_mono, now_wall)
+                has_units = any(
+                    m.get("ns") == ns or m.get("route") == name
+                    for m in active_units_snap.values()
+                )
+                if not has_units:
+                    has_units = self._netns_has_pids(ns)
+                ep_stale, stale_reason = evaluate_endpoint_staleness(
+                    origin_host=primary_origin,
+                    master_on=master_on,
+                    uplink_up=uplink_up,
+                    ns_active=True,
+                    wg_ok=wg_ok,
+                    grace_elapsed=grace_ok,
+                    has_active_units=has_units,
+                    recent_tx_activity=recent_tx,
+                    handshake_age_s=tun.get("handshake_age_s"),
+                )
             items.append(
                 sanitize_profile_meta(
                     prof,
@@ -3685,6 +3933,8 @@ class VPNDaemon:
                     tunnel=tun,
                     file_mode=fmode,
                     file_uid_ok=fuid_ok,
+                    endpoint_stale=ep_stale,
+                    stale_reason=stale_reason,
                 )
             )
         return {
@@ -5001,7 +5251,60 @@ class VPNDaemon:
             self._service_history_dirty = True
             if is_new_unit:
                 self._service_history_new = True
+            if verdict == "blocked":
+                self._record_session_blocked_alert_locked(
+                    norm_unit, entry, now_ts, category=cls
+                )
         return cls
+
+    def _record_session_blocked_alert_locked(
+        self,
+        unit: str,
+        entry: dict,
+        now_ts: int,
+        *,
+        category: str | None = None,
+    ) -> None:
+        if not is_alertable_blocked_service(
+            unit, category=category, configured_policies=self.service_policies
+        ):
+            return
+        seq = int(getattr(self, "_blocked_alert_seq", 0)) + 1
+        self._blocked_alert_seq = seq
+        alerts = getattr(self, "_session_blocked_alerts", None)
+        if alerts is None:
+            alerts = {}
+            self._session_blocked_alerts = alerts
+        existing = alerts.get(unit)
+        first_seen = int(existing["first_seen"]) if existing else int(now_ts)
+        alerts[unit] = {
+            "unit": unit,
+            "seq": seq,
+            "first_seen": first_seen,
+            "last_seen": max(int(entry.get("last_seen", now_ts)), now_ts),
+            "count": int(entry.get("blocked_attempts", 1)),
+        }
+
+    def _build_recent_blocked_summary(
+        self, *, disk_policies: dict | None = None
+    ) -> tuple[list[dict], dict | None]:
+        with self.lock:
+            alerts = dict(getattr(self, "_session_blocked_alerts", {}))
+            policies = dict(self.service_policies) if disk_policies is None else dict(disk_policies)
+        items = []
+        for unit, ev in alerts.items():
+            if not is_alertable_blocked_service(unit, configured_policies=policies):
+                continue
+            items.append({
+                "unit": str(ev.get("unit", unit)),
+                "seq": int(ev.get("seq", 0)),
+                "first_seen": int(ev.get("first_seen", 0)),
+                "last_seen": int(ev.get("last_seen", 0)),
+                "count": int(ev.get("count", 0)),
+            })
+        items.sort(key=lambda x: (x["seq"], x["last_seen"], x["unit"]), reverse=True)
+        items = items[:MAX_RECENT_BLOCKED_SERVICES]
+        return items, (items[0] if items else None)
 
     def _on_ebpf_event(self, ev) -> None:
         cg_rel = self._resolve_cgroup_rel_for_event(ev)
@@ -5059,9 +5362,15 @@ class VPNDaemon:
                 if unit in self.service_history:
                     verdict = self._evaluate_unit_verdict(unit, svc_cg, depth, 0, 0)
                     key = "allowed_attempts" if verdict == "allowed" else "blocked_attempts"
-                    self.service_history[unit][key] = int(self.service_history[unit].get(key, 0)) + excess
-                    self.service_history[unit]["last_seen"] = int(time.time())
+                    now_ts = int(time.time())
+                    entry = self.service_history[unit]
+                    entry[key] = int(entry.get(key, 0)) + excess
+                    entry["last_seen"] = now_ts
                     self._service_history_dirty = True
+                    if verdict == "blocked":
+                        self._record_session_blocked_alert_locked(
+                            unit, entry, now_ts, category=entry.get("category")
+                        )
 
     def _start_service_ebpf_monitor(self) -> None:
         self._refresh_cgroup_inode_cache()
@@ -5362,6 +5671,7 @@ class VPNDaemon:
             })
 
         app_presets = self._build_app_presets_snapshot(disk_policies, installed_eco)
+        recent_blocked, last_blocked = self._build_recent_blocked_summary(disk_policies=disk_policies)
         return {
             "ok": True,
             "ebpf_active": ebpf_ok,
@@ -5373,6 +5683,8 @@ class VPNDaemon:
             "system_critical": system_critical_items,
             "app_presets": app_presets,
             "external_observed_count": ext_count,
+            "recent_blocked_services": recent_blocked,
+            "last_blocked_event": last_blocked,
             "services_path": str(SERVICES_FILE),
             "history_path": str(SERVICE_HISTORY_FILE),
             "services_error": disk_err,
@@ -5472,6 +5784,7 @@ class VPNDaemon:
                 except Exception as e:
                     fw_ok, fw_err = False, str(e)
                 missing_direct = self._find_missing_direct_cgroups()
+                recent_blocked, last_blocked = self._build_recent_blocked_summary()
                 return {
                     "ok": True,
                     "firewall_ok": fw_ok,
@@ -5485,6 +5798,9 @@ class VPNDaemon:
                     "effective_global": self.resolve_effective_route("global"),
                     "active_units": self.active_units,
                     "last_tamper_event": self.last_tamper_event,
+                    "notify_blocked_services": bool(self.config.get("notify_blocked_services", True)),
+                    "recent_blocked_services": recent_blocked,
+                    "last_blocked_event": last_blocked,
                 }
             if act == "details":
                 return {"ok": True, "details": self.get_details()}
@@ -5564,6 +5880,7 @@ class VPNDaemon:
                     self.dns_probe_cache = (None, 0.0)
                     time.sleep(1.5)
                     with self.lock:
+                        self._last_netlink_refresh_monotonic = time.monotonic()
                         existing = self._list_netns()
                         for ns, meta in list(self.netns_meta.items()):
                             if ns not in existing:

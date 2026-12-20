@@ -24,5 +24,6 @@
   "allowed_loopback_udp_ports": [],
   "lan_inbound_tcp_ports": [],
   "lan_inbound_udp_ports": [],
-  "auto_allow_container_lan_ports": false
+  "auto_allow_container_lan_ports": false,
+  "notify_blocked_services": true
 }

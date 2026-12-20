@@ -36,6 +36,8 @@ export struct TunnelItem {
     tx: string,
     addresses: string,
     dns: string,
+    endpoint-stale: bool,
+    stale-reason: string,
 }
 
 export struct ActiveAppItem {
@@ -78,6 +80,8 @@ export struct ProfileItem {
     tunnel-summary: string,
     file-status: string,
     file-ok: bool,
+    endpoint-stale: bool,
+    stale-reason: string,
 }
 
 export struct AutostartItem {

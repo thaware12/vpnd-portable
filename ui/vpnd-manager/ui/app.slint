@@ -127,6 +127,7 @@ export component AppWindow inherits Window {
     in-out property <bool> setup-feedback-ok: true;
     in-out property <bool> confirm-deactivate-visible: false;
     in-out property <string> copied-label: "";
+    in-out property <string> stale-profiles-summary: "";
     in-out property <[LiveIpItem]> live-ips: [];
     in-out property <[TunnelItem]> tunnels: [];
     in-out property <[ActiveAppItem]> active-apps: [];
@@ -185,6 +186,7 @@ export component AppWindow inherits Window {
     in-out property <[string]> lan-tcp-ports: [];
     in-out property <[string]> lan-udp-ports: [];
     in-out property <bool> auto-allow-container-lan-ports: false;
+    in-out property <bool> notify-blocked-services: true;
     in-out property <[DetectedPortItem]> detected-ports: [];
     in-out property <string> config-status-text: "";
     in-out property <bool> config-status-ok: true;
@@ -314,6 +316,7 @@ export component AppWindow inherits Window {
     callback add-lan-udp-port(string);
     callback remove-lan-udp-port(string);
     callback set-auto-allow-container-lan(bool);
+    callback set-notify-blocked-services(bool);
     callback toggle-detected-lan-port(string, int, bool, bool);
     callback save-config();
     callback discard-config();
@@ -845,6 +848,7 @@ export component AppWindow inherits Window {
                                 copied-label: root.copied-label;
                                 external-warning-active: root.external-warning-active;
                                 external-warning-message: root.external-warning-message;
+                                stale-profiles-summary: root.stale-profiles-summary;
                                 live-ips: root.live-ips;
                                 tunnels: root.tunnels;
                                 active-apps: root.active-apps;
@@ -862,6 +866,10 @@ export component AppWindow inherits Window {
                                 open-services-tab => {
                                     root.active-tab = 6;
                                     root.tab-changed(6);
+                                }
+                                open-profiles-tab => {
+                                    root.active-tab = 2;
+                                    root.tab-changed(2);
                                 }
                                 set-global-enabled(en) => { root.set-global-enabled(en); }
                                 select-global-route(r) => { root.select-global-route(r); }
@@ -961,6 +969,7 @@ export component AppWindow inherits Window {
                                 lan-tcp-ports: root.lan-tcp-ports;
                                 lan-udp-ports: root.lan-udp-ports;
                                 auto-allow-container-lan-ports: root.auto-allow-container-lan-ports;
+                                notify-blocked-services: root.notify-blocked-services;
                                 detected-ports: root.detected-ports;
                                 config-status-text: root.config-status-text;
                                 config-status-ok: root.config-status-ok;
@@ -992,6 +1001,7 @@ export component AppWindow inherits Window {
                                 add-lan-udp-port(p) => { root.add-lan-udp-port(p); }
                                 remove-lan-udp-port(p) => { root.remove-lan-udp-port(p); }
                                 set-auto-allow-container-lan(en) => { root.set-auto-allow-container-lan(en); }
+                                set-notify-blocked-services(en) => { root.set-notify-blocked-services(en); }
                                 toggle-detected-lan-port(proto, port, is_kde, allowed) => {
                                     root.toggle-detected-lan-port(proto, port, is_kde, allowed);
                                 }

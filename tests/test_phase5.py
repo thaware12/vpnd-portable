@@ -823,6 +823,123 @@ with (
         self.assertIn("selftest-sigterm.service", reloaded.service_history)
         self.assertEqual(reloaded.service_history["selftest-sigterm.service"]["blocked_attempts"], 1)
 
+    def test_v321_recent_blocked_services_summary_and_filtering(self):
+        d = self._make_stub_daemon()
+        d.config["notify_blocked_services"] = True
+        d._blocked_alert_seq = 0
+        d._session_blocked_alerts = {}
+
+        # Pre-existing disk history loaded at boot must NOT fire alerts on startup
+        d.service_history = {
+            "legacy-app.service": {
+                "unit": "legacy-app.service",
+                "category": "controllable",
+                "first_seen": 500,
+                "last_seen": 500,
+                "allowed_attempts": 0,
+                "blocked_attempts": 3,
+            }
+        }
+        d.service_policies = {"configured-app.service": "block"}
+
+        with (
+            mock.patch.object(vpnd, "SERVICES_FILE", self.tmp / "missing-services.json"),
+            mock.patch.object(d, "reconstruct_active_units", return_value={}),
+            mock.patch.object(d, "verify_firewall_integrity", return_value=2),
+            mock.patch.object(d, "_find_missing_direct_cgroups", return_value=[]),
+            mock.patch.object(d, "_discover_installed_ecosystem_units", return_value=[]),
+            mock.patch.object(d, "_inspect_unit_runtime", return_value={
+                "id": "",
+                "load_state": "loaded",
+                "active_state": "inactive",
+                "sub_state": "dead",
+                "cgroup": "",
+                "cgroup_depth": 2,
+                "is_host_netns": True,
+                "live_netns": None,
+                "dropin_present": False,
+                "has_dns_bind": False,
+            }),
+        ):
+            st0 = d.handle_request(1000, {"action": "status"})
+            self.assertTrue(st0["notify_blocked_services"])
+            self.assertEqual(st0["recent_blocked_services"], [])
+            self.assertIsNone(st0["last_blocked_event"])
+
+            # Non-alertable units: System Critical, configured policy, external_separated, selftest units, allowed attempts
+            for ignored_unit, verdict in (
+                ("NetworkManager.service", "blocked"),
+                ("systemd-resolved.service", "blocked"),
+                ("configured-app.service", "blocked"),
+                ("docker.service", "blocked"),
+                ("vpn-selftest-1.service", "blocked"),
+                ("vpnd-selftest-host-abc.service", "blocked"),
+                ("selftest-svc-123.service", "blocked"),
+                ("immich.service", "allowed"),
+            ):
+                d.record_service_attempt(
+                    ignored_unit,
+                    verdict=verdict,
+                    dst_ip="1.1.1.1",
+                    dport=443,
+                    proto=socket.IPPROTO_TCP,
+                    ts=1100,
+                    resolve_systemd=False,
+                )
+
+            st1 = d.handle_request(1000, {"action": "status"})
+            self.assertEqual(st1["recent_blocked_services"], [])
+            self.assertIsNone(st1["last_blocked_event"])
+
+            # Actionable blocked units record monotonically with first_seen, last_seen, count
+            d.record_service_attempt(
+                "immich.service",
+                verdict="blocked",
+                dst_ip="1.1.1.1",
+                dport=443,
+                proto=socket.IPPROTO_TCP,
+                ts=1200,
+                resolve_systemd=False,
+            )
+            d.record_service_attempt(
+                "immich.service",
+                verdict="blocked",
+                dst_ip="1.1.1.1",
+                dport=443,
+                proto=socket.IPPROTO_TCP,
+                ts=1205,
+                count=2,
+                resolve_systemd=False,
+            )
+            d.record_service_attempt(
+                "caddy.service",
+                verdict="blocked",
+                dst_ip="9.9.9.9",
+                dport=443,
+                proto=socket.IPPROTO_TCP,
+                ts=1210,
+                resolve_systemd=False,
+            )
+
+            st2 = d.handle_request(1000, {"action": "status"})
+            self.assertEqual([e["unit"] for e in st2["recent_blocked_services"]], ["caddy.service", "immich.service"])
+            self.assertEqual(st2["last_blocked_event"]["unit"], "caddy.service")
+            imm_ev = next(e for e in st2["recent_blocked_services"] if e["unit"] == "immich.service")
+            self.assertEqual(imm_ev["first_seen"], 1200)
+            self.assertEqual(imm_ev["last_seen"], 1205)
+            self.assertEqual(imm_ev["count"], 3)
+            self.assertGreater(st2["last_blocked_event"]["seq"], imm_ev["seq"])
+
+            svcs = d.handle_request(1000, {"action": "get_services"})
+            self.assertEqual(svcs["last_blocked_event"]["unit"], "caddy.service")
+            self.assertEqual(len(svcs["recent_blocked_services"]), 2)
+
+            # Configuring caddy.service clears it from recent_blocked_services
+            d.service_policies["caddy.service"] = "direct"
+            st3 = d.handle_request(1000, {"action": "status"})
+            self.assertEqual([e["unit"] for e in st3["recent_blocked_services"]], ["immich.service"])
+            self.assertEqual(st3["last_blocked_event"]["unit"], "immich.service")
+
 
 if __name__ == "__main__":
     unittest.main()

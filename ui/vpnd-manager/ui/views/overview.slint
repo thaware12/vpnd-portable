@@ -52,6 +52,7 @@ export component OverviewView inherits VerticalLayout {
 
     in property <bool> external-warning-active: false;
     in property <string> external-warning-message: "";
+    in property <string> stale-profiles-summary: "";
 
     in property <[LiveIpItem]> live-ips: [];
     in property <[TunnelItem]> tunnels: [];
@@ -63,6 +64,7 @@ export component OverviewView inherits VerticalLayout {
     callback copy-text(string);
     callback apply-detected-presets(bool);
     callback open-services-tab();
+    callback open-profiles-tab();
     callback set-global-enabled(bool);
     callback select-global-route(string);
     callback set-follow-global(bool);
@@ -100,6 +102,14 @@ export component OverviewView inherits VerticalLayout {
         body: root.external-warning-message;
         action-label: "Inspect External / Separated";
         action-clicked => { root.open-external-tab(); }
+    }
+
+    if root.daemon-online && root.stale-profiles-summary != "" : AlertBanner {
+        severity: "warn";
+        title: "WireGuard Endpoint May Have Rotated";
+        body: root.stale-profiles-summary;
+        action-label: "Open VPN Profiles";
+        action-clicked => { root.open-profiles-tab(); }
     }
 
     if root.pending-disabled-nics.length > 0 : AlertBanner {
@@ -535,6 +545,10 @@ export component OverviewView inherits VerticalLayout {
                         StatusPill {
                             text: "↓" + tun.rx + "  ↑" + tun.tx;
                             dot-color: Theme.accent;
+                        }
+                        if tun.endpoint-stale : StatusPill {
+                            text: "Endpoint Stale";
+                            dot-color: Theme.status-warn;
                         }
                     }
 

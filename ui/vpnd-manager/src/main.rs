@@ -564,6 +564,8 @@ fn spawn_commit_settings(
                                     w.config.lan_inbound_udp_ports.clone();
                                 st.draft_config.auto_allow_container_lan_ports =
                                     w.config.auto_allow_container_lan_ports;
+                                st.draft_config.notify_blocked_services =
+                                    w.config.notify_blocked_services;
                             } else {
                                 st.draft_config = w.config;
                             }
@@ -616,6 +618,43 @@ fn spawn_commit_settings(
             }
         });
     });
+}
+
+fn spawn_toggle_config_bool(
+    weak: &slint::Weak<AppWindow>,
+    st_c: &Arc<Mutex<ControllerState>>,
+    admin_c: &VpndAdmin,
+    client_c: &VpndClient,
+    enabled: bool,
+    mutate: fn(&mut vpnd_core::VpndConfig, bool),
+) {
+    let next_cfg = {
+        let mut cfg = st_c.lock().unwrap().saved_config.clone();
+        mutate(&mut cfg, enabled);
+        cfg.validate_and_normalize()
+    };
+    match next_cfg {
+        Ok(cfg) => spawn_commit_settings(
+            weak.clone(),
+            Arc::clone(st_c),
+            admin_c.clone(),
+            client_c.clone(),
+            SettingsCommitRequest {
+                cfg_to_save: Some(cfg),
+                auto_to_save: None,
+                app_defaults: Vec::new(),
+                preserve_unrelated_drafts: true,
+            },
+        ),
+        Err(err) => {
+            if let Some(app) = weak.upgrade() {
+                app.set_config_status_ok(false);
+                app.set_config_status_text(SharedString::from(err.to_string()));
+                let st = st_c.lock().unwrap();
+                sync_config_draft_to_ui(&app, &st);
+            }
+        }
+    }
 }
 
 fn spawn_save_settings(
@@ -2247,33 +2286,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let admin_c = admin.clone();
         let client_c = client.clone();
         ui.on_set_auto_allow_container_lan(move |enabled| {
-            let next_cfg = {
-                let mut cfg = st_c.lock().unwrap().saved_config.clone();
-                cfg.auto_allow_container_lan_ports = enabled;
-                cfg.validate_and_normalize()
-            };
-            match next_cfg {
-                Ok(cfg) => spawn_commit_settings(
-                    weak.clone(),
-                    Arc::clone(&st_c),
-                    admin_c.clone(),
-                    client_c.clone(),
-                    SettingsCommitRequest {
-                        cfg_to_save: Some(cfg),
-                        auto_to_save: None,
-                        app_defaults: Vec::new(),
-                        preserve_unrelated_drafts: true,
-                    },
-                ),
-                Err(err) => {
-                    if let Some(app) = weak.upgrade() {
-                        app.set_config_status_ok(false);
-                        app.set_config_status_text(SharedString::from(err.to_string()));
-                        let st = st_c.lock().unwrap();
-                        sync_config_draft_to_ui(&app, &st);
-                    }
-                }
-            }
+            spawn_toggle_config_bool(&weak, &st_c, &admin_c, &client_c, enabled, |cfg, val| {
+                cfg.auto_allow_container_lan_ports = val
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_set_notify_blocked_services(move |enabled| {
+            spawn_toggle_config_bool(&weak, &st_c, &admin_c, &client_c, enabled, |cfg, val| {
+                cfg.notify_blocked_services = val
+            });
         });
     }
     {
@@ -3233,6 +3259,9 @@ mod tests {
             effective_global: "m0".to_owned(),
             active_units: std::collections::BTreeMap::new(),
             last_tamper_event: None,
+            notify_blocked_services: true,
+            recent_blocked_services: Vec::new(),
+            last_blocked_event: None,
             error: None,
         };
         let rows = build_picker_routes(&st, "kitty");

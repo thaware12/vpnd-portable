@@ -90,6 +90,24 @@ pub struct MissingDirectCgroup {
     pub reason: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct BlockedServiceEvent {
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub first_seen: u64,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub count: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StatusResponse {
     pub ok: bool,
@@ -115,6 +133,12 @@ pub struct StatusResponse {
     pub active_units: BTreeMap<String, ActiveUnit>,
     #[serde(default)]
     pub last_tamper_event: Option<Value>,
+    #[serde(default = "default_true")]
+    pub notify_blocked_services: bool,
+    #[serde(default)]
+    pub recent_blocked_services: Vec<BlockedServiceEvent>,
+    #[serde(default)]
+    pub last_blocked_event: Option<BlockedServiceEvent>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -222,6 +246,10 @@ pub struct ProfileMeta {
     pub file_mode: Option<String>,
     #[serde(default)]
     pub file_uid_ok: Option<bool>,
+    #[serde(default)]
+    pub endpoint_stale: bool,
+    #[serde(default)]
+    pub stale_reason: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -700,6 +728,10 @@ pub struct ServicesSnapshot {
     #[serde(default)]
     pub external_observed_count: u64,
     #[serde(default)]
+    pub recent_blocked_services: Vec<BlockedServiceEvent>,
+    #[serde(default)]
+    pub last_blocked_event: Option<BlockedServiceEvent>,
+    #[serde(default)]
     pub services_path: String,
     #[serde(default)]
     pub history_path: String,
@@ -951,6 +983,16 @@ pub fn read_offline_config_files_at(
     (cfg, autostart, services)
 }
 
+pub fn read_notify_blocked_services_setting() -> Option<bool> {
+    read_notify_blocked_services_setting_at(Path::new(DEFAULT_CFG_PATH))
+}
+
+pub fn read_notify_blocked_services_setting_at(path: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let cfg = serde_json::from_str::<VpndConfig>(&text).ok()?;
+    Some(cfg.notify_blocked_services)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SystemActivationState {
     pub activated: bool,
@@ -1183,6 +1225,21 @@ mod tests {
                                 "route": "wg1",
                                 "ns": "ns-wg1-g1"
                             }
+                        },
+                        "notify_blocked_services": false,
+                        "recent_blocked_services": [{
+                            "unit": "immich.service",
+                            "seq": 3,
+                            "first_seen": 1000,
+                            "last_seen": 1005,
+                            "count": 2
+                        }],
+                        "last_blocked_event": {
+                            "unit": "immich.service",
+                            "seq": 3,
+                            "first_seen": 1000,
+                            "last_seen": 1005,
+                            "count": 2
                         }
                     }),
                     Some("get_profiles") => serde_json::json!({
@@ -1196,13 +1253,16 @@ mod tests {
                             "has_private_key": true,
                             "interface_public_key": "PUBKEY123=",
                             "has_preshared_key": false,
+                            "origin_host": "vpn.example.test",
                             "endpoints_v4": [{"ip": "198.51.100.2", "port": 51820}],
                             "endpoints_v6": [],
                             "peers": [],
                             "active_namespace": "ns-wg1-g1",
                             "is_global_route": true,
                             "file_mode": "0600",
-                            "file_uid_ok": true
+                            "file_uid_ok": true,
+                            "endpoint_stale": true,
+                            "stale_reason": "Last WireGuard handshake was 240s ago"
                         }],
                         "profile_errors": [],
                         "pending_reload": false,
@@ -1309,6 +1369,10 @@ mod tests {
         assert!(st.firewall_ok);
         assert_eq!(st.effective_global, "wg1");
         assert_eq!(st.active_units.len(), 1);
+        assert!(!st.notify_blocked_services);
+        assert_eq!(st.recent_blocked_services.len(), 1);
+        assert_eq!(st.recent_blocked_services[0].unit, "immich.service");
+        assert_eq!(st.last_blocked_event.as_ref().unwrap().seq, 3);
 
         let profs = client.get_profiles().unwrap();
         assert_eq!(profs.profiles.len(), 1);
@@ -1316,6 +1380,8 @@ mod tests {
             profs.profiles[0].interface_public_key.as_deref(),
             Some("PUBKEY123=")
         );
+        assert!(profs.profiles[0].endpoint_stale);
+        assert!(profs.profiles[0].stale_reason.contains("240s"));
 
         let cfg = client.get_config().unwrap();
         assert!(cfg.config_matches_running);

@@ -48,6 +48,7 @@ export component SettingsView inherits VerticalLayout {
     in property <[string]> lan-udp-ports: [];
     in-out property <string> new-lan-udp-port-input: "";
     in property <bool> auto-allow-container-lan-ports: false;
+    in property <bool> notify-blocked-services: true;
     in property <[DetectedPortItem]> detected-ports: [];
     in property <string> config-status-text: "";
     in property <bool> config-status-ok: true;
@@ -83,6 +84,7 @@ export component SettingsView inherits VerticalLayout {
     callback add-lan-udp-port(string);
     callback remove-lan-udp-port(string);
     callback set-auto-allow-container-lan(bool);
+    callback set-notify-blocked-services(bool);
     callback toggle-detected-lan-port(string, int, bool, bool);
     callback activate-system();
     callback request-deactivate-system();
@@ -458,6 +460,42 @@ export component SettingsView inherits VerticalLayout {
                     clicked => {
                         root.add-udp-port(root.new-udp-port-input);
                         root.new-udp-port-input = "";
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Blocked-Service Tray Alerts (persisted in /etc/vpnd/config.json)
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Blocked-Service Tray Notifications";
+                        color: Theme.text-primary;
+                        font-size: Theme.base-font-size;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Show rate-limited desktop alerts in vpnd-tray when an unconfigured background service is blocked (clicking opens Services).";
+                        color: Theme.text-secondary;
+                        font-size: Theme.base-font-size - 1.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    MacSwitch {
+                        checked: root.notify-blocked-services;
+                        enabled: !root.admin-busy;
+                        toggled(val) => { root.set-notify-blocked-services(val); }
                     }
                 }
             }

@@ -283,6 +283,10 @@ pub enum ServiceClass {
     VpndInternal,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VpndConfig {
@@ -294,6 +298,8 @@ pub struct VpndConfig {
     pub lan_inbound_tcp_ports: Vec<PortSpec>,
     pub lan_inbound_udp_ports: Vec<PortSpec>,
     pub auto_allow_container_lan_ports: bool,
+    #[serde(default = "default_true")]
+    pub notify_blocked_services: bool,
     pub terminal: String,
     pub emergency_nic_scope: EmergencyNicScope,
 }
@@ -312,6 +318,7 @@ impl Default for VpndConfig {
             lan_inbound_tcp_ports: Vec::new(),
             lan_inbound_udp_ports: Vec::new(),
             auto_allow_container_lan_ports: false,
+            notify_blocked_services: true,
             terminal: String::new(),
             emergency_nic_scope: EmergencyNicScope::AllNonLoopback,
         }
@@ -385,6 +392,7 @@ impl VpndConfig {
             lan_inbound_tcp_ports: lan_tcp,
             lan_inbound_udp_ports: lan_udp,
             auto_allow_container_lan_ports: self.auto_allow_container_lan_ports,
+            notify_blocked_services: self.notify_blocked_services,
             terminal: term,
             emergency_nic_scope: self.emergency_nic_scope,
         })
@@ -687,6 +695,7 @@ mod tests {
             ],
             lan_inbound_udp_ports: vec![PortSpec::range(1714, 1764).unwrap()],
             auto_allow_container_lan_ports: true,
+            notify_blocked_services: false,
             terminal: "  wezterm start --  ".into(),
             emergency_nic_scope: EmergencyNicScope::PhysicalOnly,
         };
@@ -696,8 +705,12 @@ mod tests {
         assert_eq!(norm.allowed_loopback_tcp_ports, vec![1080, 8080]);
         assert_eq!(norm.lan_inbound_tcp_ports.len(), 3);
         assert!(norm.auto_allow_container_lan_ports);
+        assert!(!norm.notify_blocked_services);
         assert!(!VpndConfig::default().auto_allow_container_lan_ports);
+        assert!(VpndConfig::default().notify_blocked_services);
         assert_eq!(norm.terminal, "wezterm start --");
+        let partial: VpndConfig = serde_json::from_str(r#"{"direct_dns":["1.1.1.1"]}"#).unwrap();
+        assert!(partial.notify_blocked_services);
     }
 
     #[test]

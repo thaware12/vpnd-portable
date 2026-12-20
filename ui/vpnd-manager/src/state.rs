@@ -546,6 +546,34 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
         );
     }
 
+    let stale_by_name: BTreeMap<&str, &str> = st
+        .profiles
+        .as_ref()
+        .map(|p| {
+            p.profiles
+                .iter()
+                .filter(|m| m.endpoint_stale)
+                .filter_map(|m| m.name.as_deref().map(|n| (n, m.stale_reason.as_str())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stale_summary = if !st.daemon_online || stale_by_name.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = stale_by_name
+            .iter()
+            .map(|(n, reason)| {
+                if reason.is_empty() {
+                    format!("{n}.conf")
+                } else {
+                    format!("{n}.conf: {reason}")
+                }
+            })
+            .collect();
+        parts.join(" · ")
+    };
+    ui.set_stale_profiles_summary(SharedString::from(stale_summary.as_str()));
+
     // Tunnels
     let tunnel_items: Vec<TunnelItem> = st
         .details
@@ -553,26 +581,31 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
         .map(|d| {
             d.tunnels
                 .iter()
-                .map(|(name, t)| TunnelItem {
-                    name: SharedString::from(name.as_str()),
-                    namespace: SharedString::from(t.namespace.as_deref().unwrap_or("-")),
-                    handshake: SharedString::from(
-                        t.handshake_age_s
-                            .map(|s| format!("{s}s ago"))
-                            .unwrap_or_else(|| "no handshake".to_owned()),
-                    ),
-                    rx: SharedString::from(fmt_bytes(t.rx_bytes)),
-                    tx: SharedString::from(fmt_bytes(t.tx_bytes)),
-                    addresses: SharedString::from(if t.addresses.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        t.addresses.join(", ")
-                    }),
-                    dns: SharedString::from(if t.dns.is_empty() {
-                        "None".to_owned()
-                    } else {
-                        t.dns.join(", ")
-                    }),
+                .map(|(name, t)| {
+                    let stale_reason = stale_by_name.get(name.as_str()).copied();
+                    TunnelItem {
+                        name: SharedString::from(name.as_str()),
+                        namespace: SharedString::from(t.namespace.as_deref().unwrap_or("-")),
+                        handshake: SharedString::from(
+                            t.handshake_age_s
+                                .map(|s| format!("{s}s ago"))
+                                .unwrap_or_else(|| "no handshake".to_owned()),
+                        ),
+                        rx: SharedString::from(fmt_bytes(t.rx_bytes)),
+                        tx: SharedString::from(fmt_bytes(t.tx_bytes)),
+                        addresses: SharedString::from(if t.addresses.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            t.addresses.join(", ")
+                        }),
+                        dns: SharedString::from(if t.dns.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            t.dns.join(", ")
+                        }),
+                        endpoint_stale: st.daemon_online && stale_reason.is_some(),
+                        stale_reason: SharedString::from(stale_reason.unwrap_or("")),
+                    }
                 })
                 .collect()
         })
@@ -709,6 +742,12 @@ fn profile_meta_to_item(m: &ProfileMeta, offline_only: bool) -> ProfileItem {
         tunnel_summary: SharedString::from(tun_summary),
         file_status: SharedString::from(file_status),
         file_ok,
+        endpoint_stale: !offline_only && m.endpoint_stale,
+        stale_reason: SharedString::from(if offline_only {
+            ""
+        } else {
+            m.stale_reason.as_str()
+        }),
     }
 }
 
@@ -886,6 +925,7 @@ pub fn sync_config_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
         .collect();
     ui.set_lan_udp_ports(ModelRc::from(Rc::new(VecModel::from(lan_udp))));
     ui.set_auto_allow_container_lan_ports(st.draft_config.auto_allow_container_lan_ports);
+    ui.set_notify_blocked_services(st.draft_config.notify_blocked_services);
 }
 
 fn remove_port_range(specs: &mut Vec<PortSpec>, target_lo: u16, target_hi: u16) {
@@ -1921,5 +1961,23 @@ mod tests {
         let item = detected_port_to_item(&dp);
         assert!(item.title.as_str().contains("UDP 1716 · kdeconnectd"));
         assert!(item.detail.as_str().contains("1714-1764 TCP/UDP"));
+    }
+
+    #[test]
+    fn maps_endpoint_stale_status_on_online_profiles_only() {
+        let meta = ProfileMeta {
+            name: Some("m0".to_owned()),
+            origin_host: "edge.example.test".to_owned(),
+            endpoint_stale: true,
+            stale_reason: "Last WireGuard handshake was 220s ago for edge.example.test".to_owned(),
+            ..Default::default()
+        };
+        let online_item = profile_meta_to_item(&meta, false);
+        assert!(online_item.endpoint_stale);
+        assert!(online_item.stale_reason.as_str().contains("220s ago"));
+
+        let offline_item = profile_meta_to_item(&meta, true);
+        assert!(!offline_item.endpoint_stale);
+        assert!(offline_item.stale_reason.is_empty());
     }
 }

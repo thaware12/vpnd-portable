@@ -1,7 +1,7 @@
 # Local source-checkout Arch package recipe for pre-release testing.
 # Build from packaging/arch/: makepkg -p PKGBUILD-local -f
 pkgname=vpnd-portable-bin
-pkgver=3.2.0
+pkgver=3.2.1
 pkgrel=1
 pkgdesc="Fail-closed, default-deny per-app & service WireGuard VPN controller with Rust/Slint GUI and ksni tray"
 arch=('x86_64')

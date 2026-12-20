@@ -402,7 +402,7 @@ class ArchPackagingFilesTests(unittest.TestCase):
 
         for text in (pkgbuild, pkgbuild_local):
             self.assertIn("pkgname=vpnd-portable-bin", text)
-            self.assertIn("pkgver=3.2.0", text)
+            self.assertIn("pkgver=3.2.1", text)
             self.assertIn("provides=('vpnd-portable')", text)
             self.assertIn("conflicts=('vpnd-portable')", text)
             self.assertIn("'etc/vpnd/config.json'", text)

@@ -38,16 +38,18 @@ pub use paths::{
     resolve_existing_system_bin_with_prefix, resolve_pkexec_bin, resolve_system_bin,
 };
 pub use rpc::{
-    ActiveUnit, AppPresetInfo, ConfigSnapshot, ContainerInfo, ContainerRuntimeInfo, DaemonDiag,
-    DaemonState, DetailsBody, DetailsResponse, DetectedPortInfo, DiagnosticsBody,
-    DiagnosticsSnapshot, DnsDiag, EndpointAddr, ExternalSnapshot, ExternalVpnInfo, ExternalWarning,
-    FirewallDiag, FirewallSetsDiag, HostLinkInfo, HostRouteInfo, LocalNetworkIpsSnapshot,
-    MasterDiag, MasterDiagState, MissingDirectCgroup, OfflineProfilesCache, OrphanNetns, PeerMeta,
-    ProfileMeta, ProfilesSnapshot, ReloadResponse, RpcError, RuntimeDiag, ServicePolicyInfo,
-    ServicesSnapshot, StateMutationResponse, StatusResponse, SystemActivationState,
-    SystemCriticalServiceInfo, TunnelStats, VpndClient, probe_local_network_ips,
-    probe_system_activation_state, probe_system_activation_state_at, read_offline_config_files,
-    read_offline_config_files_at, read_offline_profiles_cache, read_offline_profiles_cache_at,
+    ActiveUnit, AppPresetInfo, BlockedServiceEvent, ConfigSnapshot, ContainerInfo,
+    ContainerRuntimeInfo, DaemonDiag, DaemonState, DetailsBody, DetailsResponse, DetectedPortInfo,
+    DiagnosticsBody, DiagnosticsSnapshot, DnsDiag, EndpointAddr, ExternalSnapshot, ExternalVpnInfo,
+    ExternalWarning, FirewallDiag, FirewallSetsDiag, HostLinkInfo, HostRouteInfo,
+    LocalNetworkIpsSnapshot, MasterDiag, MasterDiagState, MissingDirectCgroup,
+    OfflineProfilesCache, OrphanNetns, PeerMeta, ProfileMeta, ProfilesSnapshot, ReloadResponse,
+    RpcError, RuntimeDiag, ServicePolicyInfo, ServicesSnapshot, StateMutationResponse,
+    StatusResponse, SystemActivationState, SystemCriticalServiceInfo, TunnelStats, VpndClient,
+    probe_local_network_ips, probe_system_activation_state, probe_system_activation_state_at,
+    read_notify_blocked_services_setting, read_notify_blocked_services_setting_at,
+    read_offline_config_files, read_offline_config_files_at, read_offline_profiles_cache,
+    read_offline_profiles_cache_at,
 };
 pub use theme::{
     MAX_THEME_TOML_BYTES, RgbaColor, THEME_SCHEMA_VERSION, ThemeAppearance, ThemeColors,

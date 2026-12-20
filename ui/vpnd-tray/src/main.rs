@@ -2,14 +2,19 @@
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vpnd_core::{
-    AdminError, DetailsBody, MasterSnapshot, MasterStateKind, StatusResponse, VpndAdmin,
-    VpndClient, is_trusted_system_bin, read_master_snapshot, resolve_existing_system_bin,
+    AdminError, BlockedServiceEvent, DetailsBody, MasterSnapshot, MasterStateKind, ServiceClass,
+    StatusResponse, VpndAdmin, VpndClient, classify_service_unit, is_trusted_system_bin,
+    read_master_snapshot, read_notify_blocked_services_setting, resolve_existing_system_bin,
+    validate_service_unit_name,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -68,6 +73,8 @@ struct TraySnapshot {
     active_apps: Vec<(String, String)>,
     tunnels: Vec<String>,
     details_available: bool,
+    notify_blocked_services: bool,
+    recent_blocked_services: Vec<BlockedServiceEvent>,
     icon_name: String,
     tooltip_body: String,
     manager_bin: Option<PathBuf>,
@@ -208,13 +215,14 @@ fn fmt_bytes(n: u64) -> String {
     format!("{v:.1} TiB")
 }
 
-fn build_tray_snapshot(
+fn build_tray_snapshot_with_notify_override(
     master: MasterSnapshot,
     status: Result<StatusResponse, String>,
     details: Option<&DetailsBody>,
     manager_bin: Option<PathBuf>,
     master_busy: bool,
     last_master_notice: Option<String>,
+    notify_override: Option<bool>,
 ) -> TraySnapshot {
     let (icon_name, tooltip_body) = derive_icon_and_tooltip(&master, &status);
     let (details_available, tunnels) = format_tunnels(details);
@@ -257,6 +265,8 @@ fn build_tray_snapshot(
                 active_apps,
                 tunnels,
                 details_available,
+                notify_blocked_services: notify_override.unwrap_or(st.notify_blocked_services),
+                recent_blocked_services: st.recent_blocked_services,
                 icon_name,
                 tooltip_body,
                 manager_bin,
@@ -282,6 +292,8 @@ fn build_tray_snapshot(
             active_apps: Vec::new(),
             tunnels,
             details_available,
+            notify_blocked_services: notify_override.unwrap_or(false),
+            recent_blocked_services: Vec::new(),
             icon_name,
             tooltip_body,
             manager_bin,
@@ -289,6 +301,26 @@ fn build_tray_snapshot(
             last_master_notice,
         },
     }
+}
+
+#[cfg(test)]
+fn build_tray_snapshot(
+    master: MasterSnapshot,
+    status: Result<StatusResponse, String>,
+    details: Option<&DetailsBody>,
+    manager_bin: Option<PathBuf>,
+    master_busy: bool,
+    last_master_notice: Option<String>,
+) -> TraySnapshot {
+    build_tray_snapshot_with_notify_override(
+        master,
+        status,
+        details,
+        manager_bin,
+        master_busy,
+        last_master_notice,
+        None,
+    )
 }
 
 fn fetch_snapshot(
@@ -305,13 +337,15 @@ fn fetch_snapshot(
     };
     let details_body = details_resp.as_ref().and_then(|d| d.details.as_ref());
     let manager_bin = discover_manager_binary();
-    build_tray_snapshot(
+    let notify_override = read_notify_blocked_services_setting();
+    build_tray_snapshot_with_notify_override(
         master,
         status,
         details_body,
         manager_bin,
         master_busy,
         last_master_notice,
+        notify_override,
     )
 }
 
@@ -337,6 +371,7 @@ fn build_systemd_run_manager_cmd(
     systemd_run: &Path,
     bin: &Path,
     envs: &[(&str, String)],
+    extra_args: &[&str],
 ) -> Command {
     let mut cmd = Command::new(systemd_run);
     cmd.args(["--user", "--collect", "--quiet"]);
@@ -344,29 +379,336 @@ fn build_systemd_run_manager_cmd(
         cmd.arg("-E").arg(format!("{k}={v}"));
     }
     cmd.arg("--").arg(bin);
+    cmd.args(extra_args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd
 }
 
-fn launch_manager_binary(bin: &Path) {
+fn launch_manager_binary(bin: &Path, extra_args: &[&str]) {
     let envs: Vec<(&str, String)> = MANAGER_FORWARD_ENV
         .iter()
         .filter_map(|&k| env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k, v)))
         .collect();
     let systemd_run = Path::new("/usr/bin/systemd-run");
     if is_trusted_system_bin(systemd_run)
-        && let Ok(status) = build_systemd_run_manager_cmd(systemd_run, bin, &envs).status()
+        && let Ok(status) =
+            build_systemd_run_manager_cmd(systemd_run, bin, &envs, extra_args).status()
         && status.success()
     {
         return;
     }
     let _ = Command::new(bin)
+        .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+const BLOCKED_UNIT_COOLDOWN: Duration = Duration::from_secs(600);
+const BLOCKED_CLEARED_ANTIFLAP: Duration = Duration::from_secs(30);
+const BLOCKED_BURST_WINDOW: Duration = Duration::from_secs(60);
+const BLOCKED_BURST_MAX: usize = 3;
+const NOTIFY_BODY: &str = "Open Services in vpnd-manager to allow Direct or keep Blocked.";
+const NOTIFY_ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const NOTIFY_PLAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ACTIVE_NOTIFY_WAITERS: usize = 4;
+
+static ACTIVE_NOTIFY_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WaiterSlotGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for WaiterSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_waiter_slot(counter: &AtomicUsize, cap: usize) -> Option<WaiterSlotGuard<'_>> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= cap {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(WaiterSlotGuard { counter }),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyOutcome {
+    Activated,
+    Closed,
+    TimedOutReaped,
+    FallbackPlainSent,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotifiedAlertState {
+    last_notified_at: Instant,
+    last_seq: u64,
+    last_count: u64,
+    last_seen: u64,
+    cleared_since_notify: bool,
+}
+
+#[derive(Debug)]
+struct BlockedAlertTracker {
+    unit_cooldown: Duration,
+    cleared_antiflap: Duration,
+    burst_window: Duration,
+    burst_max: usize,
+    notified: HashMap<String, NotifiedAlertState>,
+    burst_timestamps: VecDeque<Instant>,
+}
+
+impl Default for BlockedAlertTracker {
+    fn default() -> Self {
+        Self {
+            unit_cooldown: BLOCKED_UNIT_COOLDOWN,
+            cleared_antiflap: BLOCKED_CLEARED_ANTIFLAP,
+            burst_window: BLOCKED_BURST_WINDOW,
+            burst_max: BLOCKED_BURST_MAX,
+            notified: HashMap::new(),
+            burst_timestamps: VecDeque::new(),
+        }
+    }
+}
+
+fn is_transient_selftest_unit(unit: &str) -> bool {
+    let lower = unit.trim().to_ascii_lowercase();
+    lower.starts_with("vpn-selftest")
+        || lower.starts_with("vpnd-selftest")
+        || lower.starts_with("selftest-")
+}
+
+fn is_alertable_unit_name(unit: &str) -> bool {
+    let Ok(norm) = validate_service_unit_name(unit) else {
+        return false;
+    };
+    if is_transient_selftest_unit(&norm) {
+        return false;
+    }
+    classify_service_unit(&norm) == ServiceClass::Controllable
+}
+
+impl BlockedAlertTracker {
+    fn evaluate(&mut self, snapshot: &TraySnapshot, now: Instant) -> Vec<BlockedServiceEvent> {
+        if snapshot.master.kind != MasterStateKind::On
+            || !snapshot.daemon_online
+            || !snapshot.notify_blocked_services
+        {
+            return Vec::new();
+        }
+
+        let current_units: HashSet<&str> = snapshot
+            .recent_blocked_services
+            .iter()
+            .map(|ev| ev.unit.as_str())
+            .collect();
+        for (unit, rec) in &mut self.notified {
+            if !current_units.contains(unit.as_str()) {
+                rec.cleared_since_notify = true;
+            }
+        }
+
+        while let Some(&front) = self.burst_timestamps.front() {
+            if now.saturating_duration_since(front) >= self.burst_window {
+                self.burst_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let mut candidates: Vec<BlockedServiceEvent> = snapshot
+            .recent_blocked_services
+            .iter()
+            .filter(|ev| ev.count > 0 && is_alertable_unit_name(&ev.unit))
+            .cloned()
+            .collect();
+        candidates.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.unit.cmp(&b.unit)));
+
+        let mut emitted = Vec::new();
+        for ev in candidates {
+            if self.burst_timestamps.len() >= self.burst_max {
+                break;
+            }
+            if let Some(prev) = self.notified.get(&ev.unit) {
+                let elapsed = now.saturating_duration_since(prev.last_notified_at);
+                if prev.cleared_since_notify {
+                    let has_newer = ev.seq > prev.last_seq || ev.last_seen > prev.last_seen;
+                    if !has_newer || elapsed < self.cleared_antiflap {
+                        continue;
+                    }
+                } else {
+                    let has_new_attempt = ev.count > prev.last_count
+                        || ev.last_seen > prev.last_seen
+                        || ev.seq > prev.last_seq;
+                    if !has_new_attempt || elapsed < self.unit_cooldown {
+                        continue;
+                    }
+                }
+            }
+
+            self.burst_timestamps.push_back(now);
+            self.notified.insert(
+                ev.unit.clone(),
+                NotifiedAlertState {
+                    last_notified_at: now,
+                    last_seq: ev.seq,
+                    last_count: ev.count,
+                    last_seen: ev.last_seen,
+                    cleared_since_notify: false,
+                },
+            );
+            emitted.push(ev);
+        }
+        emitted
+    }
+}
+
+fn build_notify_send_action_cmd(notify_bin: &Path, title: &str, body: &str) -> Command {
+    let mut cmd = Command::new(notify_bin);
+    cmd.args([
+        "-a",
+        "vpnd",
+        "-u",
+        "normal",
+        "-i",
+        "dialog-warning-symbolic",
+        "-t",
+        "12000",
+        "-A",
+        "default=Open Services",
+        title,
+        body,
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn build_notify_send_plain_cmd(notify_bin: &Path, title: &str, body: &str) -> Command {
+    let mut cmd = Command::new(notify_bin);
+    cmd.args([
+        "-a",
+        "vpnd",
+        "-u",
+        "normal",
+        "-i",
+        "dialog-warning-symbolic",
+        "-t",
+        "12000",
+        title,
+        body,
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn wait_and_reap_child(
+    mut child: Child,
+    timeout: Duration,
+    read_stdout: bool,
+) -> (Option<ExitStatus>, String) {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if read_stdout && let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(256).read_to_string(&mut out);
+                }
+                return (Some(status), out);
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (None, String::new());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (None, String::new());
+            }
+        }
+    }
+}
+
+fn execute_notify_with_fallback(
+    notify_bin: &Path,
+    title: &str,
+    body: &str,
+    action_timeout: Duration,
+    plain_timeout: Duration,
+    on_activate: impl FnOnce(),
+) -> NotifyOutcome {
+    let Ok(child) = build_notify_send_action_cmd(notify_bin, title, body).spawn() else {
+        return NotifyOutcome::Failed;
+    };
+    let (status_opt, stdout_str) = wait_and_reap_child(child, action_timeout, true);
+    match status_opt {
+        Some(status) if status.success() => {
+            if !stdout_str.trim().is_empty() {
+                on_activate();
+                NotifyOutcome::Activated
+            } else {
+                NotifyOutcome::Closed
+            }
+        }
+        None => NotifyOutcome::TimedOutReaped,
+        Some(_) => {
+            let Ok(plain_child) = build_notify_send_plain_cmd(notify_bin, title, body).spawn()
+            else {
+                return NotifyOutcome::Failed;
+            };
+            let (plain_status, _) = wait_and_reap_child(plain_child, plain_timeout, false);
+            if plain_status.is_some_and(|s| s.success()) {
+                NotifyOutcome::FallbackPlainSent
+            } else {
+                NotifyOutcome::Failed
+            }
+        }
+    }
+}
+
+fn spawn_blocked_service_notification(event: BlockedServiceEvent) {
+    let Some(notify_bin) = resolve_existing_system_bin("notify-send") else {
+        return;
+    };
+    let Some(slot) = try_acquire_waiter_slot(&ACTIVE_NOTIFY_WAITERS, MAX_ACTIVE_NOTIFY_WAITERS)
+    else {
+        return;
+    };
+    let title = format!("vpnd blocked {}", event.unit);
+    std::thread::spawn(move || {
+        let _guard = slot;
+        let _ = execute_notify_with_fallback(
+            &notify_bin,
+            &title,
+            NOTIFY_BODY,
+            NOTIFY_ACTION_WAIT_TIMEOUT,
+            NOTIFY_PLAIN_WAIT_TIMEOUT,
+            || {
+                if let Some(bin) = discover_manager_binary() {
+                    launch_manager_binary(&bin, &["--tab", "services"]);
+                }
+            },
+        );
+    });
 }
 
 enum RefreshMsg {
@@ -580,7 +922,7 @@ impl ksni::Tray for VpndTray {
                 enabled: mgr_installed,
                 activate: Box::new(|this: &mut Self| {
                     if let Some(bin) = this.snapshot.manager_bin.clone() {
-                        std::thread::spawn(move || launch_manager_binary(&bin));
+                        std::thread::spawn(move || launch_manager_binary(&bin, &[]));
                     }
                 }),
                 ..Default::default()
@@ -895,6 +1237,7 @@ fn main() {
     let start = Instant::now();
     let client = VpndClient::system();
     let initial = fetch_snapshot(&client, false, None);
+    let initial_for_alerts = initial.clone();
     let (wake_tx, wake_rx) = mpsc::channel::<RefreshMsg>();
 
     let tray = VpndTray {
@@ -926,6 +1269,11 @@ fn main() {
 
     let mut master_busy = false;
     let mut last_master_notice: Option<String> = None;
+    let mut alert_tracker = BlockedAlertTracker::default();
+
+    for ev in alert_tracker.evaluate(&initial_for_alerts, Instant::now()) {
+        spawn_blocked_service_notification(ev);
+    }
 
     loop {
         match wake_rx.recv_timeout(Duration::from_secs(3)) {
@@ -949,6 +1297,9 @@ fn main() {
         }
 
         let next = fetch_snapshot(&client, master_busy, last_master_notice.clone());
+        for ev in alert_tracker.evaluate(&next, Instant::now()) {
+            spawn_blocked_service_notification(ev);
+        }
         handle.update(|state| {
             if state.snapshot != next {
                 state.snapshot = next;
@@ -998,6 +1349,9 @@ mod tests {
             effective_global: eff.to_owned(),
             active_units,
             last_tamper_event: None,
+            notify_blocked_services: true,
+            recent_blocked_services: Vec::new(),
+            last_blocked_event: None,
             error: None,
         }
     }
@@ -1137,6 +1491,276 @@ mod tests {
         assert!(opts.measure_startup);
         assert!(opts.show_version);
         assert!(!opts.show_help);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_alert_snapshot(
+        kind: MasterStateKind,
+        daemon_online: bool,
+        notify_enabled: bool,
+        events: Vec<BlockedServiceEvent>,
+    ) -> TraySnapshot {
+        let mut snap = build_tray_snapshot_with_notify_override(
+            MasterSnapshot {
+                kind,
+                ..Default::default()
+            },
+            if daemon_online {
+                Ok(sample_status("m0", "m0"))
+            } else {
+                Err("offline".to_owned())
+            },
+            None,
+            Some(PathBuf::from("/usr/bin/vpnd-manager")),
+            false,
+            None,
+            Some(notify_enabled),
+        );
+        snap.recent_blocked_services = events;
+        snap
+    }
+
+    fn ev(unit: &str, seq: u64, seen: u64, count: u64) -> BlockedServiceEvent {
+        BlockedServiceEvent {
+            unit: unit.to_owned(),
+            seq,
+            first_seen: seen,
+            last_seen: seen,
+            count,
+        }
+    }
+
+    #[test]
+    fn blocked_alert_tracker_filters_deduplicates_and_caps_bursts() {
+        let t0 = Instant::now();
+        let mut tracker = BlockedAlertTracker::default();
+
+        // Suppressed when Master OFF / NotActivated / Degraded / daemon offline / muted
+        for (kind, online, notify) in [
+            (MasterStateKind::OffBypass, true, true),
+            (MasterStateKind::NotActivated, false, true),
+            (MasterStateKind::Degraded, true, true),
+            (MasterStateKind::On, false, true),
+            (MasterStateKind::On, true, false),
+        ] {
+            let snap =
+                make_alert_snapshot(kind, online, notify, vec![ev("immich.service", 1, 100, 1)]);
+            assert!(tracker.evaluate(&snap, t0).is_empty());
+        }
+
+        // Filters out System Critical, ExternalSeparated, vpnd internal, and selftest units
+        let filtered_snap = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![
+                ev("NetworkManager.service", 1, 100, 1),
+                ev("systemd-resolved.service", 2, 100, 1),
+                ev("docker.service", 3, 100, 1),
+                ev("vpn-selftest-1.service", 4, 100, 1),
+                ev("vpnd-selftest-host-9.service", 5, 100, 1),
+                ev("selftest-svc-1.service", 6, 100, 1),
+                ev("vpnd-direct-kitty.service", 7, 100, 1),
+            ],
+        );
+        assert!(tracker.evaluate(&filtered_snap, t0).is_empty());
+
+        // Deduplicates retrying daemon within cooldown
+        let snap1 = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![ev("immich.service", 8, 100, 1)],
+        );
+        let first = tracker.evaluate(&snap1, t0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].unit, "immich.service");
+
+        let retry_snap = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![ev("immich.service", 12, 105, 5)],
+        );
+        assert!(
+            tracker
+                .evaluate(&retry_snap, t0 + Duration::from_secs(5))
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .evaluate(&retry_snap, t0 + Duration::from_secs(300))
+                .is_empty()
+        );
+
+        // After cooldown expires AND a newer attempt occurred, allows one more alert
+        let later_retry = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![ev("immich.service", 13, 800, 6)],
+        );
+        let after_cd = tracker.evaluate(&later_retry, t0 + Duration::from_secs(601));
+        assert_eq!(after_cd.len(), 1);
+
+        // No extra alert after cooldown if count/last_seen/seq did not advance
+        assert!(
+            tracker
+                .evaluate(&later_retry, t0 + Duration::from_secs(1300))
+                .is_empty()
+        );
+
+        // Clearing (configured) then reappearing later re-alerts cleanly after antiflap
+        let cleared = make_alert_snapshot(MasterStateKind::On, true, true, vec![]);
+        assert!(
+            tracker
+                .evaluate(&cleared, t0 + Duration::from_secs(1305))
+                .is_empty()
+        );
+        let reappeared = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![ev("immich.service", 14, 1340, 7)],
+        );
+        assert_eq!(
+            tracker
+                .evaluate(&reappeared, t0 + Duration::from_secs(1340))
+                .len(),
+            1
+        );
+
+        // Burst cap: max 3 alerts per 60s window across distinct new units
+        let t_burst = t0 + Duration::from_secs(2000);
+        let burst_snap = make_alert_snapshot(
+            MasterStateKind::On,
+            true,
+            true,
+            vec![
+                ev("svc-a.service", 20, 2000, 1),
+                ev("svc-b.service", 21, 2000, 1),
+                ev("svc-c.service", 22, 2000, 1),
+                ev("svc-d.service", 23, 2000, 1),
+                ev("svc-e.service", 24, 2000, 1),
+            ],
+        );
+        let b1 = tracker.evaluate(&burst_snap, t_burst);
+        assert_eq!(
+            b1.iter().map(|e| e.unit.as_str()).collect::<Vec<_>>(),
+            vec!["svc-a.service", "svc-b.service", "svc-c.service"]
+        );
+        // Remaining 2 stay suppressed within burst window, then fire once window opens
+        assert!(
+            tracker
+                .evaluate(&burst_snap, t_burst + Duration::from_secs(10))
+                .is_empty()
+        );
+        let b2 = tracker.evaluate(&burst_snap, t_burst + Duration::from_secs(61));
+        assert_eq!(
+            b2.iter().map(|e| e.unit.as_str()).collect::<Vec<_>>(),
+            vec!["svc-d.service", "svc-e.service"]
+        );
+    }
+
+    #[test]
+    fn notify_commands_fallback_reaping_and_waiter_cap() {
+        // 1) systemd-run launch arg forwarding for `--tab services`
+        let cmd = build_systemd_run_manager_cmd(
+            Path::new("/usr/bin/systemd-run"),
+            Path::new("/usr/bin/vpnd-manager"),
+            &[("DISPLAY", ":0".to_owned())],
+            &["--tab", "services"],
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.windows(3)
+                .find(|w| *w == ["/usr/bin/vpnd-manager", "--tab", "services"]),
+            Some(
+                [
+                    "/usr/bin/vpnd-manager".to_owned(),
+                    "--tab".to_owned(),
+                    "services".to_owned()
+                ]
+                .as_slice()
+            )
+        );
+
+        // 2) Bounded concurrent waiter slot cap + RAII release
+        let counter = AtomicUsize::new(0);
+        let g1 = try_acquire_waiter_slot(&counter, 2).unwrap();
+        let g2 = try_acquire_waiter_slot(&counter, 2).unwrap();
+        assert!(try_acquire_waiter_slot(&counter, 2).is_none());
+        drop(g1);
+        let g3 = try_acquire_waiter_slot(&counter, 2).unwrap();
+        drop(g2);
+        drop(g3);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        // 3) Mock notify-send scripts: action clicked, action unsupported fallback, and timeout reaping
+        let dir = env::temp_dir().join(format!("vpnd-notify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        // Case A: --action prints "default" -> Activated
+        let s_act = make_script("act.sh", "#!/bin/sh\necho default\nexit 0\n");
+        let mut activated = false;
+        let out_a = execute_notify_with_fallback(
+            &s_act,
+            "vpnd blocked immich.service",
+            NOTIFY_BODY,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            || activated = true,
+        );
+        assert_eq!(out_a, NotifyOutcome::Activated);
+        assert!(activated);
+
+        // Case B: --action exits 1 -> falls back cleanly to plain notify-send
+        let fallback_flag = dir.join("plain-called");
+        let s_fb = make_script(
+            "fb.sh",
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-A\" ]; then exit 1; fi\ndone\ntouch \"{}\"\nexit 0\n",
+                fallback_flag.display()
+            ),
+        );
+        let mut activated_b = false;
+        let out_b = execute_notify_with_fallback(
+            &s_fb,
+            "vpnd blocked immich.service",
+            NOTIFY_BODY,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            || activated_b = true,
+        );
+        assert_eq!(out_b, NotifyOutcome::FallbackPlainSent);
+        assert!(!activated_b);
+        assert!(fallback_flag.exists());
+
+        // Case C: hanging --action gets killed and reaped cleanly at timeout
+        let s_hang = make_script("hang.sh", "#!/bin/sh\nsleep 10\n");
+        let out_c = execute_notify_with_fallback(
+            &s_hang,
+            "vpnd blocked immich.service",
+            NOTIFY_BODY,
+            Duration::from_millis(120),
+            Duration::from_secs(1),
+            || {},
+        );
+        assert_eq!(out_c, NotifyOutcome::TimedOutReaped);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
