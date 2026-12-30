@@ -411,7 +411,7 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             },
             RouteOptionItem {
                 key: SharedString::from("direct"),
-                label: SharedString::from("Direct Internet"),
+                label: SharedString::from("Outside vpnd"),
             },
         ];
         update_model_in_place(
@@ -535,7 +535,7 @@ pub fn apply_state_to_ui(ui: &AppWindow, st: &ControllerState) {
             },
             RouteOptionItem {
                 key: SharedString::from("direct"),
-                label: SharedString::from("Direct Internet"),
+                label: SharedString::from("Outside vpnd"),
             },
         ];
         update_model_in_place(
@@ -925,6 +925,7 @@ pub fn sync_config_draft_to_ui(ui: &AppWindow, st: &ControllerState) {
         .collect();
     ui.set_lan_udp_ports(ModelRc::from(Rc::new(VecModel::from(lan_udp))));
     ui.set_auto_allow_container_lan_ports(st.draft_config.auto_allow_container_lan_ports);
+    ui.set_auto_allow_external_services(st.draft_config.auto_allow_external_services);
     ui.set_notify_blocked_services(st.draft_config.notify_blocked_services);
 }
 
@@ -1566,6 +1567,8 @@ fn service_info_to_item(s: &ServicePolicyInfo, now_epoch: u64) -> ServiceEntryIt
             s.category.as_str()
         }),
         external_direct_only: s.external_direct_only,
+        auto_allowed: s.auto_allowed,
+        has_explicit_policy: s.has_explicit_policy,
         installed: s.installed,
         preset_id: SharedString::from(s.preset_id.as_str()),
         preset_label: SharedString::from(s.preset_label.as_str()),
@@ -1577,7 +1580,7 @@ fn service_info_to_item(s: &ServicePolicyInfo, now_epoch: u64) -> ServiceEntryIt
             s.active_state.as_str()
         }),
         active_route: SharedString::from(if s.active_route.is_empty() {
-            "block"
+            if s.auto_allowed { "direct" } else { "block" }
         } else {
             s.active_route.as_str()
         }),
@@ -1641,16 +1644,24 @@ pub fn build_service_items(
 
     let mut svc_items = Vec::new();
     for s in &snap.services {
+        let matches_outside = s.external_direct_only
+            && (s.auto_allowed || s.effective_target == "direct")
+            && ("outside vpnd".starts_with(&query) || query.contains("outside"));
         if !query.is_empty()
             && !s.unit.to_ascii_lowercase().contains(&query)
             && !s.policy.to_ascii_lowercase().contains(&query)
             && !s.effective_target.to_ascii_lowercase().contains(&query)
             && !s.last_dest.to_ascii_lowercase().contains(&query)
+            && !matches_outside
         {
             continue;
         }
         match st.services_filter {
-            1 if s.policy == "block" && !s.dropin_present && !s.source.contains("config") => {
+            1 if s.policy == "block"
+                && !s.dropin_present
+                && !s.has_explicit_policy
+                && !s.source.contains("config") =>
+            {
                 continue;
             }
             2 if s.allowed_attempts == 0 && s.blocked_attempts == 0 => continue,
@@ -1670,6 +1681,22 @@ pub fn build_service_items(
     (svc_items, crit_items, total, needs_restart_count)
 }
 
+pub fn compute_unapplied_detected_presets(snap: &ServicesSnapshot) -> Vec<String> {
+    let mut pending_names: Vec<String> = Vec::new();
+    for s in &snap.services {
+        if s.external_direct_only && snap.auto_allow_external_services {
+            continue;
+        }
+        if !s.recommended_policy.is_empty()
+            && s.policy != s.recommended_policy
+            && !pending_names.contains(&s.unit)
+        {
+            pending_names.push(s.unit.clone());
+        }
+    }
+    pending_names
+}
+
 pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1679,6 +1706,7 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
     if let Some(ref snap) = st.services {
         ui.set_ebpf_active(snap.ebpf_active);
         ui.set_ebpf_error(SharedString::from(snap.ebpf_error.as_deref().unwrap_or("")));
+        ui.set_services_auto_allow_external(snap.auto_allow_external_services);
         ui.set_system_critical_label(SharedString::from(
             if snap.system_critical_label.is_empty() {
                 SYSTEM_CRITICAL_LABEL
@@ -1698,15 +1726,7 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
             snap.services_error.as_deref().unwrap_or(""),
         ));
 
-        let mut pending_names: Vec<String> = Vec::new();
-        for s in &snap.services {
-            if !s.recommended_policy.is_empty()
-                && s.policy != s.recommended_policy
-                && !pending_names.contains(&s.unit)
-            {
-                pending_names.push(s.unit.clone());
-            }
-        }
+        let pending_names = compute_unapplied_detected_presets(snap);
         ui.set_has_unapplied_detected_presets(!pending_names.is_empty());
         ui.set_detected_presets_summary(SharedString::from(if pending_names.is_empty() {
             String::new()
@@ -1730,6 +1750,7 @@ pub fn sync_services_to_ui(ui: &AppWindow, st: &ControllerState) {
         ui.set_services_filter_mode(st.services_filter);
         ui.set_ebpf_active(false);
         ui.set_ebpf_error(SharedString::from(""));
+        ui.set_services_auto_allow_external(st.draft_config.auto_allow_external_services);
         ui.set_system_critical_label(SharedString::from(SYSTEM_CRITICAL_LABEL));
         ui.set_external_direct_only_label(SharedString::from(SEPARATED_DIRECT_ONLY_LABEL));
         ui.set_external_observed_count(0);
@@ -1979,5 +2000,92 @@ mod tests {
         let offline_item = profile_meta_to_item(&meta, true);
         assert!(!offline_item.endpoint_stale);
         assert!(offline_item.stale_reason.is_empty());
+    }
+
+    #[test]
+    fn maps_external_auto_allowed_and_unapplied_presets() {
+        let snap_auto_on = ServicesSnapshot {
+            ok: true,
+            auto_allow_external_services: true,
+            services: vec![
+                ServicePolicyInfo {
+                    unit: "docker.service".to_owned(),
+                    policy: "direct".to_owned(),
+                    effective_target: "direct".to_owned(),
+                    category: "external_separated".to_owned(),
+                    external_direct_only: true,
+                    auto_allowed: true,
+                    has_explicit_policy: false,
+                    installed: true,
+                    preset_id: "docker".to_owned(),
+                    recommended_policy: "direct".to_owned(),
+                    active_state: "inactive".to_owned(),
+                    active_route: String::new(),
+                    ..Default::default()
+                },
+                ServicePolicyInfo {
+                    unit: "tailscaled.service".to_owned(),
+                    policy: "block".to_owned(),
+                    effective_target: "block".to_owned(),
+                    category: "external_separated".to_owned(),
+                    external_direct_only: true,
+                    auto_allowed: false,
+                    has_explicit_policy: true,
+                    installed: true,
+                    preset_id: "tailscale".to_owned(),
+                    recommended_policy: "direct".to_owned(),
+                    active_state: "active".to_owned(),
+                    active_route: "block".to_owned(),
+                    ..Default::default()
+                },
+                ServicePolicyInfo {
+                    unit: "syncthing.service".to_owned(),
+                    policy: "block".to_owned(),
+                    effective_target: "block".to_owned(),
+                    category: "controllable".to_owned(),
+                    external_direct_only: false,
+                    installed: true,
+                    preset_id: "syncthing".to_owned(),
+                    recommended_policy: "direct".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let st = ControllerState {
+            services: Some(snap_auto_on.clone()),
+            ..Default::default()
+        };
+        let (items, _, _, _) = build_service_items(&st, 1000);
+        assert_eq!(items.len(), 3);
+        // Inactive auto-allowed external service keeps "direct" (Outside vpnd) active_route, never "block"
+        assert!(items[0].auto_allowed);
+        assert_eq!(items[0].active_route.as_str(), "direct");
+        assert!(!items[0].has_explicit_policy);
+        // Explicitly blocked external service still keeps explicit override state
+        assert!(!items[1].auto_allowed);
+        assert!(items[1].has_explicit_policy);
+        assert_eq!(items[1].active_route.as_str(), "block");
+
+        // Auto-allow ON suppresses external services (even explicitly blocked ones) from Overview preset banner
+        assert_eq!(
+            compute_unapplied_detected_presets(&snap_auto_on),
+            vec!["syncthing.service".to_owned()]
+        );
+
+        // Auto-allow OFF surfaces unconfigured external presets as pending ("Allow Outside vpnd")
+        let mut snap_auto_off = snap_auto_on;
+        snap_auto_off.auto_allow_external_services = false;
+        snap_auto_off.services[0].policy = "block".to_owned();
+        snap_auto_off.services[0].auto_allowed = false;
+        assert_eq!(
+            compute_unapplied_detected_presets(&snap_auto_off),
+            vec![
+                "docker.service".to_owned(),
+                "tailscaled.service".to_owned(),
+                "syncthing.service".to_owned(),
+            ]
+        );
     }
 }

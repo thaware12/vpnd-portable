@@ -186,6 +186,7 @@ export component AppWindow inherits Window {
     in-out property <[string]> lan-tcp-ports: [];
     in-out property <[string]> lan-udp-ports: [];
     in-out property <bool> auto-allow-container-lan-ports: false;
+    in-out property <bool> auto-allow-external-services: true;
     in-out property <bool> notify-blocked-services: true;
     in-out property <[DetectedPortItem]> detected-ports: [];
     in-out property <string> config-status-text: "";
@@ -237,8 +238,9 @@ export component AppWindow inherits Window {
     // Services tab (Phase 5)
     in-out property <bool> ebpf-active: false;
     in-out property <string> ebpf-error: "";
+    in-out property <bool> services-auto-allow-external: true;
     in-out property <string> system-critical-label: "System Critical · Uses network outside vpnd";
-    in-out property <string> external-direct-only-label: "External · Direct / Blocked only (not VPN-routed)";
+    in-out property <string> external-direct-only-label: "External · Managed outside vpnd";
     in-out property <int> external-observed-count: 0;
     in-out property <string> services-error: "";
     in-out property <string> services-status-text: "";
@@ -316,6 +318,7 @@ export component AppWindow inherits Window {
     callback add-lan-udp-port(string);
     callback remove-lan-udp-port(string);
     callback set-auto-allow-container-lan(bool);
+    callback set-auto-allow-external-services(bool);
     callback set-notify-blocked-services(bool);
     callback toggle-detected-lan-port(string, int, bool, bool);
     callback save-config();
@@ -969,6 +972,7 @@ export component AppWindow inherits Window {
                                 lan-tcp-ports: root.lan-tcp-ports;
                                 lan-udp-ports: root.lan-udp-ports;
                                 auto-allow-container-lan-ports: root.auto-allow-container-lan-ports;
+                                auto-allow-external-services: root.auto-allow-external-services;
                                 notify-blocked-services: root.notify-blocked-services;
                                 detected-ports: root.detected-ports;
                                 config-status-text: root.config-status-text;
@@ -1001,6 +1005,7 @@ export component AppWindow inherits Window {
                                 add-lan-udp-port(p) => { root.add-lan-udp-port(p); }
                                 remove-lan-udp-port(p) => { root.remove-lan-udp-port(p); }
                                 set-auto-allow-container-lan(en) => { root.set-auto-allow-container-lan(en); }
+                                set-auto-allow-external-services(en) => { root.set-auto-allow-external-services(en); }
                                 set-notify-blocked-services(en) => { root.set-notify-blocked-services(en); }
                                 toggle-detected-lan-port(proto, port, is_kde, allowed) => {
                                     root.toggle-detected-lan-port(proto, port, is_kde, allowed);
@@ -1078,6 +1083,7 @@ export component AppWindow inherits Window {
                                 daemon-online: root.daemon-online;
                                 ebpf-active: root.ebpf-active;
                                 ebpf-error: root.ebpf-error;
+                                auto-allow-external-services: root.services-auto-allow-external;
                                 system-critical-label: root.system-critical-label;
                                 external-direct-only-label: root.external-direct-only-label;
                                 effective-global: root.effective-global;

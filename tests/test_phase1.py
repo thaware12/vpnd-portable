@@ -1229,16 +1229,24 @@ class Phase1VpnAdminTests(unittest.TestCase):
             th.join(timeout=2.0)
 
     def test_v321_notify_config_and_stale_endpoint_heuristics(self):
-        # 1) notify_blocked_services defaults True and validates strictly bool
+        # 1) notify_blocked_services & auto_allow_external_services default True and validate strictly bool
         norm_def = vpnd.validate_config_payload({"direct_dns": ["1.1.1.1"]}, allow_unknown=False)
         self.assertTrue(norm_def["notify_blocked_services"])
+        self.assertTrue(norm_def["auto_allow_external_services"])
         norm_false = vpnd.validate_config_payload(
-            {"direct_dns": ["1.1.1.1"], "notify_blocked_services": False},
+            {
+                "direct_dns": ["1.1.1.1"],
+                "notify_blocked_services": False,
+                "auto_allow_external_services": False,
+            },
             allow_unknown=False,
         )
         self.assertFalse(norm_false["notify_blocked_services"])
+        self.assertFalse(norm_false["auto_allow_external_services"])
         with self.assertRaises(ValueError):
             vpnd.validate_config_payload({"notify_blocked_services": "yes"}, allow_unknown=False)
+        with self.assertRaises(ValueError):
+            vpnd.validate_config_payload({"auto_allow_external_services": "yes"}, allow_unknown=False)
 
         # 2) Pure heuristic matrix
         # Missing origin_host -> never stale

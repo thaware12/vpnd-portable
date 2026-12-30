@@ -2630,21 +2630,36 @@ out_p.write_text(json.dumps({
                     ext_tmp_unit_path.unlink(missing_ok=True)
                 shutil.rmtree(Path("/etc/systemd/system") / f"{ext_tmp_unit}.d", ignore_errors=True)
             run(["systemctl", "daemon-reload"], check=False)
+            try:
+                rpc_as_user(target_user, {"action": "set_global_enabled", "value": orig_global_en})
+                rpc_as_user(target_user, {"action": "set_global_route", "route": orig_global_rt})
+            except Exception:
+                pass
+            run(["systemctl", "stop", "vpnd.service"], check=False)
             if orig_svc_txt is not None:
                 svc_file.write_text(orig_svc_txt, encoding="utf-8")
             else:
                 svc_file.write_text("{}\n", encoding="utf-8")
             if orig_hist_txt is not None:
-                hist_file.write_text(orig_hist_txt, encoding="utf-8")
+                try:
+                    h_obj = json.loads(orig_hist_txt)
+                    if isinstance(h_obj, dict) and isinstance(h_obj.get("services"), dict):
+                        h_obj["services"] = {
+                            k: v
+                            for k, v in h_obj["services"].items()
+                            if not str(k).strip().lower().startswith(("selftest-svc-", "vpnd-selftest-"))
+                        }
+                        hist_file.write_text(
+                            json.dumps(h_obj, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        hist_file.write_text(orig_hist_txt, encoding="utf-8")
+                except Exception:
+                    hist_file.write_text(orig_hist_txt, encoding="utf-8")
             else:
                 hist_file.unlink(missing_ok=True)
-            try:
-                rpc_as_user(target_user, {"action": "set_global_enabled", "value": orig_global_en})
-                rpc_as_user(target_user, {"action": "set_global_route", "route": orig_global_rt})
-                rpc_as_user(target_user, {"action": "reload"})
-            except Exception:
-                pass
-            run(["systemctl", "restart", "vpnd.service"], check=False)
+            run(["systemctl", "start", "vpnd.service"], check=False)
             dl_fin = time.time() + 8.0
             while time.time() < dl_fin:
                 try:

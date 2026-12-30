@@ -352,6 +352,7 @@ class Phase5UnitTests(unittest.TestCase):
                     side_effect=lambda u: runtime_us_ca if u == "reflector.service" else runtime_inactive,
                 ),
                 mock.patch.object(d, "_discover_installed_ecosystem_units", return_value=[]),
+                mock.patch.object(d, "_discover_active_external_units", return_value=set()),
                 mock.patch.object(d, "_get_nft_set_elems", return_value=set()),
             ):
                 # 1) Global = us_ca -> matches live_netns ns-us_ca-g1 -> needs_restart False
@@ -415,10 +416,13 @@ class Phase5UnitTests(unittest.TestCase):
             "has_dns_bind": True,
             "dropin_present": True,
         }
-        with mock.patch.object(
-            d,
-            "_inspect_unit_runtime",
-            side_effect=lambda u: rt_caddy if u == "caddy.service" else rt_refl,
+        with (
+            mock.patch.object(
+                d,
+                "_inspect_unit_runtime",
+                side_effect=lambda u: rt_caddy if u == "caddy.service" else rt_refl,
+            ),
+            mock.patch.object(d, "_discover_active_external_units", return_value=set()),
         ):
             l2_p, _l2_i, l3_p, _l3_i = d._get_authorized_service_direct_cgroups()
             self.assertEqual(l2_p, {"system.slice/caddy.service"})
@@ -848,6 +852,7 @@ with (
             mock.patch.object(d, "verify_firewall_integrity", return_value=2),
             mock.patch.object(d, "_find_missing_direct_cgroups", return_value=[]),
             mock.patch.object(d, "_discover_installed_ecosystem_units", return_value=[]),
+            mock.patch.object(d, "_discover_active_external_units", return_value=set()),
             mock.patch.object(d, "_inspect_unit_runtime", return_value={
                 "id": "",
                 "load_state": "loaded",
@@ -939,6 +944,413 @@ with (
             st3 = d.handle_request(1000, {"action": "status"})
             self.assertEqual([e["unit"] for e in st3["recent_blocked_services"]], ["immich.service"])
             self.assertEqual(st3["last_blocked_event"]["unit"], "immich.service")
+
+    def test_v322_auto_allow_external_services_ebpf_and_explicit_block(self):
+        d = self._make_stub_daemon()
+        d.config["auto_allow_external_services"] = True
+        d._blocked_alert_seq = 0
+        d._session_blocked_alerts = {}
+
+        def make_rt(unit: str, active: bool = True, depth: int = 2, dropin: bool = False):
+            cg = (
+                f"system.slice/system-nebula.slice/{unit}"
+                if depth == 3
+                else f"system.slice/{unit}"
+            )
+            return {
+                "id": unit,
+                "load_state": "loaded",
+                "active_state": "active" if active else "inactive",
+                "sub_state": "running" if active else "dead",
+                "main_pid": 4321 if active else 0,
+                "cgroup": cg if active else "",
+                "cgroup_depth": depth if active else 0,
+                "is_host_netns": True,
+                "live_netns": None,
+                "has_dns_bind": dropin,
+                "dropin_present": dropin,
+            }
+
+        rt_map = {
+            "docker.service": make_rt("docker.service", active=False),
+            "containerd.service": make_rt("containerd.service", active=True),
+            "tailscaled.service": make_rt("tailscaled.service", active=True),
+            "nebula@prod.service": make_rt("nebula@prod.service", active=True, depth=3),
+            "openvpn-selftest-abc.service": make_rt("openvpn-selftest-abc.service", active=True),
+        }
+
+        nft_state = {
+            "service_direct_cgroups": [],
+            "service_direct_cgroups_l3": [],
+        }
+
+        def fake_run(cmd, check=True, input_text=None, timeout=None):
+            if cmd[0] == "nft" and "list" in cmd and "set" in cmd:
+                sname = cmd[-1]
+                return _nft_ok(json.dumps({
+                    "nftables": [{"set": {"name": sname, "type": "cgroupsv2", "elem": list(nft_state[sname])}}]
+                }))
+            if cmd[:4] == ["nft", "delete", "element", "inet"]:
+                sname = cmd[5]
+                raw_el = cmd[6].strip("{} \"")
+                nft_state[sname] = [x for x in nft_state[sname] if x != raw_el]
+                return _nft_ok()
+            if cmd[:4] == ["nft", "add", "element", "inet"]:
+                sname = cmd[5]
+                raw_el = cmd[6].strip("{} \"")
+                if raw_el not in nft_state[sname]:
+                    nft_state[sname].append(raw_el)
+                return _nft_ok()
+            return _nft_ok()
+
+        active_ext = {"containerd.service", "tailscaled.service", "nebula@prod.service"}
+        eco_units = [
+            ("docker.service", next(s for s in vpnd.ECOSYSTEM_SERVICE_SPECS if s["preset_id"] == "docker")),
+            ("tailscaled.service", next(s for s in vpnd.ECOSYSTEM_SERVICE_SPECS if s["preset_id"] == "tailscale")),
+        ]
+
+        with (
+            mock.patch.object(vpnd, "SERVICES_FILE", self.tmp / "missing-services.json"),
+            mock.patch.object(vpnd, "run_cmd", side_effect=fake_run),
+            mock.patch.object(d, "_inspect_unit_runtime", side_effect=lambda u: rt_map.get(u, make_rt(u, active=False))),
+            mock.patch.object(d, "_discover_active_external_units", return_value=active_ext),
+            mock.patch.object(d, "_discover_installed_ecosystem_units", return_value=eco_units),
+        ):
+            # 1) Auto-allow ON: active external units enrolled automatically (depth 2 & depth 3); selftest excluded
+            l2_p, _l2_i, l3_p, _l3_i = d._get_authorized_service_direct_cgroups()
+            self.assertEqual(l2_p, {"system.slice/containerd.service", "system.slice/tailscaled.service"})
+            self.assertEqual(l3_p, {"system.slice/system-nebula.slice/nebula@prod.service"})
+            self.assertTrue(d._is_configured_service_cgroup("system.slice/tailscaled.service"))
+            self.assertFalse(d._is_configured_service_cgroup("init.scope"))
+            self.assertFalse(d._is_configured_service_cgroup("system.slice/openvpn-selftest-abc.service"))
+
+            d._reconcile_service_cgroups()
+            self.assertIn("system.slice/tailscaled.service", nft_state["service_direct_cgroups"])
+            self.assertIn("system.slice/containerd.service", nft_state["service_direct_cgroups"])
+            self.assertIn("system.slice/system-nebula.slice/nebula@prod.service", nft_state["service_direct_cgroups_l3"])
+
+            # 2) Snapshot reports Outside vpnd (Auto) even when Unit: inactive, with no bogus needs_restart
+            snap_on = d.get_services_snapshot()
+            self.assertTrue(snap_on["auto_allow_external_services"])
+            self.assertEqual(snap_on["external_direct_only_label"], vpnd.SEPARATED_DIRECT_ONLY_LABEL)
+            by_u = {s["unit"]: s for s in snap_on["services"]}
+            self.assertEqual(by_u["docker.service"]["policy"], "direct")
+            self.assertEqual(by_u["docker.service"]["active_route"], "direct")
+            self.assertTrue(by_u["docker.service"]["auto_allowed"])
+            self.assertFalse(by_u["docker.service"]["has_explicit_policy"])
+            self.assertEqual(by_u["tailscaled.service"]["policy"], "direct")
+            self.assertTrue(by_u["tailscaled.service"]["auto_allowed"])
+            self.assertFalse(by_u["tailscaled.service"]["needs_restart"])
+            self.assertIn("containerd.service", by_u)
+
+            # 3) Explicit "block" override removes tailscaled from @service_direct_cgroups and blocks it
+            d.service_policies["tailscaled.service"] = "block"
+            svc_file = self.tmp / "services-override.json"
+            svc_file.write_text(json.dumps({"tailscaled.service": "block"}), encoding="utf-8")
+            with mock.patch.object(vpnd, "SERVICES_FILE", svc_file):
+                d._reconcile_service_cgroups()
+                self.assertNotIn("system.slice/tailscaled.service", nft_state["service_direct_cgroups"])
+                self.assertIn("system.slice/containerd.service", nft_state["service_direct_cgroups"])
+                self.assertFalse(d._is_external_unit_auto_allowed_locked("tailscaled.service"))
+                self.assertTrue(d._is_configured_service_cgroup("system.slice/tailscaled.service"))
+                snap_blk = d.get_services_snapshot()
+                by_u_blk = {s["unit"]: s for s in snap_blk["services"]}
+                self.assertEqual(by_u_blk["tailscaled.service"]["policy"], "block")
+                self.assertFalse(by_u_blk["tailscaled.service"]["auto_allowed"])
+                self.assertTrue(by_u_blk["tailscaled.service"]["has_explicit_policy"])
+
+            # 4) Dynamic eBPF event on newly started netbird.service enrolls cgroup immediately with zero alerts
+            d.service_policies.clear()
+            nft_state["service_direct_cgroups"].clear()
+            rt_map["netbird.service"] = make_rt("netbird.service", active=True)
+            ev_nb = mock.Mock(
+                cgroup_id=999,
+                ancestor_l2=999,
+                ancestor_l3=0,
+                proto=socket.IPPROTO_UDP,
+                dport=443,
+                dst_ip="203.0.113.5",
+                comm="netbird",
+                hook=1,
+            )
+            with (
+                mock.patch.object(d, "_resolve_cgroup_rel_for_event", return_value="system.slice/netbird.service"),
+                mock.patch.object(vpnd, "_query_unit_aliases", side_effect=lambda u: [u]),
+            ):
+                d._on_ebpf_event(ev_nb)
+            self.assertIn("system.slice/netbird.service", nft_state["service_direct_cgroups"])
+            self.assertIn("netbird.service", d.external_services_observed)
+            recent_blk, last_blk = d._build_recent_blocked_summary()
+            self.assertEqual(recent_blk, [])
+            self.assertIsNone(last_blk)
+
+            # 5) Toggle auto_allow_external_services OFF revokes unconfigured external cgroups
+            d.config["auto_allow_external_services"] = False
+            d._reconcile_service_cgroups()
+            self.assertEqual(nft_state["service_direct_cgroups"], [])
+            self.assertEqual(nft_state["service_direct_cgroups_l3"], [])
+            snap_off = d.get_services_snapshot()
+            self.assertFalse(snap_off["auto_allow_external_services"])
+            by_u_off = {s["unit"]: s for s in snap_off["services"]}
+            self.assertEqual(by_u_off["docker.service"]["policy"], "block")
+            self.assertFalse(by_u_off["docker.service"]["auto_allowed"])
+
+    def test_v322_prunes_dead_selftest_svc_history_on_load_startup_and_reload(self):
+        hist_file = self.tmp / "service-history.json"
+        hist_file.write_text(
+            json.dumps({
+                "version": 1,
+                "services": {
+                    "selftest-svc-dead1234.service": {
+                        "unit": "selftest-svc-dead1234.service",
+                        "category": "controllable",
+                        "blocked_attempts": 5,
+                        "last_seen": 1000,
+                    },
+                    "selftest-svc-live5678.service": {
+                        "unit": "selftest-svc-live5678.service",
+                        "category": "controllable",
+                        "blocked_attempts": 2,
+                        "last_seen": 1001,
+                    },
+                    "vpnd-selftest-host-dead9.service": {
+                        "unit": "vpnd-selftest-host-dead9.service",
+                        "category": "controllable",
+                        "blocked_attempts": 1,
+                        "last_seen": 1002,
+                    },
+                    "caddy.service": {
+                        "unit": "caddy.service",
+                        "category": "controllable",
+                        "allowed_attempts": 3,
+                        "last_seen": 1003,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        live_units = {"selftest-svc-live5678.service", "caddy.service"}
+
+        def fake_unit_exists(u: str) -> bool:
+            return u in live_units
+
+        d = self._make_stub_daemon()
+        with (
+            mock.patch.object(vpnd, "SERVICE_HISTORY_FILE", hist_file),
+            mock.patch.object(vpnd, "_systemd_unit_exists", side_effect=fake_unit_exists),
+        ):
+            loaded = d._load_service_history()
+            self.assertEqual(set(loaded.keys()), {"selftest-svc-live5678.service", "caddy.service"})
+            self.assertTrue(d._service_history_dirty)
+
+            # Simulate unit existing during Test 24 restart, then removed before subsequent reload/prune
+            d.service_history = dict(loaded)
+            d._service_history_dirty = False
+            live_units.discard("selftest-svc-live5678.service")
+            pruned = d._prune_dead_selftest_services()
+            self.assertEqual(pruned, ["selftest-svc-live5678.service"])
+            self.assertEqual(set(d.service_history.keys()), {"caddy.service"})
+            d._save_service_history()
+
+        saved_after = json.loads(hist_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved_after["services"].keys()), {"caddy.service"})
+
+    def test_escaped_systemd_units_do_not_break_discovery_cgroups_or_firewall_restore(self):
+        d = self._make_stub_daemon()
+        d.config["auto_allow_external_services"] = True
+        d.config["auto_allow_container_lan_ports"] = False
+        d.dns_probe_cache = (("1.1.1.1",), 9999999999.0)
+        d.resolv_mode = "file"
+        d.resolv_target = "/etc/resolv.conf"
+        d._pinned_dns_gens = {}
+        d._session_blocked_alerts = {}
+        d._blocked_alert_seq = 0
+
+        escaped_fsck = r"systemd-fsck@dev-disk-by\x2duuid-5D1D\x2d3551.service"
+        backlight_unit = "systemd-backlight@backlight:acpi_video0.service"
+        list_units_stdout = "\n".join([
+            f"  {escaped_fsck} loaded active exited File System Check on /dev/disk/by-uuid/5D1D-3551",
+            f"  {backlight_unit} loaded active exited Load/Save Screen Backlight Brightness",
+            "  tailscaled.service loaded active running Tailscale node agent",
+            "  docker.service loaded active running Docker Application Container Engine",
+            "  NetworkManager.service loaded active running Network Manager",
+        ]) + "\n"
+
+        def fake_probe(cmd, timeout=2.0):
+            if cmd[:2] == ["systemctl", "list-units"]:
+                return _nft_ok(list_units_stdout)
+            if cmd[:2] == ["systemctl", "list-unit-files"]:
+                return _nft_ok(
+                    "docker.service enabled\ntailscaled.service enabled\n"
+                    f"{escaped_fsck} static\n"
+                )
+            if cmd[:2] == ["systemctl", "show"]:
+                unit = cmd[-1]
+                if unit in ("tailscaled.service", "docker.service"):
+                    return _nft_ok(
+                        f"Id={unit}\nLoadState=loaded\nActiveState=active\n"
+                        f"SubState=running\nMainPID=0\nControlGroup=/system.slice/{unit}\n"
+                        "BindReadOnlyPaths=\nNetworkNamespacePath=\n"
+                    )
+                return _nft_ok(
+                    f"Id={unit}\nLoadState=loaded\nActiveState=inactive\n"
+                    "SubState=dead\nMainPID=0\nControlGroup=\n"
+                    "BindReadOnlyPaths=\nNetworkNamespacePath=\n"
+                )
+            return _nft_ok()
+
+        nft_state = {
+            "direct_cgroups": [],
+            "service_direct_cgroups": [],
+            "service_direct_cgroups_l3": [],
+        }
+
+        def fake_run(cmd, check=True, input_text=None, timeout=None):
+            if cmd[:4] == ["nft", "-n", "-j", "list"] and "table" in cmd:
+                table_payload = {
+                    "nftables": [
+                        {"chain": {"name": "input", "hook": "input", "policy": "drop"}},
+                        {"chain": {"name": "forward", "hook": "forward", "policy": "drop"}},
+                        {"chain": {"name": "output", "hook": "output", "policy": "drop"}},
+                        {"set": {"name": "direct_cgroups", "type": "cgroupsv2", "elem": list(nft_state["direct_cgroups"])}},
+                        {"set": {"name": "service_direct_cgroups", "type": "cgroupsv2", "elem": list(nft_state["service_direct_cgroups"])}},
+                        {"set": {"name": "service_direct_cgroups_l3", "type": "cgroupsv2", "elem": list(nft_state["service_direct_cgroups_l3"])}},
+                        {"set": {"name": "wg_endpoints_v4", "type": "ipv4_addr . inet_service", "elem": [{"concat": ["198.51.100.10", 51820]}]}},
+                        {"set": {"name": "wg_endpoints_v6", "type": "ipv6_addr . inet_service", "elem": []}},
+                        {"set": {"name": "lo_tcp_ports", "type": "inet_service", "elem": []}},
+                        {"set": {"name": "lo_udp_ports", "type": "inet_service", "elem": []}},
+                        {"set": {"name": "lan_inbound_tcp_ports", "type": "inet_service", "elem": []}},
+                        {"set": {"name": "lan_inbound_udp_ports", "type": "inet_service", "elem": []}},
+                    ]
+                }
+                return _nft_ok(json.dumps(table_payload))
+            if cmd[:3] == ["nft", "-j", "list"] and "set" in cmd:
+                sname = cmd[-1]
+                return _nft_ok(json.dumps({
+                    "nftables": [{"set": {"name": sname, "type": "cgroupsv2", "elem": list(nft_state[sname])}}]
+                }))
+            if cmd[:4] == ["nft", "-n", "-j", "list"] and "set" in cmd:
+                sname = cmd[-1]
+                return _nft_ok(json.dumps({
+                    "nftables": [{"set": {"name": sname, "type": "cgroupsv2", "elem": list(nft_state[sname])}}]
+                }))
+            if cmd[:4] == ["nft", "delete", "element", "inet"]:
+                sname = cmd[5]
+                raw_el = cmd[6].strip("{} \"")
+                nft_state[sname] = [x for x in nft_state[sname] if x != raw_el]
+                return _nft_ok()
+            if cmd[:4] == ["nft", "add", "element", "inet"]:
+                sname = cmd[5]
+                raw_el = cmd[6].strip("{} \"")
+                if raw_el not in nft_state[sname]:
+                    nft_state[sname].append(raw_el)
+                return _nft_ok()
+            if cmd[:2] == ["nft", "-f"]:
+                return _nft_ok()
+            if cmd[:2] == ["ip", "netns"]:
+                return _nft_ok("ns-us_ca-g1\nns-offline\n")
+            if cmd[:2] == ["systemctl", "list-units"]:
+                return _nft_ok("")
+            return _nft_ok()
+
+        fake_out_rules = [
+            'oifname "lo" tcp dport @lo_tcp_ports accept',
+            'oifname "lo" udp dport @lo_udp_ports accept',
+            "meta mark 0xca6c ip daddr . udp dport @wg_endpoints_v4 accept",
+            "meta mark 0xca6c ip6 daddr . udp dport @wg_endpoints_v6 accept",
+            "socket cgroupv2 level 2 @direct_cgroups accept",
+            "socket cgroupv2 level 2 @service_direct_cgroups accept",
+            "socket cgroupv2 level 3 @service_direct_cgroups_l3 accept",
+            "reject with icmpx admin-prohibited",
+        ]
+
+        with (
+            mock.patch.object(vpnd, "_run_probe", side_effect=fake_probe),
+            mock.patch.object(vpnd, "run_cmd", side_effect=fake_run),
+            mock.patch.object(vpnd, "SERVICES_FILE", self.tmp / "missing-services.json"),
+            mock.patch.object(vpnd, "SERVICE_DNS_BASE", self.tmp / "service-dns"),
+            mock.patch.object(vpnd, "SERVICE_NETNS_BASE", self.tmp / "service-netns"),
+            mock.patch.object(vpnd, "DNS_BASE", self.tmp / "dns"),
+            mock.patch.object(vpnd, "MIRROR_BASE", self.tmp / "dir-mirror"),
+            mock.patch.object(vpnd, "NETNS_ETC", self.tmp / "netns-etc"),
+            mock.patch.object(
+                d,
+                "_extract_chain_rules",
+                side_effect=lambda cname: (
+                    ['iifname "lo" accept', "ct state established,related accept"]
+                    if cname == "input"
+                    else ([] if cname == "forward" else fake_out_rules)
+                ),
+            ),
+        ):
+            # 1) Active external discovery ignores escaped unit and keeps tailscaled & docker
+            ext = d._discover_active_external_units()
+            self.assertEqual(ext, {"tailscaled.service", "docker.service"})
+
+            # 2) Authorized service direct cgroups enrolls tailscaled & docker cleanly
+            l2_p, _l2_i, l3_p, _l3_i = d._get_authorized_service_direct_cgroups()
+            self.assertEqual(l2_p, {"system.slice/docker.service", "system.slice/tailscaled.service"})
+            self.assertEqual(l3_p, set())
+            self.assertFalse(d._is_configured_service_cgroup(f"system.slice/{escaped_fsck}"))
+
+            # 3) Full restore_trusted_firewall succeeds cleanly and reconciles docker & tailscaled
+            ev = d.restore_trusted_firewall("regression-escaped-unit")
+            self.assertTrue(ev["restored"])
+            self.assertFalse(ev["lockdown"])
+            self.assertEqual(
+                set(nft_state["service_direct_cgroups"]),
+                {"system.slice/docker.service", "system.slice/tailscaled.service"},
+            )
+
+            # 4) _on_ebpf_event and get_services_snapshot also ignore escaped units safely
+            ev_escaped = mock.Mock(
+                cgroup_id=777,
+                ancestor_l2=777,
+                ancestor_l3=0,
+                proto=socket.IPPROTO_TCP,
+                dport=443,
+                dst_ip="1.1.1.1",
+                comm="systemd-fsck",
+                hook=1,
+            )
+            with mock.patch.object(
+                d, "_resolve_cgroup_rel_for_event", return_value=f"system.slice/{escaped_fsck}"
+            ):
+                d._on_ebpf_event(ev_escaped)
+            d.service_history[escaped_fsck] = {
+                "unit": escaped_fsck,
+                "first_seen": 1000,
+                "last_seen": 1000,
+                "blocked_attempts": 1,
+            }
+            snap = d.get_services_snapshot()
+            snap_units = {s["unit"] for s in snap["services"]}
+            self.assertIn("docker.service", snap_units)
+            self.assertIn("tailscaled.service", snap_units)
+            self.assertNotIn(escaped_fsck, snap_units)
+
+    def test_watchdog_loop_keeps_sending_heartbeat_when_restore_raises(self):
+        d = self._make_stub_daemon()
+        d.running = True
+        d._ebpf_active = False
+        notifications = []
+
+        def fake_notify(msg: str) -> None:
+            notifications.append(msg)
+
+        def stop_after_tick(_secs: float) -> None:
+            d.running = False
+
+        with (
+            mock.patch.object(d, "verify_firewall_integrity", side_effect=RuntimeError("simulated fw failure")),
+            mock.patch.object(d, "restore_trusted_firewall", side_effect=RuntimeError("simulated restore failure")),
+            mock.patch.object(vpnd, "sd_notify", side_effect=fake_notify),
+            mock.patch.object(vpnd.time, "sleep", side_effect=stop_after_tick),
+        ):
+            d.watchdog_loop()
+
+        self.assertEqual(notifications, ["WATCHDOG=1"])
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ class Phase3IntegrationUnitTests(unittest.TestCase):
         )
 
         with (
+            mock.patch.object(sync_mod, "VPN_RUN_BIN", "/usr/local/bin/vpn-run"),
             mock.patch.object(sync_mod, "APP_SRC_DIRS", [sys_apps]),
             mock.patch.object(sync_mod, "USER_APP_DIR", user_apps),
             mock.patch.object(sync_mod, "BACKUP_ROOT", self.tmp / "bak"),

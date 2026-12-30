@@ -564,6 +564,8 @@ fn spawn_commit_settings(
                                     w.config.lan_inbound_udp_ports.clone();
                                 st.draft_config.auto_allow_container_lan_ports =
                                     w.config.auto_allow_container_lan_ports;
+                                st.draft_config.auto_allow_external_services =
+                                    w.config.auto_allow_external_services;
                                 st.draft_config.notify_blocked_services =
                                     w.config.notify_blocked_services;
                             } else {
@@ -2288,6 +2290,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_set_auto_allow_container_lan(move |enabled| {
             spawn_toggle_config_bool(&weak, &st_c, &admin_c, &client_c, enabled, |cfg, val| {
                 cfg.auto_allow_container_lan_ports = val
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let st_c = Arc::clone(&st_arc);
+        let admin_c = admin.clone();
+        let client_c = client.clone();
+        ui.on_set_auto_allow_external_services(move |enabled| {
+            spawn_toggle_config_bool(&weak, &st_c, &admin_c, &client_c, enabled, |cfg, val| {
+                cfg.auto_allow_external_services = val
             });
         });
     }

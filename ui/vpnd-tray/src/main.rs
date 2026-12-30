@@ -1558,10 +1558,14 @@ mod tests {
                 ev("NetworkManager.service", 1, 100, 1),
                 ev("systemd-resolved.service", 2, 100, 1),
                 ev("docker.service", 3, 100, 1),
-                ev("vpn-selftest-1.service", 4, 100, 1),
-                ev("vpnd-selftest-host-9.service", 5, 100, 1),
-                ev("selftest-svc-1.service", 6, 100, 1),
-                ev("vpnd-direct-kitty.service", 7, 100, 1),
+                ev("containerd.service", 4, 100, 1),
+                ev("podman.service", 5, 100, 1),
+                ev("tailscaled.service", 6, 100, 1),
+                ev("netbird.service", 7, 100, 1),
+                ev("vpn-selftest-1.service", 8, 100, 1),
+                ev("vpnd-selftest-host-9.service", 9, 100, 1),
+                ev("selftest-svc-1.service", 10, 100, 1),
+                ev("vpnd-direct-kitty.service", 11, 100, 1),
             ],
         );
         assert!(tracker.evaluate(&filtered_snap, t0).is_empty());

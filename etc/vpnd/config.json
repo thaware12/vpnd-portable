@@ -25,5 +25,6 @@
   "lan_inbound_tcp_ports": [],
   "lan_inbound_udp_ports": [],
   "auto_allow_container_lan_ports": false,
+  "auto_allow_external_services": true,
   "notify_blocked_services": true
 }

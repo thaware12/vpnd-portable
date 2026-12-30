@@ -245,7 +245,7 @@ def detect_other_prefix_artifacts(own_prefix: str) -> list[str]:
 MAX_WG_CONF_BYTES = 65536
 MAX_SERVICE_HISTORY_ENTRIES = 512
 SEPARATED_LABEL = "Separated · Not routed by vpnd"
-SEPARATED_DIRECT_ONLY_LABEL = "External · Direct / Blocked only (not VPN-routed)"
+SEPARATED_DIRECT_ONLY_LABEL = "External · Managed outside vpnd"
 SYSTEM_CRITICAL_LABEL = "System Critical · Uses network outside vpnd"
 VPND_INTERNAL_PREFIXES = (
     "vpnd-direct-",
@@ -439,6 +439,7 @@ CONFIG_DEFAULTS = {
     "lan_inbound_tcp_ports": [],
     "lan_inbound_udp_ports": [],
     "auto_allow_container_lan_ports": False,
+    "auto_allow_external_services": True,
     "notify_blocked_services": True,
     "terminal": "",
     "emergency_nic_scope": "all_non_loopback",
@@ -1439,6 +1440,10 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
     if not isinstance(auto_allow_container_lan, bool):
         raise ValueError("auto_allow_container_lan_ports must be a boolean")
 
+    auto_allow_external = merged.get("auto_allow_external_services", True)
+    if not isinstance(auto_allow_external, bool):
+        raise ValueError("auto_allow_external_services must be a boolean")
+
     notify_blocked = merged.get("notify_blocked_services", True)
     if not isinstance(notify_blocked, bool):
         raise ValueError("notify_blocked_services must be a boolean")
@@ -1475,6 +1480,7 @@ def validate_config_payload(data: dict, *, allow_unknown: bool = False) -> dict:
         "lan_inbound_tcp_ports": lan_tcp,
         "lan_inbound_udp_ports": lan_udp,
         "auto_allow_container_lan_ports": auto_allow_container_lan,
+        "auto_allow_external_services": auto_allow_external,
         "notify_blocked_services": notify_blocked,
         "terminal": term_out,
         "emergency_nic_scope": nic_scope,
@@ -1556,9 +1562,50 @@ def classify_service_unit(unit: str, *, resolve_systemd: bool = True) -> str:
     return "controllable"
 
 
+def classify_service_unit_safe(unit: str, *, resolve_systemd: bool = False) -> str | None:
+    """Classify a systemd unit without raising ValueError on escaped or invalid unit names."""
+    try:
+        return classify_service_unit(unit, resolve_systemd=resolve_systemd)
+    except ValueError:
+        return None
+
+
 def is_transient_selftest_unit(unit: str) -> bool:
     """Return True for transient selftest units that must never trigger desktop alerts."""
     return str(unit or "").strip().lower().startswith(TRANSIENT_SELFTEST_PREFIXES)
+
+
+def is_selftest_svc_unit(unit: str) -> bool:
+    """Return True for transient selftest service units eligible for dead-history pruning."""
+    return str(unit or "").strip().lower().startswith(("selftest-svc-", "vpnd-selftest-"))
+
+
+def is_external_selftest_unit(unit: str) -> bool:
+    """Return True for transient or synthetic selftest units excluded from external auto-allow."""
+    low = str(unit or "").strip().lower()
+    return is_transient_selftest_unit(low) or "selftest-" in low
+
+
+def _systemd_unit_exists(unit: str) -> bool:
+    """Return False when systemd confirms unit no longer exists; fail-safe True if systemd unreachable."""
+    res = _run_probe(
+        ["systemctl", "show", "-p", "LoadState", "-p", "FragmentPath", unit],
+        timeout=2.0,
+    )
+    if res is None or res.returncode != 0:
+        return True
+    props = {}
+    for ln in res.stdout.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            props[k.strip()] = v.strip()
+    load_state = props.get("LoadState", "").lower()
+    if load_state in ("not-found", ""):
+        return False
+    frag = props.get("FragmentPath", "")
+    if frag and not os.path.exists(frag):
+        return False
+    return True
 
 
 def is_alertable_blocked_service(
@@ -1570,7 +1617,7 @@ def is_alertable_blocked_service(
     """Return True only for unconfigured, non-critical, non-selftest controllable services."""
     if not unit or is_transient_selftest_unit(unit):
         return False
-    cls = category or classify_service_unit(unit, resolve_systemd=False)
+    cls = category or classify_service_unit_safe(unit, resolve_systemd=False)
     if cls != "controllable":
         return False
     if configured_policies and unit in configured_policies:
@@ -1803,9 +1850,9 @@ class VPNDaemon:
         self.current_profile_ns = {}
         self.active_units = {}
         self.service_policies = self._load_service_policies()
-        self.service_history = self._load_service_history()
         self._service_history_dirty = False
         self._service_history_new = False
+        self.service_history = self._load_service_history()
         self._last_history_flush = 0.0
         self._stop_r = None
         self._stop_w = None
@@ -1893,9 +1940,15 @@ class VPNDaemon:
                 raw = json.loads(SERVICE_HISTORY_FILE.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and isinstance(raw.get("services"), dict):
                     out = {}
+                    pruned = False
                     for unit, entry in raw["services"].items():
                         if isinstance(unit, str) and isinstance(entry, dict):
+                            if is_selftest_svc_unit(unit) and not _systemd_unit_exists(unit):
+                                pruned = True
+                                continue
                             out[unit] = dict(entry)
+                    if pruned:
+                        self._service_history_dirty = True
                     return out
             except Exception as exc:
                 print(
@@ -1903,6 +1956,21 @@ class VPNDaemon:
                     flush=True,
                 )
         return {}
+
+    def _prune_dead_selftest_services(self) -> list[str]:
+        pruned: list[str] = []
+        with self.lock:
+            for unit in list(self.service_history.keys()):
+                if is_selftest_svc_unit(unit) and not _systemd_unit_exists(unit):
+                    self.service_history.pop(unit, None)
+                    pruned.append(unit)
+            alerts = getattr(self, "_session_blocked_alerts", None)
+            if isinstance(alerts, dict):
+                for unit in pruned:
+                    alerts.pop(unit, None)
+            if pruned:
+                self._service_history_dirty = True
+        return pruned
 
     def _save_service_history(self, force: bool = False) -> None:
         with self.lock:
@@ -2969,11 +3037,90 @@ class VPNDaemon:
             "dropin_present": dropin_present,
         }
 
+    def _is_external_unit_auto_allowed_locked(
+        self,
+        unit: str,
+        *,
+        policies: dict | None = None,
+        config: dict | None = None,
+        resolve_systemd: bool = False,
+    ) -> bool:
+        cfg = self.config if config is None else config
+        if not bool(cfg.get("auto_allow_external_services", True)):
+            return False
+        if not unit or is_external_selftest_unit(unit):
+            return False
+        cls = classify_service_unit_safe(unit, resolve_systemd=False)
+        if cls != "external_separated" and resolve_systemd:
+            cls = classify_service_unit_safe(unit, resolve_systemd=True)
+        if cls != "external_separated":
+            return False
+        pol_map = self.service_policies if policies is None else policies
+        return pol_map.get(unit) != "block"
+
+    def _discover_active_external_units(self) -> set[str]:
+        found: set[str] = set()
+        res = _run_probe(
+            [
+                "systemctl", "list-units", "--type=service",
+                "--state=active,activating,deactivating,reloading",
+                "--no-legend", "--plain",
+            ],
+            timeout=1.5,
+        )
+        if res is None or res.returncode != 0:
+            return found
+        for ln in res.stdout.splitlines():
+            parts = ln.split()
+            if not parts:
+                continue
+            tok = parts[0].strip()
+            if not tok.endswith(".service") and len(parts) > 1 and parts[1].endswith(".service"):
+                tok = parts[1].strip()
+            if not tok.endswith(".service") or "@." in tok or is_external_selftest_unit(tok):
+                continue
+            # Match known external names/prefixes before unit validation so escaped or
+            # unrelated host units (e.g. systemd-fsck@dev-disk-by\x2duuid-*.service)
+            # are skipped without raising ValueError.
+            if _classify_single_unit_name(tok.lower()) != "external_separated":
+                continue
+            try:
+                found.add(validate_service_unit_name(tok))
+            except ValueError:
+                continue
+        return found
+
+    def _add_direct_service_cgroup_paths(self, unit: str, l2_paths, l2_inos, l3_paths, l3_inos) -> None:
+        rt = self._inspect_unit_runtime(unit)
+        if rt["active_state"] not in ("active", "activating", "deactivating", "reloading"):
+            return
+        if rt["main_pid"] > 0 and not rt["is_host_netns"]:
+            return
+        cg_rel = rt["cgroup"]
+        depth = rt["cgroup_depth"]
+        if not cg_rel or depth not in (2, 3):
+            return
+        cg_fs = Path("/sys/fs/cgroup") / cg_rel
+        ino_s = None
+        if cg_fs.exists():
+            try:
+                ino_s = str(cg_fs.stat().st_ino)
+            except OSError:
+                ino_s = None
+        if depth == 2:
+            l2_paths.add(cg_rel)
+            if ino_s:
+                l2_inos.add(ino_s)
+        else:
+            l3_paths.add(cg_rel)
+            if ino_s:
+                l3_inos.add(ino_s)
+
     def _get_authorized_service_direct_cgroups(self):
         l2_paths, l2_inos = set(), set()
         l3_paths, l3_inos = set(), set()
         for unit, policy in list(self.service_policies.items()):
-            cls = classify_service_unit(unit, resolve_systemd=False)
+            cls = classify_service_unit_safe(unit, resolve_systemd=False)
             if cls not in ("controllable", "external_separated"):
                 continue
             eff = self.resolve_effective_route(policy)
@@ -2981,30 +3128,17 @@ class VPNDaemon:
                 continue
             if eff != "direct":
                 continue
-            rt = self._inspect_unit_runtime(unit)
-            if rt["active_state"] not in ("active", "activating", "deactivating", "reloading"):
-                continue
-            if rt["main_pid"] > 0 and not rt["is_host_netns"]:
-                continue
-            cg_rel = rt["cgroup"]
-            depth = rt["cgroup_depth"]
-            if not cg_rel or depth not in (2, 3):
-                continue
-            cg_fs = Path("/sys/fs/cgroup") / cg_rel
-            ino_s = None
-            if cg_fs.exists():
-                try:
-                    ino_s = str(cg_fs.stat().st_ino)
-                except OSError:
-                    ino_s = None
-            if depth == 2:
-                l2_paths.add(cg_rel)
-                if ino_s:
-                    l2_inos.add(ino_s)
-            else:
-                l3_paths.add(cg_rel)
-                if ino_s:
-                    l3_inos.add(ino_s)
+            self._add_direct_service_cgroup_paths(unit, l2_paths, l2_inos, l3_paths, l3_inos)
+        if bool(self.config.get("auto_allow_external_services", True)):
+            auto_candidates = self._discover_active_external_units() | set(
+                getattr(self, "external_services_observed", set())
+            )
+            for unit in sorted(auto_candidates):
+                if unit in self.service_policies:
+                    continue
+                if not self._is_external_unit_auto_allowed_locked(unit):
+                    continue
+                self._add_direct_service_cgroup_paths(unit, l2_paths, l2_inos, l3_paths, l3_inos)
         return l2_paths, l2_inos, l3_paths, l3_inos
 
     def _is_configured_service_cgroup(self, val_str: str) -> bool:
@@ -3012,10 +3146,14 @@ class VPNDaemon:
         if info is None:
             return False
         unit, _cg, _depth = info
-        return unit in self.service_policies
+        return unit in self.service_policies or self._is_external_unit_auto_allowed_locked(unit)
 
-    def _purge_stale_service_direct_cgroups(self, configured_only: bool = False):
-        l2_p, l2_i, l3_p, l3_i = self._get_authorized_service_direct_cgroups()
+    def _purge_stale_service_direct_cgroups(self, configured_only: bool = False, authorized=None):
+        l2_p, l2_i, l3_p, l3_i = (
+            self._get_authorized_service_direct_cgroups()
+            if authorized is None
+            else authorized
+        )
         purged = []
         for set_name, apaths, ainos in (
             ("service_direct_cgroups", l2_p, l2_i),
@@ -3062,9 +3200,14 @@ class VPNDaemon:
         return purged
 
     def _reconcile_service_cgroups(self):
-        l2_p, l2_i, l3_p, l3_i = self._get_authorized_service_direct_cgroups()
+        authorized = self._get_authorized_service_direct_cgroups()
+        l2_p, l2_i, l3_p, l3_i = authorized
         changes = []
-        changes.extend(self._purge_stale_service_direct_cgroups(configured_only=False))
+        changes.extend(
+            self._purge_stale_service_direct_cgroups(
+                configured_only=False, authorized=authorized
+            )
+        )
         for set_name, apaths, ainos in (
             ("service_direct_cgroups", l2_p, l2_i),
             ("service_direct_cgroups_l3", l3_p, l3_i),
@@ -3512,6 +3655,9 @@ class VPNDaemon:
                             m_obj.pop(old_ns, None)
             self._ensure_nft_endpoints()
             self.sets_initialized = True
+            self._prune_dead_selftest_services()
+            if getattr(self, "_service_history_dirty", False):
+                self._save_service_history()
             issues = self.reconcile_runtime(resync_direct=True)
             try:
                 sync_profiles_meta_cache(global_route=self.state.get("global_route"))
@@ -5193,7 +5339,10 @@ class VPNDaemon:
         count: int = 1,
         resolve_systemd: bool = True,
     ) -> str:
-        norm_unit = validate_service_unit_name(unit)
+        try:
+            norm_unit = validate_service_unit_name(unit)
+        except ValueError:
+            return "ignored"
         cls = classify_service_unit(norm_unit, resolve_systemd=resolve_systemd)
         if cls == "vpnd_internal":
             return cls
@@ -5306,6 +5455,43 @@ class VPNDaemon:
         items = items[:MAX_RECENT_BLOCKED_SERVICES]
         return items, (items[0] if items else None)
 
+    def _ensure_service_direct_cgroup_element(
+        self,
+        unit: str,
+        svc_cg: str,
+        depth: int,
+        *,
+        resolve_systemd: bool = False,
+    ) -> bool:
+        if depth not in (2, 3) or not svc_cg:
+            return False
+        set_name = "service_direct_cgroups" if depth == 2 else "service_direct_cgroups_l3"
+        with self.lock:
+            if not getattr(self, "sets_initialized", False):
+                return False
+            if not self._is_external_unit_auto_allowed_locked(
+                unit, resolve_systemd=resolve_systemd
+            ):
+                return False
+            try:
+                cur_elems = self._get_nft_set_elems(set_name)
+            except Exception:
+                return False
+            cg_fs = Path("/sys/fs/cgroup") / svc_cg
+            ino_s = None
+            if cg_fs.exists():
+                try:
+                    ino_s = str(cg_fs.stat().st_ino)
+                except OSError:
+                    ino_s = None
+            if svc_cg in cur_elems or (ino_s is not None and ino_s in cur_elems):
+                return True
+            add_res = run_cmd(
+                ["nft", "add", "element", "inet", "app_gate", set_name, f'{{ "{svc_cg}" }}'],
+                check=False,
+            )
+            return add_res.returncode == 0
+
     def _on_ebpf_event(self, ev) -> None:
         cg_rel = self._resolve_cgroup_rel_for_event(ev)
         if not cg_rel:
@@ -5314,9 +5500,31 @@ class VPNDaemon:
         if extracted is None:
             return
         unit, svc_cg, depth = extracted
-        verdict = self._evaluate_unit_verdict(unit, svc_cg, depth, ev.proto, ev.dport)
+        try:
+            norm_unit = validate_service_unit_name(unit)
+        except ValueError:
+            return
+        cls_hint = classify_service_unit_safe(norm_unit, resolve_systemd=True)
+        if cls_hint is None:
+            return
+        if cls_hint == "external_separated" and not is_external_selftest_unit(norm_unit):
+            with self.lock:
+                auto_allow = self._is_external_unit_auto_allowed_locked(
+                    norm_unit, resolve_systemd=True
+                )
+            if auto_allow:
+                rt = self._inspect_unit_runtime(norm_unit)
+                if (
+                    rt["active_state"] in ("active", "activating", "deactivating", "reloading")
+                    and rt["is_host_netns"]
+                    and depth in (2, 3)
+                ):
+                    self._ensure_service_direct_cgroup_element(
+                        norm_unit, svc_cg, depth, resolve_systemd=True
+                    )
+        verdict = self._evaluate_unit_verdict(norm_unit, svc_cg, depth, ev.proto, ev.dport)
         cls = self.record_service_attempt(
-            unit,
+            norm_unit,
             cgroup=svc_cg,
             cgroup_depth=depth,
             verdict=verdict,
@@ -5478,7 +5686,10 @@ class VPNDaemon:
                     continue
                 spec = self._match_ecosystem_spec(unit)
                 if spec is not None:
-                    found[unit] = spec
+                    try:
+                        found[validate_service_unit_name(unit)] = spec
+                    except ValueError:
+                        continue
 
         u_res = _run_probe(
             ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
@@ -5497,7 +5708,10 @@ class VPNDaemon:
                         continue
                 spec = self._match_ecosystem_spec(tok)
                 if spec is not None and "@." not in tok:
-                    found[tok] = spec
+                    try:
+                        found[validate_service_unit_name(tok)] = spec
+                    except ValueError:
+                        continue
 
         return sorted(found.items(), key=lambda kv: kv[0])
 
@@ -5513,6 +5727,7 @@ class VPNDaemon:
             profs = dict(self.profiles)
             cur_ns = dict(self.current_profile_ns)
             eff_global = self.resolve_effective_route("global")
+            auto_allow_ext = bool(self.config.get("auto_allow_external_services", True))
             ebpf_ok = self._ebpf_active
             ebpf_err = self._ebpf_error
             ext_count = len(self.external_services_observed)
@@ -5534,25 +5749,38 @@ class VPNDaemon:
             disk_policies = policies
 
         installed_eco = dict(self._discover_installed_ecosystem_units())
+        active_ext = self._discover_active_external_units()
+        ctrl_hist_units = set()
+        for u, h in history.items():
+            cat = h.get("category") or classify_service_unit_safe(u, resolve_systemd=False)
+            if cat in ("controllable", "external_separated"):
+                ctrl_hist_units.add(u)
         all_ctrl_units = sorted(
-            {
-                u for u, h in history.items()
-                if h.get("category", classify_service_unit(u, resolve_systemd=False))
-                in ("controllable", "external_separated")
-            }
+            ctrl_hist_units
             | set(disk_policies.keys())
             | set(installed_eco.keys())
+            | active_ext
         )
 
         controllable_items = []
         for unit in all_ctrl_units:
-            cls = classify_service_unit(unit, resolve_systemd=False)
+            cls = classify_service_unit_safe(unit, resolve_systemd=False)
             if cls not in ("controllable", "external_separated"):
                 continue
             hist = history.get(unit, {})
-            policy = disk_policies.get(unit, "block")
-            if cls == "external_separated" and policy not in ("block", "direct"):
-                policy = "block"
+            explicit_policy = disk_policies.get(unit)
+            has_explicit_policy = explicit_policy is not None
+            auto_allowed = False
+            if cls == "external_separated":
+                if explicit_policy in ("block", "direct"):
+                    policy = explicit_policy
+                elif auto_allow_ext and not is_external_selftest_unit(unit):
+                    policy = "direct"
+                    auto_allowed = True
+                else:
+                    policy = "block"
+            else:
+                policy = explicit_policy if explicit_policy is not None else "block"
             eff_target = self.resolve_effective_route(policy) if policy in ("global", "direct", "offline") else policy
             profile_missing = eff_target not in ("block", "direct", "offline") and eff_target not in profs
 
@@ -5586,13 +5814,18 @@ class VPNDaemon:
                         except Exception:
                             in_direct = False
                     active_route = "direct" if in_direct else "block"
+            elif auto_allowed:
+                active_route = "direct"
 
             needs_restart = False
             if is_running:
                 if eff_target == "block":
                     needs_restart = (not rt["is_host_netns"]) or rt["dropin_present"] or rt["has_dns_bind"]
                 elif eff_target == "direct":
-                    needs_restart = (not rt["is_host_netns"]) or (not rt["has_dns_bind"]) or (not rt["dropin_present"])
+                    if auto_allowed and not has_explicit_policy:
+                        needs_restart = not rt["is_host_netns"]
+                    else:
+                        needs_restart = (not rt["is_host_netns"]) or (not rt["has_dns_bind"]) or (not rt["dropin_present"])
                 elif eff_target == "offline":
                     needs_restart = (rt["live_netns"] != "ns-offline") or (not rt["dropin_present"])
                 else:
@@ -5616,6 +5849,8 @@ class VPNDaemon:
                 "effective_target": eff_target,
                 "category": cls,
                 "external_direct_only": (cls == "external_separated"),
+                "auto_allowed": auto_allowed,
+                "has_explicit_policy": has_explicit_policy,
                 "installed": is_installed,
                 "preset_id": eco_spec["preset_id"] if eco_spec else "",
                 "preset_label": eco_spec["preset_label"] if eco_spec else "",
@@ -5643,7 +5878,10 @@ class VPNDaemon:
         # System Critical section: active core networking units + any observed protected services
         sys_units_seen = {}
         for u, h in history.items():
-            if h.get("category") == "system_critical" or classify_service_unit(u, resolve_systemd=False) == "system_critical":
+            cls_u = classify_service_unit_safe(u, resolve_systemd=False)
+            if cls_u is None:
+                continue
+            if h.get("category") == "system_critical" or cls_u == "system_critical":
                 sys_units_seen[u] = h
         for core_u in CORE_SYSTEM_CRITICAL_UNITS:
             rt_core = self._inspect_unit_runtime(core_u)
@@ -5676,6 +5914,7 @@ class VPNDaemon:
             "ok": True,
             "ebpf_active": ebpf_ok,
             "ebpf_error": ebpf_err,
+            "auto_allow_external_services": auto_allow_ext,
             "system_critical_label": SYSTEM_CRITICAL_LABEL,
             "external_direct_only_label": SEPARATED_DIRECT_ONLY_LABEL,
             "effective_global": eff_global,
@@ -5960,9 +6199,11 @@ class VPNDaemon:
                         self._service_history_new or (time.monotonic() - self._last_history_flush >= 6.0)
                     ):
                         self._save_service_history()
-                    sd_notify("WATCHDOG=1")
                 except Exception as e:
                     print(f"[vpnd] Critical firewall/runtime integrity failure: {e}", flush=True)
+                finally:
+                    if self.running:
+                        sd_notify("WATCHDOG=1")
             tick += 1
             time.sleep(3)
 

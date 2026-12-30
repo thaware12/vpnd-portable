@@ -615,6 +615,10 @@ pub struct ServicePolicyInfo {
     #[serde(default)]
     pub external_direct_only: bool,
     #[serde(default)]
+    pub auto_allowed: bool,
+    #[serde(default)]
+    pub has_explicit_policy: bool,
+    #[serde(default)]
     pub installed: bool,
     #[serde(default)]
     pub preset_id: String,
@@ -713,6 +717,8 @@ pub struct ServicesSnapshot {
     pub ebpf_active: bool,
     #[serde(default)]
     pub ebpf_error: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_allow_external_services: bool,
     #[serde(default)]
     pub system_critical_label: String,
     #[serde(default)]
